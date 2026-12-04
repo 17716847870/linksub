@@ -161,6 +161,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 	defer func() {
+		if recovered := recover(); recovered != nil {
+			if relayInfo.Billing != nil {
+				relayInfo.Billing.Refund(c)
+			}
+			newAPIError = nil
+			panic(recovered)
+		}
 		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
 	}()
 

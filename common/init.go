@@ -143,6 +143,10 @@ func InitEnv() {
 	SearchRateLimitEnable = GetEnvOrDefaultBool("SEARCH_RATE_LIMIT_ENABLE", true)
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
 	SearchRateLimitDuration = int64(GetEnvOrDefault("SEARCH_RATE_LIMIT_DURATION", 60))
+
+	LoginLockoutMaxAttempts = positiveUserSessionEnv("LOGIN_LOCKOUT_MAX_ATTEMPTS", 5)
+	LoginLockoutWindowSeconds = int64(positiveUserSessionEnv("LOGIN_LOCKOUT_WINDOW_SECONDS", 15*60))
+	LoginLockoutDurationSeconds = int64(positiveUserSessionEnv("LOGIN_LOCKOUT_DURATION_SECONDS", 15*60))
 	initConstantEnv()
 }
 

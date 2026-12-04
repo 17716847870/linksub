@@ -123,10 +123,14 @@ cmd_init() {
   require_env
   write_upstream_conf "blue" 0
   write_state
-  compose up -d postgres redis deploy-agent new-api-blue
+  if [[ "${EXTERNAL_DB:-false}" == "true" ]]; then
+    compose up -d deploy-agent new-api-blue
+  else
+    compose up -d postgres redis deploy-agent new-api-blue
+  fi
   wait_slot_ready "blue"
   compose up -d nginx
-  echo "Blue-green stack initialized. Active slot: blue (http://127.0.0.1:${PUBLIC_PORT:-3000})."
+  echo "Blue-green stack initialized. Active slot: blue (http://${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-3000})."
 }
 
 cmd_deploy() {
@@ -190,7 +194,11 @@ cmd_deploy() {
   fi
 
   # Ensure stateful services and proxy are up before booting target slot.
-  compose up -d postgres redis nginx
+  if [[ "${EXTERNAL_DB:-false}" == "true" ]]; then
+    compose up -d nginx
+  else
+    compose up -d postgres redis nginx
+  fi
 
   if [[ "$build_local" == true ]]; then
     compose --profile green build "$target_service"

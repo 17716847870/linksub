@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"time"
 
@@ -99,8 +100,19 @@ func LogDebug(ctx context.Context, msg string, args ...any) {
 func logHelper(ctx context.Context, level string, msg string) {
 	var id any = "SYSTEM"
 	if ctx != nil {
-		if requestID := ctx.Value(common.RequestIdKey); requestID != nil {
-			id = requestID
+		validCtx := true
+		if ginCtx, ok := ctx.(*gin.Context); ok {
+			validCtx = ginCtx != nil
+		} else {
+			switch v := reflect.ValueOf(ctx); v.Kind() {
+			case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+				validCtx = !v.IsNil()
+			}
+		}
+		if validCtx {
+			if requestID := ctx.Value(common.RequestIdKey); requestID != nil {
+				id = requestID
+			}
 		}
 	}
 	now := time.Now()

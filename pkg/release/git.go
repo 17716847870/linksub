@@ -116,7 +116,8 @@ func RedactSecrets(text string, secrets ...string) string {
 }
 
 func runGit(ctx context.Context, workspace string, auth *GitAuthConfig, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	fullArgs := append([]string{"-c", "safe.directory=*"}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = workspace
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 

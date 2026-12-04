@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -50,6 +51,8 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 	})
 }
 
+const genericLoginErrorMessage = "Username or password is incorrect, or user has been banned"
+
 func Login(c *gin.Context) {
 	if !common.PasswordLoginEnabled {
 		common.ApiErrorT(c, "Password login has been disabled by administrator")
@@ -61,42 +64,92 @@ func Login(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	username := loginRequest.Username
+	username := strings.TrimSpace(loginRequest.Username)
 	password := loginRequest.Password
+	decryptFailed := false
 	if common.PasswordLoginEncryptionEnabled {
-		if loginRequest.PasswordEncrypted == "" || loginRequest.EncryptionKeyID == "" {
+		if username == "" || loginRequest.PasswordEncrypted == "" || loginRequest.EncryptionKeyID == "" {
 			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
 		password, err = common.DecryptPassword(loginRequest.PasswordEncrypted, loginRequest.EncryptionKeyID)
 		if err != nil {
-			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
-			return
+			decryptFailed = true
 		}
 	}
-	if username == "" || password == "" {
+	if username == "" || (!decryptFailed && password == "") {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	user := model.User{
-		Username: username,
-		Password: password,
-	}
-	err = user.ValidateAndFill()
+
+	foundUser, err := model.FindUserByLoginIdentifier(username)
 	if err != nil {
-		switch {
-		case errors.Is(err, model.ErrDatabase):
-			common.SysLog(common.LogText("Login database error for user %s: %v", username, err))
-			common.ApiErrorT(c, "Database error, please contact the administrator")
-		case errors.Is(err, model.ErrUserEmptyCredentials):
+		if errors.Is(err, model.ErrUserEmptyCredentials) {
 			common.ApiErrorT(c, "Invalid parameters")
-		default:
-			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
+			return
 		}
+		common.SysLog(common.LogText("Login database error: %v", err))
+		common.ApiErrorT(c, "Database error, please contact the administrator")
 		return
 	}
 
-	setupLogin(&user, nil, c)
+	guardKeys := []string{service.LoginIdentifierKey(username)}
+	userId := 0
+	if foundUser != nil && foundUser.Id > 0 {
+		userId = foundUser.Id
+		guardKeys = append(guardKeys, service.LoginUserKey(foundUser.Id))
+	}
+	reqCtx := c.Request.Context()
+	if lockStatus := service.CheckLoginAllowed(reqCtx, guardKeys...); lockStatus.Locked {
+		common.DummyPasswordVerify(password)
+		recordLoginFailureAudit(c, foundUser, username, "login.locked", "account_locked", lockStatus)
+		logger.LogWarn(reqCtx, common.LogText("login blocked by account lockout (user_id=%d, ip=%s)", userId, c.ClientIP()))
+		common.ApiErrorT(c, genericLoginErrorMessage)
+		return
+	}
+
+	if decryptFailed {
+		common.DummyPasswordVerify("")
+		failStatus := service.RecordLoginFailure(reqCtx, guardKeys...)
+		action := "login.failed"
+		if failStatus.NewlyLocked {
+			action = "login.locked"
+			logger.LogWarn(reqCtx, common.LogText("account temporarily locked after repeated login failures (user_id=%d, ip=%s, attempts=%d)", userId, c.ClientIP(), failStatus.Attempts))
+		}
+		recordLoginFailureAudit(c, foundUser, username, action, "invalid_credentials", failStatus)
+		common.ApiErrorT(c, genericLoginErrorMessage)
+		return
+	}
+
+	passwordValid := false
+	if foundUser == nil || foundUser.Password == "" {
+		common.DummyPasswordVerify(password)
+	} else {
+		passwordValid = common.ValidatePasswordAndHash(password, foundUser.Password)
+	}
+	if !passwordValid || foundUser == nil || foundUser.Status != common.UserStatusEnabled {
+		failStatus := service.RecordLoginFailure(reqCtx, guardKeys...)
+		reason := "invalid_credentials"
+		if passwordValid && foundUser != nil && foundUser.Status != common.UserStatusEnabled {
+			reason = "account_disabled"
+		}
+		action := "login.failed"
+		if failStatus.NewlyLocked {
+			action = "login.locked"
+			logger.LogWarn(reqCtx, common.LogText("account temporarily locked after repeated login failures (user_id=%d, ip=%s, attempts=%d)", userId, c.ClientIP(), failStatus.Attempts))
+		}
+		recordLoginFailureAudit(c, foundUser, username, action, reason, failStatus)
+		common.ApiErrorT(c, genericLoginErrorMessage)
+		return
+	}
+
+	clearKeys := append(guardKeys, service.LoginIdentifierKey(foundUser.Username))
+	if foundUser.Email != "" {
+		clearKeys = append(clearKeys, service.LoginIdentifierKey(foundUser.Email))
+	}
+	service.ClearLoginFailures(reqCtx, clearKeys...)
+
+	setupLogin(foundUser, nil, c)
 }
 
 // loginMethodFromContext 根据请求路径推导登录方式，用于登录审计日志。
@@ -125,7 +178,7 @@ func loginMethodFromContext(c *gin.Context) string {
 	}
 }
 
-// recordLoginAudit 记录登录成功审计日志（对所有用户启用，仅记录成功，不记录失败）。
+// recordLoginAudit 记录登录成功审计日志。
 func recordLoginAudit(user *model.User, c *gin.Context) {
 	method := loginMethodFromContext(c)
 	ip := c.ClientIP()
@@ -141,6 +194,43 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
 		params["verification_method"] = verifiedMethod
 	}
 	model.RecordLoginLog(user.Id, user.Role, user.Username, content, ip, "login", params, extra, c)
+}
+
+// recordLoginFailureAudit records non-secret authentication failure and lockout
+// metadata for investigation without logging credentials or raw unknown usernames.
+func recordLoginFailureAudit(c *gin.Context, foundUser *model.User, identifier string, action string, reason string, status service.LoginGuardStatus) {
+	method := loginMethodFromContext(c)
+	if method == "unknown" {
+		method = "password"
+	}
+	ip := c.ClientIP()
+	extra := model.AuditOther{
+		LoginMethod: method,
+		UserAgent:   c.Request.UserAgent(),
+	}
+	params := map[string]any{
+		"method": method,
+		"reason": reason,
+	}
+	if status.Attempts > 0 {
+		params["attempts"] = status.Attempts
+	}
+	if status.Locked && status.RetryAfter > 0 {
+		params["lockout_seconds"] = max(int64(status.RetryAfter/time.Second), 1)
+	}
+	userId, actorRole, auditUsername := 0, 0, ""
+	if foundUser != nil && foundUser.Id > 0 {
+		userId = foundUser.Id
+		actorRole = foundUser.Role
+		auditUsername = foundUser.Username
+	} else if fp := service.LoginIdentifierFingerprint(identifier); len(fp) >= 16 {
+		params["identifier_hash"] = fp[:16]
+	}
+	content := fmt.Sprintf("Login failed via %s (%s)", method, reason)
+	if action == "login.locked" {
+		content = fmt.Sprintf("Login blocked by temporary account lockout via %s (%s)", method, reason)
+	}
+	model.RecordLoginFailureLog(userId, actorRole, auditUsername, content, ip, action, params, extra, c)
 }
 
 // setupLogin evaluates the shared login policy after primary authentication.

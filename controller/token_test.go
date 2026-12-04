@@ -1015,3 +1015,96 @@ func verifyAPITokenAudit(t *testing.T) {
 		assert.EqualValues(t, 1, count)
 	})
 }
+
+func TestTokenUnlimitedQuotaEnforcesRemainQuotaBounds(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	maxQuota := maxTokenQuota()
+
+	router := gin.New()
+	auth := func(c *gin.Context) {
+		c.Set("id", 7)
+		c.Set("group", "default")
+		c.Next()
+	}
+	router.POST("/api/token/", auth, AddToken)
+	router.PUT("/api/token/", auth, UpdateToken)
+
+	send := func(method, path, body string) tokenAPIResponse {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return decodeAPIResponse(t, rec)
+	}
+
+	t.Run("AddToken rejects out-of-range remain_quota even when unlimited_quota is true", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			remainQuota int
+			wantSuccess bool
+			wantMsgPart string
+		}{
+			{name: "negative", remainQuota: -1, wantSuccess: false, wantMsgPart: "Quota value cannot be negative"},
+			{name: "above max", remainQuota: maxQuota + 1, wantSuccess: false, wantMsgPart: "Quota value exceeds valid range"},
+			{name: "zero", remainQuota: 0, wantSuccess: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := fmt.Sprintf(`{"name":"add-%s","expired_time":-1,"unlimited_quota":true,"remain_quota":%d}`, tc.name, tc.remainQuota)
+				resp := send(http.MethodPost, "/api/token/", body)
+				assert.Equal(t, tc.wantSuccess, resp.Success, resp.Message)
+				if tc.wantMsgPart != "" {
+					assert.Contains(t, resp.Message, tc.wantMsgPart)
+				}
+				var count int64
+				require.NoError(t, db.Model(&model.Token{}).Where("name = ?", "add-"+tc.name).Count(&count).Error)
+				if tc.wantSuccess {
+					assert.EqualValues(t, 1, count)
+				} else {
+					assert.Zero(t, count)
+				}
+			})
+		}
+	})
+
+	t.Run("UpdateToken enforces bounds on full edit and preserves status_only on used unlimited token", func(t *testing.T) {
+		token := &model.Token{
+			UserId:         7,
+			Name:           "existing-unlimited",
+			Key:            "unlimited-bounds-test-key-00000000000000000001",
+			Status:         common.TokenStatusEnabled,
+			ExpiredTime:    -1,
+			RemainQuota:    100,
+			UnlimitedQuota: true,
+			Group:          "default",
+		}
+		require.NoError(t, db.Create(token).Error)
+
+		negResp := send(http.MethodPut, "/api/token/", fmt.Sprintf(`{"id":%d,"name":"bad-neg","expired_time":-1,"unlimited_quota":true,"remain_quota":-50}`, token.Id))
+		assert.False(t, negResp.Success)
+		assert.Equal(t, "Quota value cannot be negative", negResp.Message)
+
+		overflowResp := send(http.MethodPut, "/api/token/", fmt.Sprintf(`{"id":%d,"name":"bad-max","expired_time":-1,"unlimited_quota":true,"remain_quota":%d}`, token.Id, maxQuota+1))
+		assert.False(t, overflowResp.Success)
+		assert.Contains(t, overflowResp.Message, "Quota value exceeds valid range")
+
+		var stored model.Token
+		require.NoError(t, db.First(&stored, token.Id).Error)
+		assert.Equal(t, "existing-unlimited", stored.Name)
+		assert.Equal(t, 100, stored.RemainQuota)
+
+		okResp := send(http.MethodPut, "/api/token/", fmt.Sprintf(`{"id":%d,"name":"updated-unlimited","expired_time":-1,"unlimited_quota":true,"remain_quota":0}`, token.Id))
+		require.True(t, okResp.Success, okResp.Message)
+		require.NoError(t, db.First(&stored, token.Id).Error)
+		assert.Equal(t, "updated-unlimited", stored.Name)
+		assert.Equal(t, 0, stored.RemainQuota)
+
+		// Simulate an unlimited token whose remain_quota became negative after API usage.
+		require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", -1000).Error)
+		statusResp := send(http.MethodPut, "/api/token/?status_only=true", fmt.Sprintf(`{"id":%d,"status":%d,"unlimited_quota":true,"remain_quota":-1000}`, token.Id, common.TokenStatusDisabled))
+		require.True(t, statusResp.Success, statusResp.Message)
+		require.NoError(t, db.First(&stored, token.Id).Error)
+		assert.Equal(t, common.TokenStatusDisabled, stored.Status)
+		assert.Equal(t, -1000, stored.RemainQuota)
+	})
+}

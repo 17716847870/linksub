@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   Activity,
+  BarChart3,
   Globe,
   Box,
   ClipboardList,
@@ -158,6 +159,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         id: 'admin',
         title: t('Admin'),
         items: [
+          {
+            title: t('Operations Dashboard'),
+            url: '/admin-dashboard',
+            icon: BarChart3,
+          },
           {
             title: t('Channels'),
             url: '/channels',

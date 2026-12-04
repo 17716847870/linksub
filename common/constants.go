@@ -245,6 +245,11 @@ var (
 	SearchRateLimitEnable         = true
 	SearchRateLimitNum            = 10
 	SearchRateLimitDuration int64 = 60
+
+	// Account-level login brute-force lockout policy (independent of client IP)
+	LoginLockoutMaxAttempts           = 5
+	LoginLockoutWindowSeconds   int64 = 15 * 60
+	LoginLockoutDurationSeconds int64 = 15 * 60
 )
 
 var RateLimitKeyExpirationDuration = 20 * time.Minute

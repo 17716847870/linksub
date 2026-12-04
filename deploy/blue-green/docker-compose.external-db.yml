@@ -1,0 +1,126 @@
+# New-API Blue-Green Zero-Downtime Stack (External PostgreSQL & Redis)
+#
+# Reuses existing PostgreSQL and Redis containers on an external Docker network
+# (such as newapi_default) with zero database migration and zero downtime.
+# Invoke with `--project-directory "$WORKSPACE_DIR" --env-file "$ENV_FILE"`.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-new-api-common: &new-api-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  command: ["--log-dir", "/app/logs"]
+  stop_grace_period: 135s
+  logging: *logging
+  environment: &new-api-env
+    SQL_DSN: ${SQL_DSN:?SQL_DSN must be set}
+    REDIS_CONN_STRING: ${REDIS_CONN_STRING:?REDIS_CONN_STRING must be set}
+    TZ: ${TZ:-Asia/Shanghai}
+    DEBUG: ${DEBUG:-false}
+    DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-zh-CN}
+    SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set and shared across blue/green slots}
+    CRYPTO_SECRET: ${CRYPTO_SECRET:?CRYPTO_SECRET must be set and shared across blue/green slots}
+    ERROR_LOG_ENABLED: ${ERROR_LOG_ENABLED:-true}
+    BATCH_UPDATE_ENABLED: ${BATCH_UPDATE_ENABLED:-true}
+    SYNC_FREQUENCY: ${SYNC_FREQUENCY:-15}
+    SHUTDOWN_DRAIN_DELAY_SECONDS: ${SHUTDOWN_DRAIN_DELAY_SECONDS:-5}
+    SHUTDOWN_TIMEOUT_SECONDS: ${SHUTDOWN_TIMEOUT_SECONDS:-120}
+    TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,127.0.0.1/32}
+    DEPLOY_AGENT_URL: http://new-api-deploy-agent:9100
+    DEPLOY_AGENT_TOKEN: ${DEPLOY_AGENT_TOKEN:?DEPLOY_AGENT_TOKEN must be set for Release Center}
+  networks:
+    - external-net
+  healthcheck:
+    test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/readyz | grep -q '\"status\":\"ready\"' || exit 1"]
+    interval: 5s
+    timeout: 3s
+    retries: 6
+    start_period: 20s
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: new-api-nginx
+    restart: unless-stopped
+    stop_grace_period: 135s
+    logging: *logging
+    ports:
+      - "${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-3001}:80"
+    volumes:
+      - ./deploy/blue-green/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/blue-green/nginx/maintenance.html:/etc/nginx/html/maintenance.html:ro
+      # Mount runtime conf.d directory outside git repo so atomic mv updates never dirty git.
+      - ${RUNTIME_DIR:?RUNTIME_DIR must be set}/conf.d:/etc/nginx/conf.d:ro
+    networks:
+      - external-net
+
+  deploy-agent:
+    build:
+      context: .
+      dockerfile: deploy/blue-green/Dockerfile.agent
+    image: ${DEPLOY_AGENT_IMAGE:-newapi-deploy-agent:local}
+    container_name: new-api-deploy-agent
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      DEPLOY_AGENT_LISTEN: ":9100"
+      DEPLOY_AGENT_TOKEN: ${DEPLOY_AGENT_TOKEN:?DEPLOY_AGENT_TOKEN must be set for Release Center}
+      WORKSPACE_DIR: ${WORKSPACE_DIR:?WORKSPACE_DIR must be set}
+      COMPOSE_FILE: ${COMPOSE_FILE:?COMPOSE_FILE must be set}
+      ENV_FILE: ${ENV_FILE:?ENV_FILE must be set}
+      UPSTREAM_CONF: ${RUNTIME_DIR:?RUNTIME_DIR must be set}/conf.d/active-upstream.conf
+      BACKUP_DIR: ${BACKUP_DIR:?BACKUP_DIR must be set}
+      BACKUP_FORMAT: ${BACKUP_FORMAT:-custom}
+      DRAIN_STOP_TIMEOUT: ${DRAIN_STOP_TIMEOUT:-135}
+      POSTGRES_CONTAINER: ${POSTGRES_CONTAINER:-newapi-postgres-1}
+      POSTGRES_USER: ${POSTGRES_USER:-newapi}
+      POSTGRES_DB: ${POSTGRES_DB:-newapi}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${WORKSPACE_DIR:?WORKSPACE_DIR must be set}:${WORKSPACE_DIR:?WORKSPACE_DIR must be set}
+      - ${RUNTIME_DIR:?RUNTIME_DIR must be set}:${RUNTIME_DIR:?RUNTIME_DIR must be set}
+      - ${BACKUP_DIR:?BACKUP_DIR must be set}:${BACKUP_DIR:?BACKUP_DIR must be set}
+    networks:
+      - external-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9100/healthz | grep -q '\"status\":\"ok\"' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  new-api-blue:
+    <<: *new-api-common
+    image: ${NEW_API_BLUE_IMAGE:-newapi-local:latest}
+    container_name: new-api-blue
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+      - ${LOGS_DIR:-./logs}/blue:/app/logs
+    environment:
+      <<: *new-api-env
+      NODE_NAME: new-api-blue
+      DEPLOYMENT_SLOT: blue
+
+  new-api-green:
+    <<: *new-api-common
+    image: ${NEW_API_GREEN_IMAGE:-newapi-local:latest}
+    container_name: new-api-green
+    profiles:
+      - green
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+      - ${LOGS_DIR:-./logs}/green:/app/logs
+    environment:
+      <<: *new-api-env
+      NODE_NAME: new-api-green
+      DEPLOYMENT_SLOT: green
+
+networks:
+  external-net:
+    external: true
+    name: ${EXTERNAL_NETWORK:-newapi_default}

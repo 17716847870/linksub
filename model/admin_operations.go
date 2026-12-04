@@ -1,0 +1,1028 @@
+package model
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
+)
+
+type AdminOperationsPeriodStats struct {
+	ActiveUsers         int64   `json:"active_users"`
+	LoginUsers          int64   `json:"login_users"`
+	NewUsers            int64   `json:"new_users"`
+	TopUpMoney          float64 `json:"top_up_money"`
+	TopUpCreditUSD      int64   `json:"top_up_credit_usd"`
+	TopUpOrders         int64   `json:"top_up_orders"`
+	SubscriptionMoney   float64 `json:"subscription_money"`
+	SubscriptionOrders  int64   `json:"subscription_orders"`
+	TotalRevenueMoney   float64 `json:"total_revenue_money"`
+	PayingUsers         int64   `json:"paying_users"`
+	RedemptionQuota     int64   `json:"redemption_quota"`
+	RedemptionCount     int64   `json:"redemption_count"`
+	ConsumeQuota        int64   `json:"consume_quota"`
+	RequestCount        int64   `json:"request_count"`
+	ErrorCount          int64   `json:"error_count"`
+	TotalTokens         int64   `json:"total_tokens"`
+	ReferralRebateQuota int64   `json:"referral_rebate_quota"`
+}
+
+type AdminOperationsWindowStats struct {
+	ActiveUsers       int64   `json:"active_users"`
+	NewUsers          int64   `json:"new_users"`
+	TotalRevenueMoney float64 `json:"total_revenue_money"`
+	PayingUsers       int64   `json:"paying_users"`
+	ConsumeQuota      int64   `json:"consume_quota"`
+	RequestCount      int64   `json:"request_count"`
+	RedemptionQuota   int64   `json:"redemption_quota"`
+}
+
+type AdminOperationsPlatformStats struct {
+	TotalUsers               int64   `json:"total_users"`
+	EnabledUsers             int64   `json:"enabled_users"`
+	TotalPayingUsers         int64   `json:"total_paying_users"`
+	TotalRemainingQuota      int64   `json:"total_remaining_quota"`
+	TotalConsumedQuota       int64   `json:"total_consumed_quota"`
+	AllTimeRevenueMoney      float64 `json:"all_time_revenue_money"`
+	AllTimeTopUpOrders       int64   `json:"all_time_top_up_orders"`
+	ActiveSubscriptions      int64   `json:"active_subscriptions"`
+	EnabledChannels          int64   `json:"enabled_channels"`
+	TotalChannels            int64   `json:"total_channels"`
+	TotalReferralRebateQuota int64   `json:"total_referral_rebate_quota"`
+}
+
+type AdminOperationsDailyPoint struct {
+	Date              string  `json:"date"`
+	Timestamp         int64   `json:"timestamp"`
+	ActiveUsers       int64   `json:"active_users"`
+	NewUsers          int64   `json:"new_users"`
+	TopUpMoney        float64 `json:"top_up_money"`
+	SubscriptionMoney float64 `json:"subscription_money"`
+	TotalRevenueMoney float64 `json:"total_revenue_money"`
+	OrderCount        int64   `json:"order_count"`
+	RedemptionQuota   int64   `json:"redemption_quota"`
+	ConsumeQuota      int64   `json:"consume_quota"`
+	RequestCount      int64   `json:"request_count"`
+	ErrorCount        int64   `json:"error_count"`
+	TotalTokens       int64   `json:"total_tokens"`
+}
+
+type AdminOperationsTopUser struct {
+	UserId       int    `json:"user_id"`
+	Username     string `json:"username"`
+	ConsumeQuota int64  `json:"consume_quota"`
+	RequestCount int64  `json:"request_count"`
+	TotalTokens  int64  `json:"total_tokens"`
+}
+
+type AdminOperationsTopModel struct {
+	ModelName    string `json:"model_name"`
+	ConsumeQuota int64  `json:"consume_quota"`
+	RequestCount int64  `json:"request_count"`
+	TotalTokens  int64  `json:"total_tokens"`
+	ActiveUsers  int64  `json:"active_users"`
+}
+
+type AdminOperationsPaymentStat struct {
+	PaymentMethod string  `json:"payment_method"`
+	Source        string  `json:"source"`
+	OrderCount    int64   `json:"order_count"`
+	TotalMoney    float64 `json:"total_money"`
+	CreditUSD     int64   `json:"credit_usd"`
+}
+
+type AdminOperationsRecentTopUp struct {
+	Id            int     `json:"id"`
+	UserId        int     `json:"user_id"`
+	Username      string  `json:"username"`
+	Source        string  `json:"source"`
+	PaymentMethod string  `json:"payment_method"`
+	Amount        int64   `json:"amount"`
+	Money         float64 `json:"money"`
+	CompletedAt   int64   `json:"completed_at"`
+}
+
+type AdminOperationsDashboard struct {
+	GeneratedAt      int64                        `json:"generated_at"`
+	Days             int                          `json:"days"`
+	TzOffsetMinutes  int                          `json:"tz_offset_minutes"`
+	TodayStart       int64                        `json:"today_start"`
+	Today            AdminOperationsPeriodStats   `json:"today"`
+	Yesterday        AdminOperationsPeriodStats   `json:"yesterday"`
+	Last7Days        AdminOperationsWindowStats   `json:"last_7_days"`
+	Last30Days       AdminOperationsWindowStats   `json:"last_30_days"`
+	Platform         AdminOperationsPlatformStats `json:"platform"`
+	DailyTrend       []AdminOperationsDailyPoint  `json:"daily_trend"`
+	TopUsersToday    []AdminOperationsTopUser     `json:"top_users_today"`
+	TopModelsToday   []AdminOperationsTopModel    `json:"top_models_today"`
+	PaymentBreakdown []AdminOperationsPaymentStat `json:"payment_breakdown"`
+	RecentTopUps     []AdminOperationsRecentTopUp `json:"recent_top_ups"`
+}
+
+const (
+	adminOpsEffectiveOrderTimeExpr = "CASE WHEN complete_time > 0 THEN complete_time ELSE create_time END"
+	secondsPerDay                  = 86400
+)
+
+func roundAdminOpsMoney(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return math.Round(v*10000) / 10000
+}
+
+func mainDBDayBucketExpr(colExpr string, rangeStart int64) string {
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		return fmt.Sprintf("FLOOR(((%s) - %d) / %d)", colExpr, rangeStart, secondsPerDay)
+	}
+	return fmt.Sprintf("(((%s) - %d) / %d)", colExpr, rangeStart, secondsPerDay)
+}
+
+func logDBDayBucketExpr(colExpr string, rangeStart int64) string {
+	switch {
+	case common.UsingLogDatabase(common.DatabaseTypeClickHouse):
+		return fmt.Sprintf("intDiv(toInt64(%s) - %d, %d)", colExpr, rangeStart, secondsPerDay)
+	case common.UsingLogDatabase(common.DatabaseTypeMySQL):
+		return fmt.Sprintf("FLOOR(((%s) - %d) / %d)", colExpr, rangeStart, secondsPerDay)
+	default:
+		return fmt.Sprintf("(((%s) - %d) / %d)", colExpr, rangeStart, secondsPerDay)
+	}
+}
+
+func adminOpsLogDB() *gorm.DB {
+	if LOG_DB != nil {
+		return LOG_DB
+	}
+	return DB
+}
+
+func GetAdminOperationsDashboard(now time.Time, days int, tzOffsetMinutes int) (*AdminOperationsDashboard, error) {
+	if days < 1 {
+		days = 14
+	}
+	if days > 90 {
+		days = 90
+	}
+	if tzOffsetMinutes < -720 || tzOffsetMinutes > 840 {
+		_, offsetSec := now.Zone()
+		tzOffsetMinutes = offsetSec / 60
+	}
+
+	loc := time.FixedZone("client", tzOffsetMinutes*60)
+	localNow := now.In(loc)
+	todayLocal := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	todayStart := todayLocal.Unix()
+	tomorrowStart := todayStart + secondsPerDay
+	yesterdayStart := todayStart - secondsPerDay
+	last7dStart := todayStart - 6*secondsPerDay
+	last30dStart := todayStart - 29*secondsPerDay
+	rangeStart := todayStart - int64(days-1)*secondsPerDay
+
+	result := &AdminOperationsDashboard{
+		GeneratedAt:      now.Unix(),
+		Days:             days,
+		TzOffsetMinutes:  tzOffsetMinutes,
+		TodayStart:       todayStart,
+		DailyTrend:       make([]AdminOperationsDailyPoint, days),
+		TopUsersToday:    make([]AdminOperationsTopUser, 0),
+		TopModelsToday:   make([]AdminOperationsTopModel, 0),
+		PaymentBreakdown: make([]AdminOperationsPaymentStat, 0),
+		RecentTopUps:     make([]AdminOperationsRecentTopUp, 0),
+	}
+
+	for i := range days {
+		ts := rangeStart + int64(i)*secondsPerDay
+		result.DailyTrend[i] = AdminOperationsDailyPoint{
+			Date:      time.Unix(ts, 0).In(loc).Format("2006-01-02"),
+			Timestamp: ts,
+		}
+	}
+
+	todayConsume, err := queryAdminOperationsTodayConsume(todayStart, tomorrowStart, 10)
+	if err != nil {
+		return nil, err
+	}
+	result.TopUsersToday = todayConsume.topUsers
+
+	histStart := min(last30dStart, rangeStart)
+	useQuotaData := canUseAdminOpsQuotaData(tzOffsetMinutes, histStart, todayStart)
+
+	if result.Today, err = queryAdminOperationsPeriodStats(todayStart, tomorrowStart, &todayConsume, false); err != nil {
+		return nil, err
+	}
+	if result.Yesterday, err = queryAdminOperationsPeriodStats(yesterdayStart, todayStart, nil, useQuotaData); err != nil {
+		return nil, err
+	}
+	if result.Last7Days, err = queryAdminOperationsWindowStats(last7dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData); err != nil {
+		return nil, err
+	}
+	if result.Last30Days, err = queryAdminOperationsWindowStats(last30dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData); err != nil {
+		return nil, err
+	}
+	if result.Platform, err = queryAdminOperationsPlatformStats(now.Unix()); err != nil {
+		return nil, err
+	}
+	if err = populateAdminOperationsDailyTrend(result.DailyTrend, rangeStart, todayStart, tomorrowStart, result.Today, useQuotaData); err != nil {
+		return nil, err
+	}
+	if result.TopModelsToday, err = queryAdminOperationsTopModels(todayStart, tomorrowStart, 10); err != nil {
+		return nil, err
+	}
+	if result.PaymentBreakdown, err = queryAdminOperationsPaymentBreakdown(rangeStart, tomorrowStart); err != nil {
+		return nil, err
+	}
+	if result.RecentTopUps, err = queryAdminOperationsRecentTopUps(10); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+type adminOpsTodayConsume struct {
+	consumeQuota  int64
+	requestCount  int64
+	totalTokens   int64
+	activeUserIDs map[int]struct{}
+	topUsers      []AdminOperationsTopUser
+}
+
+func canUseAdminOpsQuotaData(tzOffsetMinutes int, startTime int64, endTime int64) bool {
+	if tzOffsetMinutes%60 != 0 || startTime >= endTime || DB == nil {
+		return false
+	}
+	if !DB.Migrator().HasTable(&QuotaData{}) {
+		return false
+	}
+	var count int64
+	err := DB.Model(&QuotaData{}).
+		Where("created_at >= ? AND created_at < ?", startTime, endTime).
+		Limit(1).
+		Count(&count).Error
+	return err == nil && count > 0
+}
+
+func queryAdminOperationsTodayConsume(startTime int64, endTime int64, topLimit int) (adminOpsTodayConsume, error) {
+	logDB := adminOpsLogDB()
+	var rows []AdminOperationsTopUser
+	if err := logDB.Model(&Log{}).
+		Select("user_id, MAX(username) AS username, COALESCE(SUM(quota), 0) AS consume_quota, COUNT(*) AS request_count, COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens").
+		Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeConsume, startTime, endTime).
+		Group("user_id").
+		Scan(&rows).Error; err != nil {
+		return adminOpsTodayConsume{}, err
+	}
+
+	summary := adminOpsTodayConsume{
+		activeUserIDs: make(map[int]struct{}, len(rows)),
+		topUsers:      make([]AdminOperationsTopUser, 0, min(len(rows), topLimit)),
+	}
+	userRows := make([]AdminOperationsTopUser, 0, len(rows))
+	for _, row := range rows {
+		summary.consumeQuota += row.ConsumeQuota
+		summary.requestCount += row.RequestCount
+		summary.totalTokens += row.TotalTokens
+		if row.UserId > 0 {
+			summary.activeUserIDs[row.UserId] = struct{}{}
+			userRows = append(userRows, row)
+		}
+	}
+	slices.SortFunc(userRows, func(a, b AdminOperationsTopUser) int {
+		if a.ConsumeQuota != b.ConsumeQuota {
+			if a.ConsumeQuota > b.ConsumeQuota {
+				return -1
+			}
+			return 1
+		}
+		if a.RequestCount != b.RequestCount {
+			if a.RequestCount > b.RequestCount {
+				return -1
+			}
+			return 1
+		}
+		return a.UserId - b.UserId
+	})
+	if len(userRows) > topLimit {
+		userRows = userRows[:topLimit]
+	}
+	enrichMissingUsernames(userRows)
+	summary.topUsers = userRows
+	return summary, nil
+}
+
+func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed *adminOpsTodayConsume, useQuotaData bool) (AdminOperationsPeriodStats, error) {
+	var stats AdminOperationsPeriodStats
+	logDB := adminOpsLogDB()
+
+	// New users and console login users in [startTime, endTime)
+	if err := DB.Model(&User{}).
+		Where("created_at >= ? AND created_at < ?", startTime, endTime).
+		Count(&stats.NewUsers).Error; err != nil {
+		return stats, err
+	}
+	if err := DB.Model(&User{}).
+		Where("last_login_at >= ? AND last_login_at < ?", startTime, endTime).
+		Count(&stats.LoginUsers).Error; err != nil {
+		return stats, err
+	}
+
+	// Online top-ups completed in [startTime, endTime)
+	var topUpAgg struct {
+		Money     float64 `gorm:"column:money"`
+		CreditUSD int64   `gorm:"column:credit_usd"`
+		Orders    int64   `gorm:"column:orders"`
+	}
+	if err := DB.Model(&TopUp{}).
+		Select("COALESCE(SUM(money), 0) AS money, COALESCE(SUM(amount), 0) AS credit_usd, COUNT(*) AS orders").
+		Where("status = ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, startTime, endTime).
+		Scan(&topUpAgg).Error; err != nil {
+		return stats, err
+	}
+	stats.TopUpMoney = roundAdminOpsMoney(topUpAgg.Money)
+	stats.TopUpCreditUSD = topUpAgg.CreditUSD
+	stats.TopUpOrders = topUpAgg.Orders
+
+	// External-payment subscription orders (exclude wallet balance payments to avoid double-counting)
+	var subAgg struct {
+		Money  float64 `gorm:"column:money"`
+		Orders int64   `gorm:"column:orders"`
+	}
+	if err := DB.Model(&SubscriptionOrder{}).
+		Select("COALESCE(SUM(money), 0) AS money, COUNT(*) AS orders").
+		Where("status = ? AND payment_method <> ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, PaymentMethodBalance, startTime, endTime).
+		Scan(&subAgg).Error; err != nil {
+		return stats, err
+	}
+	stats.SubscriptionMoney = roundAdminOpsMoney(subAgg.Money)
+	stats.SubscriptionOrders = subAgg.Orders
+	stats.TotalRevenueMoney = roundAdminOpsMoney(stats.TopUpMoney + stats.SubscriptionMoney)
+
+	// Distinct paying users across top-ups and external subscription orders
+	payingUsers, err := countDistinctPayingUsers(startTime, endTime)
+	if err != nil {
+		return stats, err
+	}
+	stats.PayingUsers = payingUsers
+
+	// Redemption codes redeemed in [startTime, endTime)
+	var redAgg struct {
+		Quota int64 `gorm:"column:quota"`
+		Count int64 `gorm:"column:cnt"`
+	}
+	if err := DB.Model(&Redemption{}).
+		Select("COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
+		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
+			common.RedemptionCodeStatusUsed, startTime, endTime).
+		Scan(&redAgg).Error; err != nil {
+		return stats, err
+	}
+	stats.RedemptionQuota = redAgg.Quota
+	stats.RedemptionCount = redAgg.Count
+
+	// Referral rebates generated in [startTime, endTime)
+	var rebateAgg struct {
+		Quota int64 `gorm:"column:quota"`
+	}
+	if err := DB.Model(&ReferralRebate{}).
+		Select("COALESCE(SUM(quota), 0) AS quota").
+		Where("created_at >= ? AND created_at < ?", startTime, endTime).
+		Scan(&rebateAgg).Error; err != nil {
+		return stats, err
+	}
+	stats.ReferralRebateQuota = rebateAgg.Quota
+
+	// Real-time consumption & active users (single-pass precomputed for Today,
+	// hourly quota_data aggregate for historical days when available, logs fallback otherwise).
+	if precomputed != nil {
+		stats.ConsumeQuota = precomputed.consumeQuota
+		stats.RequestCount = precomputed.requestCount
+		stats.TotalTokens = precomputed.totalTokens
+		stats.ActiveUsers = int64(len(precomputed.activeUserIDs))
+	} else {
+		var consumeAgg struct {
+			ConsumeQuota int64 `gorm:"column:consume_quota"`
+			RequestCount int64 `gorm:"column:request_count"`
+			TotalTokens  int64 `gorm:"column:total_tokens"`
+			ActiveUsers  int64 `gorm:"column:active_users"`
+		}
+		if useQuotaData {
+			if err := DB.Model(&QuotaData{}).
+				Select("COALESCE(SUM(quota), 0) AS consume_quota, COALESCE(SUM(count), 0) AS request_count, COALESCE(SUM(token_used), 0) AS total_tokens, COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS active_users").
+				Where("created_at >= ? AND created_at < ?", startTime, endTime).
+				Scan(&consumeAgg).Error; err != nil {
+				return stats, err
+			}
+		} else {
+			if err := logDB.Model(&Log{}).
+				Select("COALESCE(SUM(quota), 0) AS consume_quota, COUNT(*) AS request_count, COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens, COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS active_users").
+				Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeConsume, startTime, endTime).
+				Scan(&consumeAgg).Error; err != nil {
+				return stats, err
+			}
+		}
+		stats.ConsumeQuota = consumeAgg.ConsumeQuota
+		stats.RequestCount = consumeAgg.RequestCount
+		stats.TotalTokens = consumeAgg.TotalTokens
+		stats.ActiveUsers = consumeAgg.ActiveUsers
+	}
+
+	if err := logDB.Model(&Log{}).
+		Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeError, startTime, endTime).
+		Count(&stats.ErrorCount).Error; err != nil {
+		return stats, err
+	}
+
+	return stats, nil
+}
+
+func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime int64, todayPrecomputed *adminOpsTodayConsume, useQuotaData bool) (AdminOperationsWindowStats, error) {
+	var stats AdminOperationsWindowStats
+	logDB := adminOpsLogDB()
+
+	if err := DB.Model(&User{}).
+		Where("created_at >= ? AND created_at < ?", startTime, endTime).
+		Count(&stats.NewUsers).Error; err != nil {
+		return stats, err
+	}
+
+	var topUpMoney float64
+	if err := DB.Model(&TopUp{}).
+		Select("COALESCE(SUM(money), 0)").
+		Where("status = ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, startTime, endTime).
+		Scan(&topUpMoney).Error; err != nil {
+		return stats, err
+	}
+
+	var subMoney float64
+	if err := DB.Model(&SubscriptionOrder{}).
+		Select("COALESCE(SUM(money), 0)").
+		Where("status = ? AND payment_method <> ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, PaymentMethodBalance, startTime, endTime).
+		Scan(&subMoney).Error; err != nil {
+		return stats, err
+	}
+	stats.TotalRevenueMoney = roundAdminOpsMoney(topUpMoney + subMoney)
+
+	payingUsers, err := countDistinctPayingUsers(startTime, endTime)
+	if err != nil {
+		return stats, err
+	}
+	stats.PayingUsers = payingUsers
+
+	if err := DB.Model(&Redemption{}).
+		Select("COALESCE(SUM(quota), 0)").
+		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
+			common.RedemptionCodeStatusUsed, startTime, endTime).
+		Scan(&stats.RedemptionQuota).Error; err != nil {
+		return stats, err
+	}
+
+	if useQuotaData && todayPrecomputed != nil && startTime < todayStart {
+		var histAgg struct {
+			ConsumeQuota int64 `gorm:"column:consume_quota"`
+			RequestCount int64 `gorm:"column:request_count"`
+		}
+		if err := DB.Model(&QuotaData{}).
+			Select("COALESCE(SUM(quota), 0) AS consume_quota, COALESCE(SUM(count), 0) AS request_count").
+			Where("created_at >= ? AND created_at < ?", startTime, todayStart).
+			Scan(&histAgg).Error; err != nil {
+			return stats, err
+		}
+		var histUserIDs []int
+		if err := DB.Model(&QuotaData{}).
+			Distinct("user_id").
+			Where("created_at >= ? AND created_at < ? AND user_id > 0", startTime, todayStart).
+			Pluck("user_id", &histUserIDs).Error; err != nil {
+			return stats, err
+		}
+		activeSet := make(map[int]struct{}, len(histUserIDs)+len(todayPrecomputed.activeUserIDs))
+		for _, id := range histUserIDs {
+			activeSet[id] = struct{}{}
+		}
+		for id := range todayPrecomputed.activeUserIDs {
+			activeSet[id] = struct{}{}
+		}
+		stats.ConsumeQuota = histAgg.ConsumeQuota + todayPrecomputed.consumeQuota
+		stats.RequestCount = histAgg.RequestCount + todayPrecomputed.requestCount
+		stats.ActiveUsers = int64(len(activeSet))
+	} else {
+		var consumeAgg struct {
+			ConsumeQuota int64 `gorm:"column:consume_quota"`
+			RequestCount int64 `gorm:"column:request_count"`
+			ActiveUsers  int64 `gorm:"column:active_users"`
+		}
+		if err := logDB.Model(&Log{}).
+			Select("COALESCE(SUM(quota), 0) AS consume_quota, COUNT(*) AS request_count, COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS active_users").
+			Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeConsume, startTime, endTime).
+			Scan(&consumeAgg).Error; err != nil {
+			return stats, err
+		}
+		stats.ConsumeQuota = consumeAgg.ConsumeQuota
+		stats.RequestCount = consumeAgg.RequestCount
+		stats.ActiveUsers = consumeAgg.ActiveUsers
+	}
+
+	return stats, nil
+}
+
+func queryAdminOperationsPlatformStats(nowUnix int64) (AdminOperationsPlatformStats, error) {
+	var stats AdminOperationsPlatformStats
+
+	var userAgg struct {
+		TotalUsers          int64 `gorm:"column:total_users"`
+		EnabledUsers        int64 `gorm:"column:enabled_users"`
+		TotalRemainingQuota int64 `gorm:"column:total_remaining_quota"`
+		TotalConsumedQuota  int64 `gorm:"column:total_consumed_quota"`
+	}
+	if err := DB.Model(&User{}).
+		Select("COUNT(*) AS total_users, COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS enabled_users, COALESCE(SUM(CASE WHEN quota > 0 THEN quota ELSE 0 END), 0) AS total_remaining_quota, COALESCE(SUM(used_quota), 0) AS total_consumed_quota", common.UserStatusEnabled).
+		Scan(&userAgg).Error; err != nil {
+		return stats, err
+	}
+	stats.TotalUsers = userAgg.TotalUsers
+	stats.EnabledUsers = userAgg.EnabledUsers
+	stats.TotalRemainingQuota = userAgg.TotalRemainingQuota
+	stats.TotalConsumedQuota = userAgg.TotalConsumedQuota
+
+	payingUsers, err := countDistinctPayingUsers(0, 0)
+	if err != nil {
+		return stats, err
+	}
+	stats.TotalPayingUsers = payingUsers
+
+	var topUpAll struct {
+		Money  float64 `gorm:"column:money"`
+		Orders int64   `gorm:"column:orders"`
+	}
+	if err := DB.Model(&TopUp{}).
+		Select("COALESCE(SUM(money), 0) AS money, COUNT(*) AS orders").
+		Where("status = ?", common.TopUpStatusSuccess).
+		Scan(&topUpAll).Error; err != nil {
+		return stats, err
+	}
+
+	var subAll struct {
+		Money  float64 `gorm:"column:money"`
+		Orders int64   `gorm:"column:orders"`
+	}
+	if err := DB.Model(&SubscriptionOrder{}).
+		Select("COALESCE(SUM(money), 0) AS money, COUNT(*) AS orders").
+		Where("status = ? AND payment_method <> ?", common.TopUpStatusSuccess, PaymentMethodBalance).
+		Scan(&subAll).Error; err != nil {
+		return stats, err
+	}
+	stats.AllTimeRevenueMoney = roundAdminOpsMoney(topUpAll.Money + subAll.Money)
+	stats.AllTimeTopUpOrders = topUpAll.Orders + subAll.Orders
+
+	if err := DB.Model(&UserSubscription{}).
+		Where("status = ? AND (end_time = 0 OR end_time > ?)", "active", nowUnix).
+		Count(&stats.ActiveSubscriptions).Error; err != nil {
+		return stats, err
+	}
+
+	var channelAgg struct {
+		TotalChannels   int64 `gorm:"column:total_channels"`
+		EnabledChannels int64 `gorm:"column:enabled_channels"`
+	}
+	if err := DB.Model(&Channel{}).
+		Select("COUNT(*) AS total_channels, COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS enabled_channels", common.ChannelStatusEnabled).
+		Scan(&channelAgg).Error; err != nil {
+		return stats, err
+	}
+	stats.TotalChannels = channelAgg.TotalChannels
+	stats.EnabledChannels = channelAgg.EnabledChannels
+
+	if err := DB.Model(&ReferralRebate{}).
+		Select("COALESCE(SUM(quota), 0)").
+		Scan(&stats.TotalReferralRebateQuota).Error; err != nil {
+		return stats, err
+	}
+
+	return stats, nil
+}
+
+func countDistinctPayingUsers(startTime int64, endTime int64) (int64, error) {
+	topUpsTable := DB.NamingStrategy.TableName("top_ups")
+	subOrdersTable := DB.NamingStrategy.TableName("subscription_orders")
+	var total int64
+	if startTime > 0 && endTime > 0 {
+		sql := `SELECT COUNT(*) FROM (
+			SELECT user_id FROM ` + topUpsTable + ` WHERE status = ? AND user_id > 0 AND (` + adminOpsEffectiveOrderTimeExpr + `) >= ? AND (` + adminOpsEffectiveOrderTimeExpr + `) < ?
+			UNION
+			SELECT user_id FROM ` + subOrdersTable + ` WHERE status = ? AND payment_method <> ? AND user_id > 0 AND (` + adminOpsEffectiveOrderTimeExpr + `) >= ? AND (` + adminOpsEffectiveOrderTimeExpr + `) < ?
+		) AS paying_users`
+		err := DB.Raw(sql,
+			common.TopUpStatusSuccess, startTime, endTime,
+			common.TopUpStatusSuccess, PaymentMethodBalance, startTime, endTime,
+		).Scan(&total).Error
+		return total, err
+	}
+	sql := `SELECT COUNT(*) FROM (
+		SELECT user_id FROM ` + topUpsTable + ` WHERE status = ? AND user_id > 0
+		UNION
+		SELECT user_id FROM ` + subOrdersTable + ` WHERE status = ? AND payment_method <> ? AND user_id > 0
+	) AS paying_users`
+	err := DB.Raw(sql,
+		common.TopUpStatusSuccess,
+		common.TopUpStatusSuccess, PaymentMethodBalance,
+	).Scan(&total).Error
+	return total, err
+}
+
+func populateAdminOperationsDailyTrend(points []AdminOperationsDailyPoint, rangeStart int64, todayStart int64, endTime int64, todayStats AdminOperationsPeriodStats, useQuotaData bool) error {
+	logDB := adminOpsLogDB()
+	n := len(points)
+	if n == 0 {
+		return nil
+	}
+
+	// 1. Daily new users
+	userBucket := mainDBDayBucketExpr("created_at", rangeStart)
+	var userRows []struct {
+		DayIndex int   `gorm:"column:day_index"`
+		NewUsers int64 `gorm:"column:new_users"`
+	}
+	if err := DB.Model(&User{}).
+		Select(userBucket+" AS day_index, COUNT(*) AS new_users").
+		Where("created_at >= ? AND created_at < ?", rangeStart, endTime).
+		Group(userBucket).
+		Scan(&userRows).Error; err != nil {
+		return err
+	}
+	for _, row := range userRows {
+		if row.DayIndex >= 0 && row.DayIndex < n {
+			points[row.DayIndex].NewUsers = row.NewUsers
+		}
+	}
+
+	// 2. Daily top-up revenue
+	orderBucket := mainDBDayBucketExpr(adminOpsEffectiveOrderTimeExpr, rangeStart)
+	var topUpRows []struct {
+		DayIndex int     `gorm:"column:day_index"`
+		Money    float64 `gorm:"column:money"`
+		Orders   int64   `gorm:"column:orders"`
+	}
+	if err := DB.Model(&TopUp{}).
+		Select(orderBucket+" AS day_index, COALESCE(SUM(money), 0) AS money, COUNT(*) AS orders").
+		Where("status = ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, rangeStart, endTime).
+		Group(orderBucket).
+		Scan(&topUpRows).Error; err != nil {
+		return err
+	}
+	for _, row := range topUpRows {
+		if row.DayIndex >= 0 && row.DayIndex < n {
+			points[row.DayIndex].TopUpMoney = roundAdminOpsMoney(row.Money)
+			points[row.DayIndex].OrderCount += row.Orders
+		}
+	}
+
+	// 3. Daily external subscription revenue
+	var subRows []struct {
+		DayIndex int     `gorm:"column:day_index"`
+		Money    float64 `gorm:"column:money"`
+		Orders   int64   `gorm:"column:orders"`
+	}
+	if err := DB.Model(&SubscriptionOrder{}).
+		Select(orderBucket+" AS day_index, COALESCE(SUM(money), 0) AS money, COUNT(*) AS orders").
+		Where("status = ? AND payment_method <> ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, PaymentMethodBalance, rangeStart, endTime).
+		Group(orderBucket).
+		Scan(&subRows).Error; err != nil {
+		return err
+	}
+	for _, row := range subRows {
+		if row.DayIndex >= 0 && row.DayIndex < n {
+			points[row.DayIndex].SubscriptionMoney = roundAdminOpsMoney(row.Money)
+			points[row.DayIndex].OrderCount += row.Orders
+		}
+	}
+	for i := range points {
+		points[i].TotalRevenueMoney = roundAdminOpsMoney(points[i].TopUpMoney + points[i].SubscriptionMoney)
+	}
+
+	// 4. Daily redemptions
+	redBucket := mainDBDayBucketExpr("redeemed_time", rangeStart)
+	var redRows []struct {
+		DayIndex int   `gorm:"column:day_index"`
+		Quota    int64 `gorm:"column:quota"`
+	}
+	if err := DB.Model(&Redemption{}).
+		Select(redBucket+" AS day_index, COALESCE(SUM(quota), 0) AS quota").
+		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
+			common.RedemptionCodeStatusUsed, rangeStart, endTime).
+		Group(redBucket).
+		Scan(&redRows).Error; err != nil {
+		return err
+	}
+	for _, row := range redRows {
+		if row.DayIndex >= 0 && row.DayIndex < n {
+			points[row.DayIndex].RedemptionQuota = row.Quota
+		}
+	}
+
+	// 5. Daily consumption, tokens, requests & DAU
+	if useQuotaData {
+		todayIdx := n - 1
+		points[todayIdx].ConsumeQuota = todayStats.ConsumeQuota
+		points[todayIdx].RequestCount = todayStats.RequestCount
+		points[todayIdx].TotalTokens = todayStats.TotalTokens
+		points[todayIdx].ActiveUsers = todayStats.ActiveUsers
+		points[todayIdx].ErrorCount = todayStats.ErrorCount
+
+		if rangeStart < todayStart {
+			qdBucket := mainDBDayBucketExpr("created_at", rangeStart)
+			var consumeRows []struct {
+				DayIndex     int   `gorm:"column:day_index"`
+				ConsumeQuota int64 `gorm:"column:consume_quota"`
+				RequestCount int64 `gorm:"column:request_count"`
+				TotalTokens  int64 `gorm:"column:total_tokens"`
+				ActiveUsers  int64 `gorm:"column:active_users"`
+			}
+			if err := DB.Model(&QuotaData{}).
+				Select(qdBucket+" AS day_index, COALESCE(SUM(quota), 0) AS consume_quota, COALESCE(SUM(count), 0) AS request_count, COALESCE(SUM(token_used), 0) AS total_tokens, COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS active_users").
+				Where("created_at >= ? AND created_at < ?", rangeStart, todayStart).
+				Group(qdBucket).
+				Scan(&consumeRows).Error; err != nil {
+				return err
+			}
+			for _, row := range consumeRows {
+				if row.DayIndex >= 0 && row.DayIndex < todayIdx {
+					points[row.DayIndex].ConsumeQuota = row.ConsumeQuota
+					points[row.DayIndex].RequestCount = row.RequestCount
+					points[row.DayIndex].TotalTokens = row.TotalTokens
+					points[row.DayIndex].ActiveUsers = row.ActiveUsers
+				}
+			}
+
+			// 6. Historical daily error count from LOG_DB (index-only scan on created_at+type)
+			logBucket := logDBDayBucketExpr("created_at", rangeStart)
+			var errRows []struct {
+				DayIndex   int   `gorm:"column:day_index"`
+				ErrorCount int64 `gorm:"column:error_count"`
+			}
+			if err := logDB.Model(&Log{}).
+				Select(logBucket+" AS day_index, COUNT(*) AS error_count").
+				Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeError, rangeStart, todayStart).
+				Group(logBucket).
+				Scan(&errRows).Error; err != nil {
+				return err
+			}
+			for _, row := range errRows {
+				if row.DayIndex >= 0 && row.DayIndex < todayIdx {
+					points[row.DayIndex].ErrorCount = row.ErrorCount
+				}
+			}
+		}
+	} else {
+		logBucket := logDBDayBucketExpr("created_at", rangeStart)
+		var consumeRows []struct {
+			DayIndex     int   `gorm:"column:day_index"`
+			ConsumeQuota int64 `gorm:"column:consume_quota"`
+			RequestCount int64 `gorm:"column:request_count"`
+			TotalTokens  int64 `gorm:"column:total_tokens"`
+			ActiveUsers  int64 `gorm:"column:active_users"`
+		}
+		if err := logDB.Model(&Log{}).
+			Select(logBucket+" AS day_index, COALESCE(SUM(quota), 0) AS consume_quota, COUNT(*) AS request_count, COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens, COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS active_users").
+			Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeConsume, rangeStart, endTime).
+			Group(logBucket).
+			Scan(&consumeRows).Error; err != nil {
+			return err
+		}
+		for _, row := range consumeRows {
+			if row.DayIndex >= 0 && row.DayIndex < n {
+				points[row.DayIndex].ConsumeQuota = row.ConsumeQuota
+				points[row.DayIndex].RequestCount = row.RequestCount
+				points[row.DayIndex].TotalTokens = row.TotalTokens
+				points[row.DayIndex].ActiveUsers = row.ActiveUsers
+			}
+		}
+
+		// 6. Daily error count from LOG_DB
+		var errRows []struct {
+			DayIndex   int   `gorm:"column:day_index"`
+			ErrorCount int64 `gorm:"column:error_count"`
+		}
+		if err := logDB.Model(&Log{}).
+			Select(logBucket+" AS day_index, COUNT(*) AS error_count").
+			Where("type = ? AND created_at >= ? AND created_at < ?", LogTypeError, rangeStart, endTime).
+			Group(logBucket).
+			Scan(&errRows).Error; err != nil {
+			return err
+		}
+		for _, row := range errRows {
+			if row.DayIndex >= 0 && row.DayIndex < n {
+				points[row.DayIndex].ErrorCount = row.ErrorCount
+			}
+		}
+	}
+
+	return nil
+}
+
+func enrichMissingUsernames(rows []AdminOperationsTopUser) {
+	missingIDs := make([]int, 0)
+	for _, row := range rows {
+		if row.Username == "" && row.UserId > 0 {
+			missingIDs = append(missingIDs, row.UserId)
+		}
+	}
+	if len(missingIDs) == 0 {
+		return
+	}
+	nameByID := fetchUsernamesByIDs(missingIDs)
+	for i := range rows {
+		if rows[i].Username == "" {
+			rows[i].Username = nameByID[rows[i].UserId]
+		}
+	}
+}
+
+func fetchUsernamesByIDs(ids []int) map[int]string {
+	result := make(map[int]string, len(ids))
+	if len(ids) == 0 {
+		return result
+	}
+	var users []struct {
+		Id       int    `gorm:"column:id"`
+		Username string `gorm:"column:username"`
+	}
+	if err := DB.Unscoped().Model(&User{}).
+		Select("id, username").
+		Where("id IN ?", ids).
+		Scan(&users).Error; err != nil {
+		return result
+	}
+	for _, u := range users {
+		result[u.Id] = u.Username
+	}
+	return result
+}
+
+func queryAdminOperationsTopModels(startTime int64, endTime int64, limit int) ([]AdminOperationsTopModel, error) {
+	logDB := adminOpsLogDB()
+	var rows []AdminOperationsTopModel
+	if err := logDB.Model(&Log{}).
+		Select("model_name, COALESCE(SUM(quota), 0) AS consume_quota, COUNT(*) AS request_count, COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0) AS total_tokens, COUNT(DISTINCT CASE WHEN user_id > 0 THEN user_id END) AS active_users").
+		Where("type = ? AND created_at >= ? AND created_at < ? AND model_name <> ''", LogTypeConsume, startTime, endTime).
+		Group("model_name").
+		Order("consume_quota DESC, request_count DESC").
+		Limit(limit).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = make([]AdminOperationsTopModel, 0)
+	}
+	return rows, nil
+}
+
+func queryAdminOperationsPaymentBreakdown(startTime int64, endTime int64) ([]AdminOperationsPaymentStat, error) {
+	stats := make([]AdminOperationsPaymentStat, 0)
+
+	var topUpRows []struct {
+		PaymentMethod string  `gorm:"column:payment_method"`
+		OrderCount    int64   `gorm:"column:order_count"`
+		TotalMoney    float64 `gorm:"column:total_money"`
+		CreditUSD     int64   `gorm:"column:credit_usd"`
+	}
+	if err := DB.Model(&TopUp{}).
+		Select("payment_method, COUNT(*) AS order_count, COALESCE(SUM(money), 0) AS total_money, COALESCE(SUM(amount), 0) AS credit_usd").
+		Where("status = ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, startTime, endTime).
+		Group("payment_method").
+		Scan(&topUpRows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range topUpRows {
+		stats = append(stats, AdminOperationsPaymentStat{
+			PaymentMethod: r.PaymentMethod,
+			Source:        "topup",
+			OrderCount:    r.OrderCount,
+			TotalMoney:    roundAdminOpsMoney(r.TotalMoney),
+			CreditUSD:     r.CreditUSD,
+		})
+	}
+
+	var subRows []struct {
+		PaymentMethod string  `gorm:"column:payment_method"`
+		OrderCount    int64   `gorm:"column:order_count"`
+		TotalMoney    float64 `gorm:"column:total_money"`
+	}
+	if err := DB.Model(&SubscriptionOrder{}).
+		Select("payment_method, COUNT(*) AS order_count, COALESCE(SUM(money), 0) AS total_money").
+		Where("status = ? AND payment_method <> ? AND ("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?",
+			common.TopUpStatusSuccess, PaymentMethodBalance, startTime, endTime).
+		Group("payment_method").
+		Scan(&subRows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range subRows {
+		stats = append(stats, AdminOperationsPaymentStat{
+			PaymentMethod: r.PaymentMethod,
+			Source:        "subscription",
+			OrderCount:    r.OrderCount,
+			TotalMoney:    roundAdminOpsMoney(r.TotalMoney),
+		})
+	}
+
+	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].TotalMoney != stats[j].TotalMoney {
+			return stats[i].TotalMoney > stats[j].TotalMoney
+		}
+		if stats[i].OrderCount != stats[j].OrderCount {
+			return stats[i].OrderCount > stats[j].OrderCount
+		}
+		return stats[i].PaymentMethod < stats[j].PaymentMethod
+	})
+
+	return stats, nil
+}
+
+func queryAdminOperationsRecentTopUps(limit int) ([]AdminOperationsRecentTopUp, error) {
+	items := make([]AdminOperationsRecentTopUp, 0, limit*2)
+
+	var topUps []struct {
+		Id            int     `gorm:"column:id"`
+		UserId        int     `gorm:"column:user_id"`
+		PaymentMethod string  `gorm:"column:payment_method"`
+		Amount        int64   `gorm:"column:amount"`
+		Money         float64 `gorm:"column:money"`
+		CompletedAt   int64   `gorm:"column:completed_at"`
+	}
+	if err := DB.Model(&TopUp{}).
+		Select("id, user_id, payment_method, amount, money, "+adminOpsEffectiveOrderTimeExpr+" AS completed_at").
+		Where("status = ?", common.TopUpStatusSuccess).
+		Order("completed_at DESC, id DESC").
+		Limit(limit).
+		Scan(&topUps).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range topUps {
+		items = append(items, AdminOperationsRecentTopUp{
+			Id:            row.Id,
+			UserId:        row.UserId,
+			Source:        "topup",
+			PaymentMethod: row.PaymentMethod,
+			Amount:        row.Amount,
+			Money:         roundAdminOpsMoney(row.Money),
+			CompletedAt:   row.CompletedAt,
+		})
+	}
+
+	var subs []struct {
+		Id            int     `gorm:"column:id"`
+		UserId        int     `gorm:"column:user_id"`
+		PaymentMethod string  `gorm:"column:payment_method"`
+		Money         float64 `gorm:"column:money"`
+		CompletedAt   int64   `gorm:"column:completed_at"`
+	}
+	if err := DB.Model(&SubscriptionOrder{}).
+		Select("id, user_id, payment_method, money, "+adminOpsEffectiveOrderTimeExpr+" AS completed_at").
+		Where("status = ? AND payment_method <> ?", common.TopUpStatusSuccess, PaymentMethodBalance).
+		Order("completed_at DESC, id DESC").
+		Limit(limit).
+		Scan(&subs).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range subs {
+		items = append(items, AdminOperationsRecentTopUp{
+			Id:            row.Id,
+			UserId:        row.UserId,
+			Source:        "subscription",
+			PaymentMethod: row.PaymentMethod,
+			Money:         roundAdminOpsMoney(row.Money),
+			CompletedAt:   row.CompletedAt,
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CompletedAt != items[j].CompletedAt {
+			return items[i].CompletedAt > items[j].CompletedAt
+		}
+		return items[i].Id > items[j].Id
+	})
+	if len(items) > limit {
+		items = items[:limit]
+	}
+
+	ids := make([]int, 0, len(items))
+	for _, item := range items {
+		if item.UserId > 0 {
+			ids = append(ids, item.UserId)
+		}
+	}
+	nameByID := fetchUsernamesByIDs(ids)
+	for i := range items {
+		items[i].Username = nameByID[items[i].UserId]
+	}
+
+	return items, nil
+}

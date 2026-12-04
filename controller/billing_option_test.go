@@ -9,13 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -322,4 +325,101 @@ func TestPreConsumeMultiplierRejectsInvalidRuntimeAndOverflow(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, info.Billing)
 	}
+}
+
+type panicAfterPreConsumeBodyStorage struct {
+	common.BodyStorage
+	onSeek func()
+}
+
+func (p *panicAfterPreConsumeBodyStorage) Seek(offset int64, whence int) (int64, error) {
+	if p.onSeek != nil {
+		p.onSeek()
+	}
+	return p.BodyStorage.Seek(offset, whence)
+}
+
+func TestRelayRefundsPreConsumedQuotaOnPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	previousConfig := config.GlobalConfig.ExportAllConfigs()
+	previousUnit, previousBatch := common.QuotaPerUnit, common.BatchUpdateEnabled
+	previousCountToken := constant.CountToken
+	common.QuotaPerUnit, common.BatchUpdateEnabled = 500000, false
+	constant.CountToken = true
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(previousConfig))
+		common.QuotaPerUnit, common.BatchUpdateEnabled = previousUnit, previousBatch
+		constant.CountToken = previousCountToken
+	})
+
+	db := modelManagementDB(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.Token{}))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":         `{"panic-refund-model":"tiered_expr"}`,
+		"billing_setting.billing_expr":         `{"panic-refund-model":"tier(\"base\", p * 3 + c * 15)"}`,
+		"group_ratio_setting.group_ratio":      `{"default":1}`,
+		"quota_setting.trust_quota_usd":        "0",
+		"quota_setting.pre_consume_multiplier": "1",
+	}))
+
+	const initialQuota = 100000
+	user := model.User{Username: "panic-refund-user", Quota: initialQuota, Group: "default", AffCode: "panic-aff"}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "panic-refund-token-key", RemainQuota: initialQuota, UsedQuota: 0}
+	require.NoError(t, db.Create(&token).Error)
+
+	rawBody := []byte(`{"model":"panic-refund-model","messages":[{"role":"user","content":"hello"}],"max_tokens":100}`)
+	baseStorage, err := common.CreateBodyStorage(rawBody)
+	require.NoError(t, err)
+	defer baseStorage.Close()
+
+	preConsumedObserved := false
+	storage := &panicAfterPreConsumeBodyStorage{
+		BodyStorage: baseStorage,
+		onSeek: func() {
+			var currentUser model.User
+			if db.First(&currentUser, user.Id).Error == nil && currentUser.Quota < initialQuota {
+				preConsumedObserved = true
+				panic("simulated relay panic after pre-consume")
+			}
+		},
+	}
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(rawBody)))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set(common.KeyBodyStorage, common.BodyStorage(storage))
+	common.SetContextKey(ctx, constant.ContextKeyUserId, user.Id)
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyUserQuota, initialQuota)
+	common.SetContextKey(ctx, constant.ContextKeyTokenId, token.Id)
+	common.SetContextKey(ctx, constant.ContextKeyTokenKey, token.Key)
+	ctx.Set("token_quota", initialQuota)
+	common.SetContextKey(ctx, constant.ContextKeyTokenUnlimited, false)
+	common.SetContextKey(ctx, constant.ContextKeyOriginalModel, "panic-refund-model")
+	common.SetContextKey(ctx, constant.ContextKeyChannelId, 1)
+	common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(ctx, constant.ContextKeyChannelName, "panic-test-channel")
+	common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+
+	assert.PanicsWithValue(t, "simulated relay panic after pre-consume", func() {
+		Relay(ctx, types.RelayFormatOpenAI)
+	})
+	require.True(t, preConsumedObserved, "pre-consume must have deducted quota before the panic occurred")
+	assert.Empty(t, recorder.Body.String(), "Relay should not write a stale error body while propagating a panic")
+
+	require.Eventually(t, func() bool {
+		var refreshedUser model.User
+		var refreshedToken model.Token
+		if db.First(&refreshedUser, user.Id).Error != nil || db.First(&refreshedToken, token.Id).Error != nil {
+			return false
+		}
+		return refreshedUser.Quota == initialQuota &&
+			refreshedToken.RemainQuota == initialQuota &&
+			refreshedToken.UsedQuota == 0
+	}, 2*time.Second, 10*time.Millisecond, "panic after PrepareRequestBilling must refund both user wallet and token quota")
 }

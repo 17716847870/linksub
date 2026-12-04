@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -441,4 +442,70 @@ func TestUserAuthVersionInvalidatesExistingSession(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLoginSessionRevoked)
 	_, err = CreateLoginSessionAtAuthVersion(user.Id, identity.UserAuthVersion, "2fa", "127.0.0.1", "test-agent")
 	assert.ErrorIs(t, err, ErrLoginSessionRevoked, "a pending 2FA flow must not survive an auth-version change")
+}
+
+func TestLoginGuardRedisLuaAndFallback(t *testing.T) {
+	previousRedisEnabled := common.RedisEnabled
+	previousRDB := common.RDB
+	previousMax := common.LoginLockoutMaxAttempts
+	previousWindow := common.LoginLockoutWindowSeconds
+	previousDuration := common.LoginLockoutDurationSeconds
+	common.LoginLockoutMaxAttempts = 3
+	common.LoginLockoutWindowSeconds = 120
+	common.LoginLockoutDurationSeconds = 60
+	ResetLoginGuard()
+
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RedisEnabled = true
+	common.RDB = client
+	t.Cleanup(func() {
+		_ = client.Close()
+		common.RedisEnabled = previousRedisEnabled
+		common.RDB = previousRDB
+		common.LoginLockoutMaxAttempts = previousMax
+		common.LoginLockoutWindowSeconds = previousWindow
+		common.LoginLockoutDurationSeconds = previousDuration
+		ResetLoginGuard()
+	})
+
+	ctx := context.Background()
+	idKey := LoginIdentifierKey("alice@example.com")
+	uidKey := LoginUserKey(42)
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		status := RecordLoginFailure(ctx, idKey, uidKey)
+		assert.Equal(t, attempt, status.Attempts)
+		assert.Equal(t, attempt == 3, status.Locked)
+		assert.Equal(t, attempt == 3, status.NewlyLocked)
+	}
+
+	// Lock is active and subsequent failures must not extend its TTL.
+	server.FastForward(25 * time.Second)
+	beforeProbe := CheckLoginAllowed(ctx, uidKey)
+	require.True(t, beforeProbe.Locked)
+	require.LessOrEqual(t, beforeProbe.RetryAfter, 35*time.Second)
+
+	duringLock := RecordLoginFailure(ctx, idKey, uidKey)
+	assert.True(t, duringLock.Locked)
+	assert.False(t, duringLock.NewlyLocked)
+	assert.LessOrEqual(t, duringLock.RetryAfter, 35*time.Second)
+
+	// After the remaining TTL elapses, the lock expires automatically.
+	server.FastForward(36 * time.Second)
+	assert.False(t, CheckLoginAllowed(ctx, idKey, uidKey).Locked)
+
+	// ClearLoginFailures removes pending failure and lock keys in Redis.
+	_ = RecordLoginFailure(ctx, idKey, uidKey)
+	ClearLoginFailures(ctx, idKey, uidKey)
+	assert.False(t, server.Exists(loginGuardRedisFailKey(uidKey)))
+	assert.False(t, server.Exists(loginGuardRedisLockKey(uidKey)))
+
+	// When Redis becomes unreachable, lockout enforcement falls back to the in-memory store.
+	server.Close()
+	for attempt := 1; attempt <= 3; attempt++ {
+		status := RecordLoginFailure(ctx, idKey, uidKey)
+		assert.Equal(t, attempt == 3, status.Locked)
+	}
+	assert.True(t, CheckLoginAllowed(ctx, uidKey).Locked)
 }

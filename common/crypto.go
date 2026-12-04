@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -89,6 +90,27 @@ func Password2Hash(password string) (string, error) {
 	passwordBytes := []byte(password)
 	hashedPassword, err := bcrypt.GenerateFromPassword(passwordBytes, bcrypt.DefaultCost)
 	return string(hashedPassword), err
+}
+
+var (
+	dummyPasswordHashOnce sync.Once
+	dummyPasswordHash     string
+)
+
+// DummyPasswordVerify performs a dummy password KDF check so failed logins for
+// nonexistent, passwordless, or locked accounts spend comparable CPU time to
+// real password verification.
+func DummyPasswordVerify(password string) {
+	dummyPasswordHashOnce.Do(func() {
+		hash, err := HashAccountPassword("dummy-timing-guard-password-0000")
+		if err != nil {
+			hash, _ = Password2Hash("dummy-timing-guard-password-0000")
+		}
+		dummyPasswordHash = hash
+	})
+	if dummyPasswordHash != "" {
+		_ = ValidatePasswordAndHash(password, dummyPasswordHash)
+	}
 }
 
 func ValidatePasswordAndHash(password string, hash string) bool {

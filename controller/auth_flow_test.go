@@ -1166,3 +1166,196 @@ func TestOAuthRegistrationPersistsInviter(t *testing.T) {
 		})
 	}
 }
+
+func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
+	oldEnabled := common.PasswordLoginEnabled
+	oldMax := common.LoginLockoutMaxAttempts
+	oldWindow := common.LoginLockoutWindowSeconds
+	oldDuration := common.LoginLockoutDurationSeconds
+	common.PasswordLoginEnabled = true
+	common.LoginLockoutMaxAttempts = 5
+	common.LoginLockoutWindowSeconds = 15 * 60
+	common.LoginLockoutDurationSeconds = 15 * 60
+	t.Cleanup(func() {
+		common.PasswordLoginEnabled = oldEnabled
+		common.LoginLockoutMaxAttempts = oldMax
+		common.LoginLockoutWindowSeconds = oldWindow
+		common.LoginLockoutDurationSeconds = oldDuration
+		service.ResetLoginGuard()
+	})
+
+	postLogin := func(t *testing.T, router *gin.Engine, ip, username, password string) (*httptest.ResponseRecorder, securityEnrollmentResponse) {
+		t.Helper()
+		payload, err := common.Marshal(LoginRequest{Username: username, Password: password})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/user/login", strings.NewReader(string(payload)))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = ip + ":43210"
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var resp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		return rec, resp
+	}
+
+	t.Run("locks across rotating IPs and aliases without enumeration or TTL extension", func(t *testing.T) {
+		user, _ := setupSecurityEnrollmentTest(t)
+		require.NoError(t, model.DB.Model(user).Update("email", "enrollment@example.com").Error)
+		service.ResetLoginGuard()
+
+		now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+		restoreClock := service.SetLoginGuardClock(func() time.Time { return now })
+		t.Cleanup(restoreClock)
+
+		router := gin.New()
+		router.POST("/api/user/login", Login)
+
+		identifiers := []string{
+			"enrollment-user",
+			"enrollment@example.com",
+			" enrollment-user ",
+			" enrollment@example.com ",
+			"enrollment-user",
+		}
+		for i, id := range identifiers {
+			rec, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+1), id, fmt.Sprintf("wrong-secret-pass-%d", i+1))
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.False(t, resp.Success)
+			assert.Equal(t, genericLoginErrorMessage, resp.Message)
+			assert.Empty(t, rec.Header().Values("Set-Cookie"))
+		}
+
+		// Valid credentials from a fresh IP must still be rejected during lockout with identical response.
+		for _, id := range []string{"enrollment-user", "enrollment@example.com"} {
+			rec, resp := postLogin(t, router, "203.0.113.99", id, "enrollment-password")
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.False(t, resp.Success)
+			assert.Equal(t, genericLoginErrorMessage, resp.Message)
+			assert.Empty(t, rec.Header().Values("Set-Cookie"))
+		}
+
+		// Probing near lockout expiry must NOT extend the lockout window (anti-DoS).
+		now = now.Add(14 * time.Minute)
+		rec, resp := postLogin(t, router, "203.0.113.100", "enrollment-user", "wrong-secret-during-lock")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.False(t, resp.Success)
+		assert.Equal(t, genericLoginErrorMessage, resp.Message)
+
+		// 2 minutes later (16 minutes after initial lockout), lockout expires and valid login succeeds.
+		now = now.Add(2 * time.Minute)
+		rec, resp = postLogin(t, router, "203.0.113.101", "enrollment-user", "enrollment-password")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.True(t, resp.Success, rec.Body.String())
+		assert.NotEmpty(t, rec.Header().Values("Set-Cookie"))
+
+		// Verify audit logs capture failed/locked attempts without leaking any passwords.
+		var audits []*model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("category = ? AND success = ?", model.AuditCategoryLogin, false).Order("id ASC").Find(&audits).Error)
+		require.Len(t, audits, 8)
+		assert.Equal(t, "login.failed", audits[0].Action)
+		assert.Equal(t, "login.locked", audits[4].Action)
+		assert.Equal(t, "login.locked", audits[5].Action)
+		assert.Equal(t, "198.51.100.1", audits[0].Ip)
+		assert.Equal(t, user.Id, audits[0].UserId)
+		assert.Equal(t, user.Role, audits[0].ActorRole)
+		encoded, err := common.Marshal(audits)
+		require.NoError(t, err)
+		for _, secret := range []string{"wrong-secret-pass-1", "wrong-secret-during-lock", "enrollment-password"} {
+			assert.NotContains(t, string(encoded), secret)
+		}
+	})
+
+	t.Run("nonexistent identifier enforces lockout and hides raw input in root-only audit logs", func(t *testing.T) {
+		_, _ = setupSecurityEnrollmentTest(t)
+		service.ResetLoginGuard()
+
+		router := gin.New()
+		router.POST("/api/user/login", Login)
+
+		const unknownIdentifier = "unknown-secret-typed-as-user@example.com"
+		const unknownPassword = "super-secret-password-999"
+		variants := []string{
+			unknownIdentifier,
+			strings.ToUpper(unknownIdentifier),
+			" " + unknownIdentifier + " ",
+			"Unknown-Secret-Typed-As-User@Example.com",
+			unknownIdentifier,
+			strings.ToUpper(unknownIdentifier),
+		}
+		for i, id := range variants {
+			rec, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+20), id, unknownPassword)
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.False(t, resp.Success)
+			assert.Equal(t, genericLoginErrorMessage, resp.Message)
+			assert.Empty(t, rec.Header().Values("Set-Cookie"))
+		}
+
+		// Unknown actor failures must be root-only visible and never store raw identifier or password.
+		adminVisible, _, err := model.GetAuditLogs(model.AuditLogFilter{Category: model.AuditCategoryLogin}, 0, 50, common.RoleAdminUser)
+		require.NoError(t, err)
+		assert.Empty(t, adminVisible)
+
+		rootVisible, total, err := model.GetAuditLogs(model.AuditLogFilter{Category: model.AuditCategoryLogin}, 0, 50, common.RoleRootUser)
+		require.NoError(t, err)
+		require.EqualValues(t, 6, total)
+		assert.Equal(t, "login.locked", rootVisible[0].Action)
+		assert.Equal(t, 0, rootVisible[0].UserId)
+		assert.Equal(t, 0, rootVisible[0].ActorRole)
+		assert.Empty(t, rootVisible[0].Username)
+		require.NotNil(t, rootVisible[0].Other.Op)
+		assert.NotEmpty(t, rootVisible[0].Other.Op.Params["identifier_hash"])
+
+		encoded, err := common.Marshal(rootVisible)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encoded), unknownIdentifier)
+		assert.NotContains(t, string(encoded), unknownPassword)
+	})
+
+	t.Run("successful login before threshold resets failure counter", func(t *testing.T) {
+		_, _ = setupSecurityEnrollmentTest(t)
+		service.ResetLoginGuard()
+
+		router := gin.New()
+		router.POST("/api/user/login", Login)
+
+		for i := range 4 {
+			_, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+40), "enrollment-user", "wrong-pass")
+			assert.False(t, resp.Success)
+		}
+		_, resp := postLogin(t, router, "198.51.100.45", "enrollment-user", "enrollment-password")
+		require.True(t, resp.Success)
+
+		for i := range 4 {
+			_, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+50), "enrollment-user", "wrong-pass")
+			assert.False(t, resp.Success)
+		}
+		_, resp = postLogin(t, router, "198.51.100.55", "enrollment-user", "enrollment-password")
+		require.True(t, resp.Success)
+	})
+
+	t.Run("disabled account returns identical generic error and logs non-secret failure", func(t *testing.T) {
+		user, _ := setupSecurityEnrollmentTest(t)
+		require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusDisabled).Error)
+		service.ResetLoginGuard()
+
+		router := gin.New()
+		router.POST("/api/user/login", Login)
+
+		rec, resp := postLogin(t, router, "198.51.100.77", "enrollment-user", "enrollment-password")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.False(t, resp.Success)
+		assert.Equal(t, genericLoginErrorMessage, resp.Message)
+		assert.Empty(t, rec.Header().Values("Set-Cookie"))
+
+		var audit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("category = ? AND success = ?", model.AuditCategoryLogin, false).First(&audit).Error)
+		assert.Equal(t, "login.failed", audit.Action)
+		require.NotNil(t, audit.Other.Op)
+		paramsJSON, err := common.Marshal(audit.Other.Op.Params)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"method":"password","reason":"account_disabled","attempts":1}`, string(paramsJSON))
+		encoded, err := common.Marshal(audit)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encoded), "enrollment-password")
+	})
+}

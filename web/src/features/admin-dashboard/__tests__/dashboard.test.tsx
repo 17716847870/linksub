@@ -1,0 +1,273 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { ThemeProvider } from '@/context/theme-provider'
+import { api } from '@/lib/api'
+import { useSystemConfigStore } from '@/stores/system-config-store'
+
+import { AdminOperationsDashboard } from '../index'
+import type { AdminOperationsDashboardData } from '../types'
+
+vi.mock('@visactor/react-vchart', () => ({
+  VChart: () => <div data-testid='mock-vchart' />,
+}))
+
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: {
+    setCurrentTheme: vi.fn(),
+  },
+}))
+
+function buildFixture(days = 14): AdminOperationsDashboardData {
+  return {
+    generated_at: 1796394000,
+    days,
+    tz_offset_minutes: 480,
+    today_start: 1796313600,
+    today: {
+      active_users: 42,
+      login_users: 55,
+      new_users: 9,
+      top_up_money: 320.5,
+      top_up_credit_usd: 64,
+      top_up_orders: 6,
+      subscription_money: 49.5,
+      subscription_orders: 2,
+      total_revenue_money: 370,
+      paying_users: 7,
+      redemption_quota: 500000,
+      redemption_count: 2,
+      consume_quota: 1500000,
+      request_count: 820,
+      error_count: 10,
+      total_tokens: 940000,
+      referral_rebate_quota: 25000,
+    },
+    yesterday: {
+      active_users: 30,
+      login_users: 40,
+      new_users: 6,
+      top_up_money: 200,
+      top_up_credit_usd: 40,
+      top_up_orders: 4,
+      subscription_money: 0,
+      subscription_orders: 0,
+      total_revenue_money: 200,
+      paying_users: 4,
+      redemption_quota: 0,
+      redemption_count: 0,
+      consume_quota: 1000000,
+      request_count: 600,
+      error_count: 5,
+      total_tokens: 600000,
+      referral_rebate_quota: 10000,
+    },
+    last_7_days: {
+      active_users: 120,
+      new_users: 48,
+      total_revenue_money: 2100,
+      paying_users: 31,
+      consume_quota: 9000000,
+      request_count: 5200,
+      redemption_quota: 1000000,
+    },
+    last_30_days: {
+      active_users: 310,
+      new_users: 185,
+      total_revenue_money: 8600,
+      paying_users: 95,
+      consume_quota: 32000000,
+      request_count: 19400,
+      redemption_quota: 4500000,
+    },
+    platform: {
+      total_users: 1250,
+      enabled_users: 1200,
+      total_paying_users: 250,
+      total_remaining_quota: 25000000,
+      total_consumed_quota: 75000000,
+      all_time_revenue_money: 48200,
+      all_time_top_up_orders: 412,
+      active_subscriptions: 38,
+      enabled_channels: 14,
+      total_channels: 16,
+      total_referral_rebate_quota: 650000,
+    },
+    daily_trend: [
+      {
+        date: '2026-12-04',
+        timestamp: 1796313600,
+        active_users: 42,
+        new_users: 9,
+        top_up_money: 320.5,
+        subscription_money: 49.5,
+        total_revenue_money: 370,
+        order_count: 8,
+        redemption_quota: 500000,
+        consume_quota: 1500000,
+        request_count: 820,
+        error_count: 10,
+        total_tokens: 940000,
+      },
+    ],
+    top_users_today: [
+      {
+        user_id: 7,
+        username: 'plank',
+        consume_quota: 900000,
+        request_count: 320,
+        total_tokens: 520000,
+      },
+    ],
+    top_models_today: [
+      {
+        model_name: 'claude-sonnet-4-5',
+        consume_quota: 1100000,
+        request_count: 480,
+        total_tokens: 680000,
+        active_users: 28,
+      },
+    ],
+    payment_breakdown: [
+      {
+        payment_method: 'alipay',
+        source: 'topup',
+        order_count: 5,
+        total_money: 280,
+        credit_usd: 56,
+      },
+    ],
+    recent_top_ups: [
+      {
+        id: 99,
+        user_id: 7,
+        username: 'plank',
+        source: 'topup',
+        payment_method: 'alipay',
+        amount: 10,
+        money: 50,
+        completed_at: 1796393000,
+      },
+    ],
+  }
+}
+
+let queryClient: QueryClient
+
+beforeEach(() => {
+  useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  queryClient.clear()
+  vi.restoreAllMocks()
+})
+
+function renderDashboard() {
+  return render(
+    <ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <AdminOperationsDashboard />
+      </QueryClientProvider>
+    </ThemeProvider>
+  )
+}
+
+describe('AdminOperationsDashboard', () => {
+  it('loads and renders business KPIs, platform snapshot, and breakdown tables', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: buildFixture(14) },
+    })
+
+    renderDashboard()
+
+    await waitFor(() => {
+      expect(screen.getByText('42')).toBeTruthy()
+    })
+
+    expect(screen.getByText('9')).toBeTruthy()
+    expect(screen.getByText('14 / 16')).toBeTruthy()
+    expect(screen.getAllByText('plank (#7)').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('claude-sonnet-4-5')).toBeTruthy()
+    expect(getSpy).toHaveBeenCalledWith(
+      '/api/data/admin/operations',
+      expect.objectContaining({
+        params: expect.objectContaining({ days: 14 }),
+      })
+    )
+  })
+
+  it('requests updated range when switching between 7d, 14d, and 30d tabs', async () => {
+    const user = userEvent.setup()
+    const getSpy = vi
+      .spyOn(api, 'get')
+      .mockImplementation(async (_url, cfg) => {
+        const days = Number(cfg?.params?.days ?? 14)
+        return {
+          data: { success: true, data: buildFixture(days) },
+        }
+      })
+
+    renderDashboard()
+    await waitFor(() => {
+      expect(screen.getByText('42')).toBeTruthy()
+    })
+
+    await user.click(screen.getByRole('tab', { name: /30/ }))
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith(
+        '/api/data/admin/operations',
+        expect.objectContaining({
+          params: expect.objectContaining({ days: 30 }),
+        })
+      )
+    })
+  })
+
+  it('displays error state and retries when API request fails', async () => {
+    const user = userEvent.setup()
+    const getSpy = vi
+      .spyOn(api, 'get')
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce({
+        data: { success: true, data: buildFixture(14) },
+      })
+
+    renderDashboard()
+
+    const retryButton = await screen.findByRole('button', {
+      name: /retry|重试/i,
+    })
+    await user.click(retryButton)
+
+    await waitFor(() => {
+      expect(screen.getByText('42')).toBeTruthy()
+    })
+    expect(getSpy).toHaveBeenCalledTimes(2)
+  })
+})

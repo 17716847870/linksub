@@ -124,13 +124,21 @@ func main() {
 		}
 	}
 
+	upstreamConf := strings.TrimSpace(os.Getenv("UPSTREAM_CONF"))
+	if upstreamConf == "" {
+		upstreamConf = filepath.Join(workspace, "deploy", "blue-green", "nginx", "conf.d", "active-upstream.conf")
+	}
+	backupDir := strings.TrimSpace(os.Getenv("BACKUP_DIR"))
+	if backupDir == "" {
+		backupDir = filepath.Join(workspace, "backups")
+	}
 	srv := &agentServer{
 		token:        token,
 		workspace:    workspace,
 		composeFile:  composeFile,
 		envFile:      envFile,
-		upstreamConf: filepath.Join(workspace, "deploy", "blue-green", "nginx", "conf.d", "active-upstream.conf"),
-		backupDir:    filepath.Join(workspace, "backups"),
+		upstreamConf: upstreamConf,
+		backupDir:    backupDir,
 		drainTimeout: drainTimeout,
 		jobMap:       make(map[string]*ReleaseJob),
 	}
@@ -269,7 +277,8 @@ func (s *agentServer) listBackups() []BackupInfo {
 	}
 	backups := make([]BackupInfo, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+		name := entry.Name()
+		if entry.IsDir() || !(strings.HasSuffix(name, ".sql") || strings.HasSuffix(name, ".sql.gz") || strings.HasSuffix(name, ".dump")) {
 			continue
 		}
 		info, err := entry.Info()
@@ -363,10 +372,28 @@ func (s *agentServer) runDatabaseBackup(ctx context.Context) (*BackupInfo, error
 		return nil, fmt.Errorf("create backup dir: %w", err)
 	}
 	dbName := s.readEnvValue("POSTGRES_DB", "new-api")
-	filename := fmt.Sprintf("backup-%s.sql", time.Now().Format("20060102-150405"))
+	dbUser := s.readEnvValue("POSTGRES_USER", "root")
+	pgContainer := s.readEnvValue("POSTGRES_CONTAINER", "")
+	backupFormat := strings.ToLower(s.readEnvValue("BACKUP_FORMAT", "sql"))
+
+	dumpArgs := []string{"pg_dump", "-U", dbUser}
+	ext := ".sql"
+	if backupFormat == "custom" {
+		dumpArgs = append(dumpArgs, "-Fc")
+		ext = ".dump"
+	}
+	dumpArgs = append(dumpArgs, dbName)
+
+	filename := fmt.Sprintf("backup-%s%s", time.Now().Format("20060102-150405"), ext)
 	fullPath := filepath.Join(s.backupDir, filename)
 
-	cmd := exec.CommandContext(ctx, "docker", s.composeArgs("exec", "-T", "postgres", "pg_dump", "-U", "root", dbName)...)
+	var dockerArgs []string
+	if pgContainer != "" {
+		dockerArgs = append([]string{"exec", pgContainer}, dumpArgs...)
+	} else {
+		dockerArgs = s.composeArgs(append([]string{"exec", "-T", "postgres"}, dumpArgs...)...)
+	}
+	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
 	cmd.Dir = s.workspace
 	file, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -419,7 +446,7 @@ func (s *agentServer) readEnvValue(key, fallback string) string {
 }
 
 func (s *agentServer) handleBackup(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 	defer cancel()
 	info, err := s.runDatabaseBackup(ctx)
 	if err != nil {

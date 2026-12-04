@@ -24,6 +24,8 @@ x-new-api-common: &new-api-common
     SQL_DSN: postgresql://root:${POSTGRES_PASSWORD:-123456}@postgres:5432/${POSTGRES_DB:-new-api}
     REDIS_CONN_STRING: redis://:${REDIS_PASSWORD:-123456}@redis:6379
     TZ: ${TZ:-Asia/Shanghai}
+    DEBUG: ${DEBUG:-false}
+    DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-zh-CN}
     SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set and shared across blue/green slots}
     CRYPTO_SECRET: ${CRYPTO_SECRET:?CRYPTO_SECRET must be set and shared across blue/green slots}
     ERROR_LOG_ENABLED: ${ERROR_LOG_ENABLED:-true}
@@ -55,7 +57,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 135s
     ports:
-      - "${PUBLIC_PORT:-3000}:80"
+      - "${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-3000}:80"
     volumes:
       - ./deploy/blue-green/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./deploy/blue-green/nginx/maintenance.html:/etc/nginx/html/maintenance.html:ro

@@ -6,8 +6,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,4 +134,76 @@ func TestGetUserFlowQuotaDatesRejectsInvalidTimeRange(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	require.False(t, payload.Success)
 	require.Equal(t, "invalid start_timestamp", payload.Message)
+}
+
+func TestGetAdminOperationsDashboardAuthorizationAndValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.TopUp{}, &model.SubscriptionOrder{}, &model.UserSubscription{},
+		&model.Redemption{}, &model.ReferralRebate{}, &model.Channel{}, &model.Log{},
+	))
+
+	commonUser := model.User{Id: 5001, Username: "ops-common", AffCode: "OPSC", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1}
+	adminUser := model.User{Id: 5002, Username: "ops-admin", AffCode: "OPSA", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1}
+	require.NoError(t, db.Create(&commonUser).Error)
+	require.NoError(t, db.Create(&adminUser).Error)
+
+	commonPAT, _ := createScopedAccessToken(t, commonUser.Id, 0, "log:read")
+	adminPAT, _ := createScopedAccessToken(t, adminUser.Id, 0, "log:read")
+
+	engine := gin.New()
+	engine.GET("/api/data/admin/operations", middleware.AdminAuth(), GetAdminOperationsDashboard)
+
+	t.Run("rejects unauthenticated requests", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/data/admin/operations?days=7&tz_offset=480", nil)
+		engine.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("rejects non-admin users", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/data/admin/operations?days=7&tz_offset=480", nil)
+		req.Header.Set("Authorization", "Bearer "+commonPAT)
+		engine.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	})
+
+	t.Run("rejects invalid days and tz_offset", func(t *testing.T) {
+		for _, url := range []string{
+			"/api/data/admin/operations?days=0",
+			"/api/data/admin/operations?days=365",
+			"/api/data/admin/operations?tz_offset=9999",
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, url, nil)
+			req.Header.Set("Authorization", "Bearer "+adminPAT)
+			engine.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			var resp struct {
+				Success bool `json:"success"`
+			}
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.False(t, resp.Success, url)
+		}
+	})
+
+	t.Run("returns structured dashboard payload for admin", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/data/admin/operations?days=7&tz_offset=480", nil)
+		req.Header.Set("Authorization", "Bearer "+adminPAT)
+		engine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Success bool                            `json:"success"`
+			Data    *model.AdminOperationsDashboard `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success)
+		require.NotNil(t, resp.Data)
+		assert.Equal(t, 7, resp.Data.Days)
+		assert.Equal(t, 480, resp.Data.TzOffsetMinutes)
+		assert.Len(t, resp.Data.DailyTrend, 7)
+	})
 }
