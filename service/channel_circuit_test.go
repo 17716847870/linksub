@@ -1,0 +1,546 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
+)
+
+func TestDynamicCircuitStateMachine(t *testing.T) {
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			var client *redis.Client
+			if backend == "redis" {
+				address := os.Getenv("TEST_REDIS_ADDR")
+				if address == "" {
+					t.Skip("TEST_REDIS_ADDR not configured")
+				}
+				client = redis.NewClient(&redis.Options{Addr: address})
+				require.NoError(t, client.Ping(context.Background()).Err())
+				t.Cleanup(func() { require.NoError(t, client.Close()) })
+			}
+			for _, scenario := range []string{"low error rate", "error ratio", "consecutive failures", "rate limit", "credential scope", "recovery ramp", "stale probe", "warmup failure", "deduplication", "concurrent probes", "expired failures", "cancelled probe"} {
+				t.Run(scenario, func(t *testing.T) {
+					var memory circuitMemory
+					prefix := "test:dynamic:{" + uuid.NewString() + "}:"
+					keys := []string{prefix + "channel", prefix + "key", prefix + "model", prefix + "key_model"}
+					if client != nil {
+						cleanupKeys := slices.Clone(keys)
+						t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), cleanupKeys...).Err()) })
+					}
+					run := func(cmd circuitCommand) circuitResult {
+						if client == nil {
+							return memory.execute(keys, cmd)
+						}
+						encoded, err := common.Marshal(cmd)
+						require.NoError(t, err)
+						raw, err := client.Eval(context.Background(), channelCircuitScript, keys, string(encoded)).Text()
+						require.NoError(t, err)
+						var result circuitResult
+						require.NoError(t, common.Unmarshal([]byte(raw), &result))
+						return result
+					}
+					cmd := circuitCommand{Op: "complete", Token: "request", Now: 1000000, Outcomes: []int{0, 0, 2, 0}, Count: []bool{true, true, true, true}, Samples: []int{0, 0, 0, 0}, Jitter: 20, Limits: circuitLimits{Window: 60000, Threshold: 5, MinSamples: 20, Rate: 50, Base: 30000, Max: 600000}}
+					switch scenario {
+					case "expired failures":
+						for range 4 {
+							run(cmd)
+						}
+						cmd.Now += 60000
+						assert.Empty(t, run(cmd).Events)
+						cmd.Op = "view"
+						assert.Equal(t, 1, run(cmd).States[2].Streak)
+					case "low error rate":
+						for range 20 {
+							cmd.Outcomes[2] = 1
+							run(cmd)
+						}
+						for range 5 {
+							cmd.Outcomes[2] = 2
+							run(cmd)
+							cmd.Outcomes[2] = 1
+							run(cmd)
+						}
+						cmd.Op = "view"
+						state := run(cmd).States[2]
+						assert.Equal(t, "closed", state.Phase)
+						assert.Zero(t, state.Streak)
+					case "error ratio":
+						for range 9 {
+							cmd.Outcomes[2] = 1
+							run(cmd)
+							cmd.Outcomes[2] = 2
+							run(cmd)
+						}
+						cmd.Outcomes[2] = 1
+						run(cmd)
+						cmd.Outcomes[2] = 2
+						result := run(cmd)
+						require.Len(t, result.Events, 1)
+						assert.Equal(t, 2, result.Events[0].Index)
+					case "consecutive failures":
+						for range 4 {
+							assert.Empty(t, run(cmd).Events)
+						}
+						result := run(cmd)
+						require.Len(t, result.Events, 1)
+						assert.Equal(t, int64(1030000), result.Events[0].Until)
+						cmd.Op = "view"
+						states := run(cmd).States
+						assert.Equal(t, "closed", states[0].Phase)
+						assert.Equal(t, "open", states[2].Phase)
+					case "rate limit":
+						cmd.Outcomes = []int{0, 0, 0, 3}
+						cmd.RetryAfter = 120000
+						result := run(cmd)
+						require.Len(t, result.Events, 1)
+						assert.Equal(t, int64(1120000), result.Events[0].Until)
+						cmd.Op = "acquire"
+						cmd.Now = 1119999
+						assert.False(t, run(cmd).Allowed)
+					case "credential scope":
+						cmd.Outcomes = []int{0, 4, 0, 0}
+						run(cmd)
+						cmd.Op = "acquire"
+						assert.False(t, run(cmd).Allowed)
+						keys[2] = prefix + "other_model"
+						keys[3] = prefix + "other_key_model"
+						assert.False(t, run(cmd).Allowed, "same credential is blocked across models")
+						keys[1] = prefix + "other_key"
+						assert.True(t, run(cmd).Allowed, "another key remains usable")
+						if client != nil {
+							t.Cleanup(func() { _ = client.Del(context.Background(), keys...).Err() })
+						}
+					case "deduplication":
+						run(cmd)
+						cmd.Count[2] = false
+						for range 5 {
+							run(cmd)
+						}
+						cmd.Op = "view"
+						assert.Equal(t, 1, run(cmd).States[2].Streak)
+					default:
+						for range 5 {
+							run(cmd)
+						}
+						cmd.Now = 1030000
+						cmd.Op = "acquire"
+						cmd.Token = "probe-a"
+						if scenario == "concurrent probes" {
+							var wg sync.WaitGroup
+							results := make(chan bool, 2)
+							for _, token := range []string{"node-a", "node-b"} {
+								wg.Go(func() { next := cmd; next.Token = token; results <- run(next).Allowed })
+							}
+							wg.Wait()
+							close(results)
+							accepted := 0
+							for allowed := range results {
+								if allowed {
+									accepted++
+								}
+							}
+							assert.Equal(t, 1, accepted)
+							return
+						}
+						require.True(t, run(cmd).Allowed)
+						if scenario == "cancelled probe" {
+							cmd.Op = "abandon"
+							run(cmd)
+							cmd.Op = "view"
+							state := run(cmd).States[2]
+							assert.Empty(t, state.Probe)
+							assert.Zero(t, state.Successes)
+							cmd.Op = "acquire"
+							cmd.Now += 1000
+							cmd.Token = "replacement"
+							assert.True(t, run(cmd).Allowed)
+							return
+						}
+						if scenario == "stale probe" {
+							cmd.Now += 60001
+							cmd.Token = "probe-b"
+							require.True(t, run(cmd).Allowed)
+							cmd.Op = "complete"
+							cmd.Token = "probe-a"
+							cmd.Outcomes[2] = 1
+							run(cmd)
+							cmd.Op = "view"
+							state := run(cmd).States[2]
+							assert.Equal(t, "probe-b", state.Probe)
+							assert.Zero(t, state.Successes)
+							return
+						}
+						other := cmd
+						other.Token = "other"
+						assert.False(t, run(other).Allowed)
+						cmd.Op = "renew"
+						cmd.Now += 45000
+						run(cmd)
+						other.Now = cmd.Now + 20000
+						assert.False(t, run(other).Allowed, "heartbeat preserves the single probe lease")
+						cmd.Op = "complete"
+						cmd.Outcomes[2] = 1
+						run(cmd)
+						cmd.Op = "acquire"
+						assert.False(t, run(cmd).Allowed, "second probe has a gap")
+						cmd.Now += 5000
+						cmd.Token = "probe-b"
+						require.True(t, run(cmd).Allowed)
+						cmd.Op = "complete"
+						result := run(cmd)
+						require.Len(t, result.Events, 1)
+						assert.Equal(t, "recovering", result.Events[0].Phase)
+						cmd.Op = "acquire"
+						cmd.Token = "warm-a"
+						cmd.Samples[2] = 15
+						assert.False(t, run(cmd).Allowed)
+						cmd.Samples[2] = 5
+						require.True(t, run(cmd).Allowed)
+						other = cmd
+						other.Token = "warm-b"
+						assert.False(t, run(other).Allowed, "initial warmup concurrency is one")
+						cmd.Op = "complete"
+						if scenario == "warmup failure" {
+							cmd.Outcomes[2] = 2
+							result := run(cmd)
+							require.Len(t, result.Events, 1)
+							assert.Equal(t, cmd.Now+60000, result.Events[0].Until)
+							return
+						}
+						run(cmd)
+						cmd.Op = "acquire"
+						cmd.Now += 30000
+						cmd.Token = "warm-b"
+						cmd.Samples[2] = 49
+						require.True(t, run(cmd).Allowed)
+						other = cmd
+						other.Token = "warm-c"
+						require.True(t, run(other).Allowed)
+						other.Token = "warm-d"
+						assert.False(t, run(other).Allowed, "second warmup stage concurrency is two")
+						cmd.Now += 30000
+						cmd.Samples[2] = 99
+						assert.True(t, run(cmd).Allowed)
+						cmd.Op = "view"
+						assert.Equal(t, "closed", run(cmd).States[2].Phase)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDynamicCircuitClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		err            *types.NewAPIError
+		outcome, scope int
+	}{
+		{"bad input", types.NewOpenAIError(errors.New("invalid input"), "invalid_request", 400), 0, 0},
+		{"policy rejection", types.NewOpenAIError(errors.New("blocked"), "content_policy_violation", 403), 0, 0},
+		{"cancelled", types.NewError(context.Canceled, types.ErrorCodeDoRequestFailed), 0, 0},
+		{"network", types.NewError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed), 2, 0},
+		{"server error", types.NewOpenAIError(errors.New("unavailable"), "upstream", 503), 2, 2},
+		{"auth", types.NewOpenAIError(errors.New("invalid credential"), "upstream", 401), 4, 1},
+		{"model missing", types.NewOpenAIError(errors.New("model missing"), "model_not_found", 404), 4, 2},
+		{"permission", types.NewOpenAIError(errors.New("no model access"), "permission_denied", 403), 4, 3},
+		{"rate limit", types.NewOpenAIError(errors.New("rate limit"), "rate_limit", 429), 3, 3},
+		{"out of credit", types.NewOpenAIError(errors.New("quota exhausted"), "insufficient_quota", 429), 4, 1},
+		{"local database", types.NewError(errors.New("database"), types.ErrorCodeQueryDataError), 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, scope := classifyChannelCircuitFailure(nil, tc.err, 0)
+			assert.Equal(t, tc.outcome, outcome)
+			assert.Equal(t, tc.scope, scope)
+		})
+	}
+}
+
+func TestDynamicCircuitDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "dynamic_health_test_"}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			oldDB, oldType, oldCache, oldRedis, oldLog := model.DB, common.MainDatabaseType(), common.MemoryCacheEnabled, common.RedisEnabled, constant.ErrorLogEnabled
+			oldOptions, oldPolicy := common.OptionMap, model.CurrentRequestPolicy()
+			model.DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			common.MemoryCacheEnabled = false
+			common.RedisEnabled = false
+			constant.ErrorLogEnabled = false
+			common.OptionMap = map[string]string{}
+			require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Channel{}, &model.Ability{}, &model.User{}))
+			require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Channel{}, &model.Ability{}, &model.User{}))
+			t.Cleanup(func() {
+				channelCircuitBackground.Wait()
+				require.NoError(t, model.UpdateRequestPolicyOptions(oldPolicy.Options))
+				require.NoError(t, db.Migrator().DropTable(&model.Option{}, &model.Ability{}, &model.Channel{}, &model.User{}))
+				model.DB = oldDB
+				common.SetMainDatabaseType(oldType)
+				common.MemoryCacheEnabled = oldCache
+				common.RedisEnabled = oldRedis
+				constant.ErrorLogEnabled = oldLog
+				common.OptionMap = oldOptions
+				channelCircuits = circuitMemory{}
+				require.NoError(t, sqlDB.Close())
+			})
+			versionQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database: %s", version)
+			for _, pair := range [][2]string{
+				{"monitor_setting.dynamic_channel_protection_enabled", "invalid"},
+				{"monitor_setting.channel_failure_rate_percent", "101"},
+				{"monitor_setting.channel_failure_min_samples", "0"},
+				{"monitor_setting.channel_circuit_base_cooldown_seconds", "0"},
+			} {
+				require.Error(t, model.UpdateRequestPolicyOptions(map[string]string{pair[0]: pair[1]}))
+			}
+			require.Error(t, model.UpdateRequestPolicyOptions(map[string]string{"monitor_setting.channel_circuit_base_cooldown_seconds": "100", "monitor_setting.channel_circuit_max_cooldown_seconds": "50"}))
+			for _, cache := range []bool{false, true} {
+				t.Run(fmt.Sprint("cache=", cache), func(t *testing.T) {
+					common.MemoryCacheEnabled = cache
+					channelCircuits = circuitMemory{}
+					require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"monitor_setting.dynamic_channel_protection_enabled": "true"}))
+					on, off := 1, 0
+					highPriority, lowPriority := int64(100), int64(0)
+					high := &model.Channel{Type: 1, Name: "primary", Key: "secret-one\nsecret-two", AutoBan: &on, Status: common.ChannelStatusEnabled, Priority: &highPriority, Models: "model-a,model-b", Group: "default", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
+					backup := &model.Channel{Type: 1, Name: "backup", Key: "backup-secret", AutoBan: &on, Status: common.ChannelStatusEnabled, Priority: &lowPriority, Models: "model-a,model-b", Group: "default"}
+					require.NoError(t, high.Insert())
+					require.NoError(t, backup.Insert())
+					if cache {
+						model.InitChannelCache()
+					}
+					ctx := func() *gin.Context {
+						c, _ := gin.CreateTestContext(httptest.NewRecorder())
+						c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+						c.Set("auto_ban", true)
+						c.Set(common.RequestIdKey, uuid.NewString())
+						return c
+					}
+					first := ctx()
+					require.True(t, PrepareChannelCircuit(first, high, "model-a"))
+					value, _ := first.Get(circuitAttemptContextKey)
+					attempt := value.(*channelCircuitAttempt)
+					cmd := attempt.command
+					cmd.Op = "complete"
+					cmd.Outcomes = []int{0, 0, 2, 0}
+					cmd.Count = []bool{true, true, true, true}
+					cmd.Jitter = 20
+					for range 5 {
+						channelCircuits.execute(attempt.keys, cmd)
+					}
+					AbandonChannelCircuit(first)
+					selectChannel := func(c *gin.Context, name string) *model.Channel {
+						selected, _, err := SelectChannelForRequest(c, name, &RetryParam{Ctx: c, TokenGroup: "default", ModelName: name, Retry: common.GetPointer(0)})
+						require.Nil(t, err)
+						AbandonChannelCircuit(c)
+						return selected
+					}
+					assert.Equal(t, backup.Id, selectChannel(ctx(), "model-a").Id)
+					assert.Equal(t, high.Id, selectChannel(ctx(), "model-b").Id)
+					var stored model.Channel
+					require.NoError(t, db.First(&stored, high.Id).Error)
+					assert.Equal(t, common.ChannelStatusEnabled, stored.Status, "dynamic state never rewrites manual channel status")
+					pinned := ctx()
+					GetChannelConstraints(pinned).AddPin(dto.ChannelPin{ChannelId: high.Id, Source: dto.PinSourceToken, Rank: 0})
+					_, _, selectionErr := SelectChannelForRequest(pinned, "model-a", &RetryParam{Ctx: pinned, TokenGroup: "default", ModelName: "model-a"})
+					require.NotNil(t, selectionErr)
+					assert.Equal(t, 503, selectionErr.StatusCode)
+					require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"monitor_setting.dynamic_channel_protection_enabled": "false"}))
+					assert.Equal(t, high.Id, selectChannel(ctx(), "model-a").Id)
+					var option model.Option
+					require.NoError(t, db.Where(&model.Option{Key: "monitor_setting.dynamic_channel_protection_enabled"}).First(&option).Error)
+					assert.Equal(t, "false", option.Value)
+					require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"monitor_setting.dynamic_channel_protection_enabled": "true"}))
+					high.AutoBan = &off
+					require.NoError(t, db.Model(high).Update("auto_ban", 0).Error)
+					if cache {
+						model.InitChannelCache()
+					}
+					assert.Equal(t, high.Id, selectChannel(ctx(), "model-a").Id)
+					high.AutoBan = &on
+					require.NoError(t, db.Model(high).Update("auto_ban", 1).Error)
+					if cache {
+						model.InitChannelCache()
+					}
+					channelCircuits = circuitMemory{}
+					first = ctx()
+					require.True(t, PrepareChannelCircuit(first, high, "model-a"))
+					value, _ = first.Get(circuitAttemptContextKey)
+					attempt = value.(*channelCircuitAttempt)
+					brokenKey := attempt.key
+					cmd = attempt.command
+					cmd.Op = "complete"
+					cmd.Outcomes = []int{0, 4, 0, 0}
+					cmd.Count = []bool{true, true, true, true}
+					channelCircuits.execute(attempt.keys, cmd)
+					AbandonChannelCircuit(first)
+					next := ctx()
+					require.True(t, PrepareChannelCircuit(next, high, "model-b"))
+					value, _ = next.Get(circuitAttemptContextKey)
+					assert.NotEqual(t, brokenKey, value.(*channelCircuitAttempt).key)
+					AbandonChannelCircuit(next)
+					require.True(t, model.UpdateChannelStatus(high.Id, "", common.ChannelStatusManuallyDisabled, "manual"))
+					assert.Equal(t, backup.Id, selectChannel(ctx(), "model-b").Id)
+					require.NoError(t, db.Where("channel_id IN ?", []int{high.Id, backup.Id}).Delete(&model.Ability{}).Error)
+					require.NoError(t, db.Delete(&model.Channel{}, []int{high.Id, backup.Id}).Error)
+				})
+			}
+		})
+	}
+}
+
+func TestDynamicCircuitRetryAfterAndDeduplication(t *testing.T) {
+	oldRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		channelCircuitBackground.Wait()
+		common.RedisEnabled = oldRedis
+		channelCircuits = circuitMemory{}
+	})
+	on := 1
+	channel := &model.Channel{Id: 900001, Status: common.ChannelStatusEnabled, AutoBan: &on, Key: "secret", Name: "test"}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	require.True(t, PrepareChannelCircuit(c, channel, "model"))
+	ObserveChannelUpstreamResponse(c, &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{"120"}}})
+	value, _ := c.Get(circuitAttemptContextKey)
+	attempt := value.(*channelCircuitAttempt)
+	assert.Equal(t, int64(120000), attempt.retryAfter)
+	AbandonChannelCircuit(c)
+	for range 2 {
+		require.True(t, PrepareChannelCircuit(c, channel, "model"))
+		FinishChannelCircuit(c, types.NewOpenAIError(errors.New("bad gateway"), "upstream", 502), false)
+	}
+	value, _ = c.Get(circuitAttemptContextKey)
+	attempt = value.(*channelCircuitAttempt)
+	cmd := attempt.command
+	cmd.Op = "view"
+	assert.Equal(t, 1, channelCircuits.execute(attempt.keys, cmd).States[2].Streak)
+	assert.NotContains(t, strings.Join(attempt.keys, " "), "secret")
+}
+
+func TestDynamicCircuitSafeRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		attempts    int
+		written     bool
+		old         bool
+		wantHandled bool
+	}{
+		{"rate limit can switch", 429, 1, false, false, false},
+		{"second attempt stops", 429, 2, false, false, true},
+		{"stream already started", 429, 1, true, false, true},
+		{"unknown upstream execution", 503, 1, false, false, true},
+		{"deadline budget", 429, 1, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Set("auto_ban", true)
+			RequestPolicy(c).Attempts = tc.attempts
+			if tc.written {
+				c.Writer.WriteHeaderNow()
+			}
+			if tc.old {
+				common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-16*time.Second))
+			}
+			decision, handled := DynamicChannelRetryDecision(c, types.NewOpenAIError(errors.New("upstream"), "upstream", tc.status))
+			assert.Equal(t, tc.wantHandled, handled)
+			if handled {
+				assert.Equal(t, "stop", decision.Action)
+			}
+		})
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set("auto_ban", true)
+	RequestPolicy(c).Attempts = 1
+	_, handled := DynamicChannelRetryDecision(c, types.NewError(&net.OpError{Op: "dial", Err: errors.New("refused")}, types.ErrorCodeDoRequestFailed))
+	assert.False(t, handled)
+	c.Set("auto_ban", false)
+	_, handled = DynamicChannelRetryDecision(c, types.NewError(errors.New("unknown"), types.ErrorCodeDoRequestFailed))
+	assert.False(t, handled, "channel opt-out bypasses new retry policy")
+}
+
+func TestDynamicCircuitNeutralAndMappedErrors(t *testing.T) {
+	oldRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		channelCircuitBackground.Wait()
+		common.RedisEnabled = oldRedis
+		channelCircuits = circuitMemory{}
+	})
+	on := 1
+	mapping := `{"alias-a":"real-model","alias-b":"real-model"}`
+	channel := &model.Channel{Id: 900002, Status: common.ChannelStatusEnabled, AutoBan: &on, Key: "secret", ModelMapping: &mapping, Name: "test"}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	require.True(t, PrepareChannelCircuit(c, channel, "alias-a"))
+	ObserveChannelUpstreamResponse(c, &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)}}})
+	value, _ := c.Get(circuitAttemptContextKey)
+	attempt := value.(*channelCircuitAttempt)
+	assert.Greater(t, attempt.retryAfter, int64(110000))
+	FinishChannelCircuit(c, types.NewOpenAIError(errors.New("mapped rate limit"), "upstream", 400), false)
+	cmd := attempt.command
+	cmd.Op = "view"
+	states := channelCircuits.execute(attempt.keys, cmd).States
+	assert.Equal(t, "open", states[3].Phase, "raw upstream 429 is preserved across status remapping")
+	second, _ := gin.CreateTestContext(httptest.NewRecorder())
+	second.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	assert.False(t, PrepareChannelCircuit(second, channel, "alias-b"), "aliases share the same upstream model circuit")
+	on = 0
+	assert.True(t, PrepareChannelCircuit(second, channel, "alias-b"), "channel switch immediately bypasses a cooldown")
+	AbandonChannelCircuit(second)
+}
