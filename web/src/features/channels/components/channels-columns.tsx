@@ -58,7 +58,7 @@ import {
   createServerError,
   translateServerText,
 } from '@/lib/server-error-message'
-import { truncateText } from '@/lib/utils'
+import { cn, truncateText } from '@/lib/utils'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -346,6 +346,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const isTagRow = isTagAggregateRow(channel)
   const balance = channel.balance || 0
   const usedQuota = channel.used_quota || 0
+  const todayUsedQuota = channel.today_used_quota || 0
   const [isUpdating, setIsUpdating] = useState(false)
   const [rawBalanceResponse, setRawBalanceResponse] = useState<string | null>(
     null
@@ -387,6 +388,24 @@ export function BalanceCell({ channel }: { channel: Channel }) {
           })
         )
       : usedFull
+  const todayUsedFull = withSuffix(
+    formatQuotaWithCurrency(todayUsedQuota, {
+      digitsLarge: 2,
+      digitsSmall: 4,
+      abbreviate: true,
+      showSymbol: layout !== 'card',
+    })
+  )
+  const todayUsedDisplay =
+    todayUsedFull.length > MAX_INLINE_BALANCE_CHARS
+      ? withSuffix(
+          formatQuotaWithCurrency(todayUsedQuota, {
+            compact: true,
+            locale,
+            showSymbol: layout !== 'card',
+          })
+        )
+      : todayUsedFull
   const remainingDisplay =
     remainingFull.length > MAX_INLINE_BALANCE_CHARS
       ? withSuffix(
@@ -398,35 +417,66 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         )
       : remainingFull
   const usedLabel = `${t('Used:')} ${usedFull}`
+  const todayUsedLabel = `${t('Today used:')} ${todayUsedFull}`
   const remainingLabel = `${t('Remaining:')} ${remainingFull}`
   const maskedUsedLabel = `${t('Used:')} ${SENSITIVE_MASK}`
+  const maskedTodayUsedLabel = `${t('Today used:')} ${SENSITIVE_MASK}`
   const maskedRemainingLabel = `${t('Remaining:')} ${SENSITIVE_MASK}`
 
-  // Tag row: only show cumulative used quota
+  const todayUsedRow = (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <span
+            className={cn(
+              'inline-flex w-fit cursor-help items-center gap-1 text-[11px] leading-tight tabular-nums',
+              layout === 'card' ? 'px-0' : 'px-1.5',
+              todayUsedQuota > 0
+                ? 'text-info font-medium'
+                : 'text-muted-foreground'
+            )}
+          >
+            <span>{t('Today')}</span>
+            <span>{sensitiveVisible ? todayUsedDisplay : SENSITIVE_MASK}</span>
+          </span>
+        }
+      />
+      <TooltipContent>
+        <p>{sensitiveVisible ? todayUsedLabel : maskedTodayUsedLabel}</p>
+        <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
+      </TooltipContent>
+    </Tooltip>
+  )
+
+  // Tag row: show cumulative and today used quota
   if (isTagRow) {
     return (
       <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <StatusBadge
-                label={
-                  sensitiveVisible
-                    ? `${t('Used:')} ${usedDisplay}`
-                    : maskedUsedLabel
-                }
-                variant='neutral'
-                size='sm'
-                copyable={false}
-                showDot={false}
-                className='-ml-1.5 cursor-help'
-              />
-            }
-          />
-          <TooltipContent>
-            <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-          </TooltipContent>
-        </Tooltip>
+        <div className='-ml-1.5 flex flex-col gap-0.5'>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <StatusBadge
+                  label={
+                    sensitiveVisible
+                      ? `${t('Used:')} ${usedDisplay}`
+                      : maskedUsedLabel
+                  }
+                  variant='neutral'
+                  size='sm'
+                  copyable={false}
+                  showDot={false}
+                  className='w-fit cursor-help'
+                />
+              }
+            />
+            <TooltipContent>
+              <p>{sensitiveVisible ? todayUsedLabel : maskedTodayUsedLabel}</p>
+              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
+            </TooltipContent>
+          </Tooltip>
+          {todayUsedRow}
+        </div>
       </TooltipProvider>
     )
   }
@@ -528,49 +578,53 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 
   return (
     <TooltipProvider>
-      <div className='-ml-1.5 flex items-center gap-1'>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <StatusBadge
-                label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
-                variant='neutral'
-                size='sm'
-                copyable={false}
-                showDot={false}
-                className='cursor-help'
-              />
-            }
-          />
-          <TooltipContent>
-            <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-          </TooltipContent>
-        </Tooltip>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              isInferenceChannel ? (
-                <Button
-                  variant='ghost'
+      <div className='-ml-1.5 flex flex-col gap-0.5'>
+        <div className='flex items-center gap-1'>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <StatusBadge
+                  label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
+                  variant='neutral'
                   size='sm'
-                  className='h-auto rounded-full p-0'
-                  aria-haspopup='dialog'
-                  onClick={handleClickUpdate}
-                >
-                  {remainingBadge}
-                </Button>
-              ) : (
-                remainingBadge
-              )
-            }
-          />
-          <TooltipContent>
-            <p>{remainingTooltipLabel}</p>
-            {channel.type !== 57 && !isInferenceChannel && (
-              <p>{t('Click to update balance')}</p>
-            )}
-          </TooltipContent>
-        </Tooltip>
+                  copyable={false}
+                  showDot={false}
+                  className='cursor-help'
+                />
+              }
+            />
+            <TooltipContent>
+              <p>{sensitiveVisible ? todayUsedLabel : maskedTodayUsedLabel}</p>
+              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
+            </TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                isInferenceChannel ? (
+                  <Button
+                    variant='ghost'
+                    size='sm'
+                    className='h-auto rounded-full p-0'
+                    aria-haspopup='dialog'
+                    onClick={handleClickUpdate}
+                  >
+                    {remainingBadge}
+                  </Button>
+                ) : (
+                  remainingBadge
+                )
+              }
+            />
+            <TooltipContent>
+              <p>{remainingTooltipLabel}</p>
+              {channel.type !== 57 && !isInferenceChannel && (
+                <p>{t('Click to update balance')}</p>
+              )}
+            </TooltipContent>
+          </Tooltip>
+        </div>
+        {todayUsedRow}
       </div>
 
       <CodexUsageDialog

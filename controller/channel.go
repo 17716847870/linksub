@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -158,6 +159,88 @@ func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm
 	return query
 }
 
+const channelTodayQuotaCacheTTL = 10 * time.Second
+
+type channelTodayQuotaCacheKey struct {
+	db        *gorm.DB
+	logDB     *gorm.DB
+	startTime int64
+	endTime   int64
+}
+
+type channelTodayQuotaCacheEntry struct {
+	quotas    map[int]int64
+	expiresAt time.Time
+}
+
+var (
+	channelTodayQuotaCacheMu sync.Mutex
+	channelTodayQuotaCache   = make(map[channelTodayQuotaCacheKey]channelTodayQuotaCacheEntry)
+)
+
+func attachChannelTodayUsedQuota(c *gin.Context, channels []*model.Channel) {
+	if len(channels) == 0 {
+		return
+	}
+	now := time.Now()
+	_, defaultOffsetSec := now.Zone()
+	tzOffsetMinutes := defaultOffsetSec / 60
+	if rawOffset := c.Query("tz_offset"); rawOffset != "" {
+		if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= -720 && parsed <= 840 {
+			tzOffsetMinutes = parsed
+		}
+	}
+	loc := time.FixedZone("client", tzOffsetMinutes*60)
+	localNow := now.In(loc)
+	todayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc).Unix()
+	tomorrowStart := todayStart + 86400
+
+	cacheKey := channelTodayQuotaCacheKey{
+		db:        model.DB,
+		logDB:     model.LOG_DB,
+		startTime: todayStart,
+		endTime:   tomorrowStart,
+	}
+	channelTodayQuotaCacheMu.Lock()
+	if entry, ok := channelTodayQuotaCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+		quotas := entry.quotas
+		channelTodayQuotaCacheMu.Unlock()
+		for _, ch := range channels {
+			if ch != nil {
+				ch.TodayUsedQuota = quotas[ch.Id]
+			}
+		}
+		return
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	quotas, err := model.GetChannelsUsedQuotaByRange(todayStart, tomorrowStart)
+	if err != nil {
+		common.SysError(common.LogText("failed to query channel today used quota: %s", err.Error()))
+		return
+	}
+
+	channelTodayQuotaCacheMu.Lock()
+	if len(channelTodayQuotaCache) >= 64 {
+		for k, v := range channelTodayQuotaCache {
+			if !now.Before(v.expiresAt) {
+				delete(channelTodayQuotaCache, k)
+			}
+		}
+	}
+	channelTodayQuotaCache[cacheKey] = channelTodayQuotaCacheEntry{
+		quotas:    quotas,
+		expiresAt: now.Add(channelTodayQuotaCacheTTL),
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	for _, ch := range channels {
+		if ch != nil {
+			ch.TodayUsedQuota = quotas[ch.Id]
+		}
+	}
+}
+
 func GetChannelOps(c *gin.Context) {
 	snapshot := model.CurrentRequestPolicy()
 	automaticDisable, source := snapshot.DynamicChannelProtectionEnabled, "global"
@@ -262,6 +345,7 @@ func GetAllChannels(c *gin.Context) {
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
 	}
+	attachChannelTodayUsedQuota(c, channelData)
 
 	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
 	var results []struct {
@@ -457,6 +541,7 @@ func SearchChannels(c *gin.Context) {
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
 	}
+	attachChannelTodayUsedQuota(c, pagedData)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

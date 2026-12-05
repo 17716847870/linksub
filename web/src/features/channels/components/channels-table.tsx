@@ -231,6 +231,8 @@ export function ChannelsTable() {
     [groupsData]
   )
 
+  const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), [])
+
   // Fetch channels data
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   const { data, isLoading, isFetching, refetch } = useQuery({
@@ -252,6 +254,7 @@ export function ChannelsTable() {
       tag_mode: enableTagMode,
       id_sort: idSort,
       ...sortParams,
+      tz_offset: tzOffsetMinutes,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
     }),
@@ -276,6 +279,7 @@ export function ChannelsTable() {
             tag_mode: enableTagMode,
             id_sort: idSort,
             ...sortParams,
+            tz_offset: tzOffsetMinutes,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
           })
@@ -298,6 +302,7 @@ export function ChannelsTable() {
             tag_mode: enableTagMode,
             id_sort: idSort,
             ...sortParams,
+            tz_offset: tzOffsetMinutes,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
           })

@@ -2,13 +2,19 @@ package model
 
 import (
 	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func setupChannelStatusTest(t *testing.T) {
@@ -156,5 +162,86 @@ func TestAutoDisableKeepsManualDisable(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestGetChannelsUsedQuotaByRangeDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				if os.Getenv("TEST_MYSQL_DSN") == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+			case "postgres":
+				if os.Getenv("TEST_POSTGRES_DSN") == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+			}
+
+			db, err := gorm.Open(driver, &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: "ch_today_quota_test_"},
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+
+			oldDB, oldLog := DB, LOG_DB
+			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			DB, LOG_DB = db, db
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&Log{}))
+				DB, LOG_DB = oldDB, oldLog
+				common.SetDatabaseTypes(oldMainType, oldLogType)
+				initCol()
+				require.NoError(t, sqlDB.Close())
+			})
+
+			var version string
+			versionQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("%s database version: %s", dialect, version)
+
+			require.NoError(t, db.AutoMigrate(&Log{}))
+
+			loc := time.FixedZone("UTC+8", 8*3600)
+			todayStart := time.Date(2026, 12, 5, 0, 0, 0, 0, loc).Unix()
+			tomorrowStart := todayStart + 86400
+
+			rows := []Log{
+				// Channel 10: two consumes + one refund today -> 500000 + 250000 - 100000 = 650000
+				{UserId: 1, ChannelId: 10, Type: LogTypeConsume, Quota: 500000, CreatedAt: todayStart},
+				{UserId: 2, ChannelId: 10, Type: LogTypeConsume, Quota: 250000, CreatedAt: todayStart + 3600},
+				{UserId: 1, ChannelId: 10, Type: LogTypeRefund, Quota: 100000, CreatedAt: todayStart + 7200},
+				// Channel 10: error & topup logs today (excluded), yesterday & tomorrow consumes (excluded)
+				{UserId: 1, ChannelId: 10, Type: LogTypeError, Quota: 999999, CreatedAt: todayStart + 100},
+				{UserId: 1, ChannelId: 10, Type: LogTypeTopup, Quota: 888888, CreatedAt: todayStart + 200},
+				{UserId: 1, ChannelId: 10, Type: LogTypeConsume, Quota: 777777, CreatedAt: todayStart - 1},
+				{UserId: 1, ChannelId: 10, Type: LogTypeConsume, Quota: 666666, CreatedAt: tomorrowStart},
+				// Channel 20: refund exceeds consume today (e.g. yesterday's async task refunded) -> clamped to 0 (omitted)
+				{UserId: 1, ChannelId: 20, Type: LogTypeConsume, Quota: 100000, CreatedAt: todayStart + 60},
+				{UserId: 1, ChannelId: 20, Type: LogTypeRefund, Quota: 300000, CreatedAt: todayStart + 120},
+				// Channel 0: excluded
+				{UserId: 1, ChannelId: 0, Type: LogTypeConsume, Quota: 400000, CreatedAt: todayStart + 60},
+			}
+			require.NoError(t, db.Create(&rows).Error)
+
+			got, err := GetChannelsUsedQuotaByRange(todayStart, tomorrowStart)
+			require.NoError(t, err)
+			assert.Equal(t, map[int]int64{10: 650000}, got)
+		})
 	}
 }

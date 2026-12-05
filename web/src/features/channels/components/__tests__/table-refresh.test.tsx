@@ -32,7 +32,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
+import { aggregateChannelsByTag } from '../../lib'
 import type { Channel } from '../../types'
+import { BalanceCell } from '../channels-columns'
 import { ChannelsProvider } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
 
@@ -149,7 +151,51 @@ it('refetches the channel list with the current filters and marks Refresh busy w
 
   await waitFor(() => expect(searchCalls()).toHaveLength(2))
   expect(searchCalls()[1][1]?.params).toEqual(searchCalls()[0][1]?.params)
+  expect(searchCalls()[0][1]?.params).toMatchObject({
+    tz_offset: expect.any(Number),
+  })
   expect(refresh).toHaveAttribute('aria-busy', 'true')
   release()
   await waitFor(() => expect(refresh).toHaveAttribute('aria-busy', 'false'))
+})
+
+it('displays today used quota in BalanceCell and aggregates it for tag rows', () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+
+  const chA: Channel = {
+    ...channel('ch-a'),
+    id: 11,
+    tag: 'pool',
+    used_quota: 5000000,
+    today_used_quota: 1500000,
+  }
+  const chB: Channel = {
+    ...channel('ch-b'),
+    id: 12,
+    tag: 'pool',
+    used_quota: 2000000,
+    today_used_quota: 500000,
+  }
+
+  const [tagRow] = aggregateChannelsByTag([chA, chB])
+  expect(tagRow.used_quota).toBe(7000000)
+  expect(tagRow.today_used_quota).toBe(2000000)
+
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <ChannelsProvider>
+          <BalanceCell channel={chA} />
+          <BalanceCell channel={tagRow} />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+
+  expect(screen.getAllByText('Today')).toHaveLength(2)
+  expect(screen.getByText('$3')).toBeInTheDocument()
+  expect(screen.getByText('$4')).toBeInTheDocument()
 })

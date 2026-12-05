@@ -40,6 +40,7 @@ type Channel struct {
 	Models             string  `json:"models"`
 	Group              string  `json:"group" gorm:"type:varchar(64);default:'default'"`
 	UsedQuota          int64   `json:"used_quota" gorm:"bigint;default:0"`
+	TodayUsedQuota     int64   `json:"today_used_quota" gorm:"-"`
 	ModelMapping       *string `json:"model_mapping" gorm:"type:text"`
 	//MaxInputTokens     *int    `json:"max_input_tokens" gorm:"default:0"`
 	StatusCodeMapping *string `json:"status_code_mapping" gorm:"type:varchar(1024);default:''"`
@@ -933,6 +934,39 @@ func updateChannelUsedQuota(id int, quota int) {
 	if err != nil {
 		common.SysLog(common.LogText("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
+}
+
+// GetChannelsUsedQuotaByRange returns net consumed quota per channel in [startTime, endTime).
+func GetChannelsUsedQuotaByRange(startTime int64, endTime int64) (map[int]int64, error) {
+	result := make(map[int]int64)
+	if endTime <= startTime {
+		return result, nil
+	}
+	logDB := LOG_DB
+	if logDB == nil {
+		logDB = DB
+	}
+	if logDB == nil || !logDB.Migrator().HasTable(&Log{}) {
+		return result, nil
+	}
+	var rows []struct {
+		ChannelId int   `gorm:"column:channel_id"`
+		UsedQuota int64 `gorm:"column:used_quota"`
+	}
+	err := logDB.Model(&Log{}).
+		Select("channel_id, COALESCE(SUM(CASE WHEN type = ? THEN -quota ELSE quota END), 0) AS used_quota", LogTypeRefund).
+		Where("type IN ? AND created_at >= ? AND created_at < ? AND channel_id > 0", []int{LogTypeConsume, LogTypeRefund}, startTime, endTime).
+		Group("channel_id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.UsedQuota > 0 {
+			result[row.ChannelId] = row.UsedQuota
+		}
+	}
+	return result, nil
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {

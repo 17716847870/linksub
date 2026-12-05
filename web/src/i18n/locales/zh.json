@@ -6865,6 +6865,7 @@
     "Today": "今天",
     "Today starts at {{time}}": "今日统计起止自 {{time}}",
     "Today sub revenue: {{amount}}": "今日订阅实付：{{amount}}",
+    "Today used:": "今日已用：",
     "Today: {{amount}}": "今日：{{amount}}",
     "Today's Active Users": "今日活跃人数",
     "Today's Consumption": "今日消耗",

@@ -6865,6 +6865,7 @@
     "Today": "今日",
     "Today starts at {{time}}": "本日の集計開始: {{time}}",
     "Today sub revenue: {{amount}}": "本日のサブスク売上: {{amount}}",
+    "Today used:": "本日使用：",
     "Today: {{amount}}": "本日: {{amount}}",
     "Today's Active Users": "本日のアクティブ人数",
     "Today's Consumption": "本日の消費額",

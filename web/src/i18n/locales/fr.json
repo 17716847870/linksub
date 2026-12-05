@@ -6865,6 +6865,7 @@
     "Today": "Aujourd'hui",
     "Today starts at {{time}}": "Journée comptée depuis {{time}}",
     "Today sub revenue: {{amount}}": "Abonnements aujourd'hui : {{amount}}",
+    "Today used:": "Utilisé aujourd'hui :",
     "Today: {{amount}}": "Aujourd'hui : {{amount}}",
     "Today's Active Users": "Utilisateurs actifs aujourd'hui",
     "Today's Consumption": "Consommation aujourd'hui",
