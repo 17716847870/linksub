@@ -39,6 +39,7 @@ const defaults = {
   TopupGroupRatio: '{"vip":1.2}',
   UserUsableGroups: '{"default":"Standard access","vip":"Premium access"}',
   GroupGroupRatio: '{}',
+  GroupRatioExpr: '{}',
   AutoGroups: '["default","vip"]',
   MaxTokenAutoGroups: 5,
   DefaultUseAutoGroup: false,
@@ -50,16 +51,20 @@ const schema = z.object({
   TopupGroupRatio: z.string(),
   UserUsableGroups: z.string(),
   GroupGroupRatio: z.string(),
+  GroupRatioExpr: z.string().optional(),
   AutoGroups: z.string(),
   MaxTokenAutoGroups: positiveIntegerSchema('Enter a positive integer'),
   DefaultUseAutoGroup: z.boolean(),
   GroupSpecialUsableGroup: z.string(),
 })
 
+type FixtureValues = z.infer<typeof schema>
+
 function Fixture(props: {
-  onSave?: (values: typeof defaults) => Promise<void>
+  onSave?: (values: FixtureValues) => Promise<void>
   initial?: Partial<typeof defaults>
   isSaving?: boolean
+  modelOptions?: string[]
 }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const form = useForm({
@@ -73,6 +78,7 @@ function Fixture(props: {
         form={form}
         onSave={props.onSave ?? (async () => {})}
         isSaving={props.isSaving ?? false}
+        modelOptions={props.modelOptions}
       />
     </SettingsPageProvider>
   )
@@ -117,7 +123,7 @@ describe('group settings workspace', () => {
 
   it('prepends consecutive new groups and saves them without changing existing settings', async () => {
     const user = userEvent.setup()
-    const onSave = vi.fn(async (_values: typeof defaults) => {})
+    const onSave = vi.fn(async (_values: FixtureValues) => {})
     render(<Fixture onSave={onSave} />)
 
     await user.click(screen.getByRole('button', { name: 'Add group' }))
@@ -128,7 +134,9 @@ describe('group settings workspace', () => {
         .map((input) => input.value)
     ).toEqual(['group_2', 'group_1', 'default', 'vip'])
 
-    await user.click(screen.getByRole('button', { name: 'Save group settings' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
     await waitFor(() => expect(onSave).toHaveBeenCalled())
     const saved = onSave.mock.calls[0][0]
     expect(JSON.parse(saved.GroupRatio)).toEqual({
@@ -184,7 +192,7 @@ describe('group settings workspace', () => {
 
   it('reorders and removes auto groups with named controls and saves across sections', async () => {
     const user = userEvent.setup()
-    const onSave = vi.fn(async (_values: typeof defaults) => {})
+    const onSave = vi.fn(async (_values: FixtureValues) => {})
     render(<Fixture onSave={onSave} />)
     await user.click(screen.getByRole('tab', { name: 'Auto group order' }))
     const list = screen.getByRole('list', { name: 'Auto group order' })
@@ -201,7 +209,9 @@ describe('group settings workspace', () => {
     expect(screen.getByRole('button', { name: 'Move vip up' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Move vip down' })).toBeDisabled()
     await user.click(screen.getByRole('tab', { name: 'Pricing groups' }))
-    await user.click(screen.getByRole('button', { name: 'Save group settings' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
     await waitFor(() => expect(onSave).toHaveBeenCalled())
     expect(onSave.mock.calls[0]?.[0]).toEqual(
       expect.objectContaining({
@@ -213,7 +223,7 @@ describe('group settings workspace', () => {
 
   it('reorders from the drag handle with arrow keys, preserves unknown groups and saves the new order', async () => {
     const user = userEvent.setup()
-    const onSave = vi.fn(async (_values: typeof defaults) => {})
+    const onSave = vi.fn(async (_values: FixtureValues) => {})
     render(
       <Fixture
         onSave={onSave}
@@ -244,7 +254,9 @@ describe('group settings workspace', () => {
     )
     expect(screen.getByText('Not in pricing table')).toBeVisible()
     await user.click(screen.getByRole('tab', { name: 'Pricing groups' }))
-    await user.click(screen.getByRole('button', { name: 'Save group settings' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
     await waitFor(() => expect(onSave).toHaveBeenCalled())
     expect(JSON.parse(onSave.mock.calls[0][0].AutoGroups)).toEqual([
       'vip',
@@ -276,7 +288,7 @@ describe('group settings workspace', () => {
 
   it('opens the auto section and focuses its invalid limit when saving from another section', async () => {
     const user = userEvent.setup()
-    const onSave = vi.fn(async (_values: typeof defaults) => {})
+    const onSave = vi.fn(async (_values: FixtureValues) => {})
     render(<Fixture onSave={onSave} />)
     await user.click(screen.getByRole('tab', { name: 'Auto group order' }))
     fireEvent.change(
@@ -286,7 +298,9 @@ describe('group settings workspace', () => {
       { target: { value: '0' } }
     )
     await user.click(screen.getByRole('tab', { name: 'Pricing groups' }))
-    await user.click(screen.getByRole('button', { name: 'Save group settings' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
     await waitFor(() =>
       expect(
         screen.getByRole('tab', { name: 'Auto group order' })
@@ -341,5 +355,99 @@ describe('group settings workspace', () => {
     expect(
       screen.getAllByRole('textbox', { name: 'Group description' })[1]
     ).toHaveValue('Updated description')
+  })
+
+  it('manages fixed and per-model dynamic special ratios together while preserving general rules', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn(async (_values: FixtureValues) => {})
+    const generalPeakExpr = 'hour("Asia/Shanghai") >= 9 ? 0.15 : 0.2'
+    render(
+      <Fixture
+        onSave={onSave}
+        modelOptions={['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017']}
+        initial={{
+          GroupRatio: '{"default":1,"ds":0.2,"downstream":1}',
+          GroupGroupRatio: '{"downstream":{"ds":0.17}}',
+          GroupRatioExpr: JSON.stringify({
+            'ds::deepseek-v4.1-flash': generalPeakExpr,
+          }),
+        }}
+      />
+    )
+
+    await user.click(screen.getByRole('tab', { name: 'Special ratio rules' }))
+    expect(
+      screen.getByRole('button', { name: 'Rules for downstream' })
+    ).toBeVisible()
+    expect(screen.getByText('All models')).toBeVisible()
+    expect(screen.getByText('0.17')).toBeVisible()
+
+    // Open add override dialog for downstream and switch to Specific model (dynamic)
+    await user.click(screen.getByRole('button', { name: 'Add ratio override' }))
+    const dialog = screen.getByRole('dialog')
+    await user.click(
+      within(dialog).getByRole('tab', { name: 'Specific model (dynamic)' })
+    )
+
+    // Pick billing group "ds"
+    await user.click(
+      within(dialog).getByRole('combobox', { name: 'Select a group' })
+    )
+    await user.click(screen.getByRole('option', { name: 'ds' }))
+
+    // Enter model "deepseek-v4.1-flash" — general rule preview and Copy button appear
+    const modelInput = within(dialog).getByRole('combobox', { name: 'Model' })
+    await user.type(modelInput, 'deepseek-v4.1-flash')
+    expect(
+      within(dialog).getByText(/General rule for this model/i)
+    ).toBeVisible()
+
+    // Copy general rule and customize to 0.13 / 0.17
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Copy general rule' })
+    )
+    const exprBox = within(dialog).getByLabelText('Ratio or time expression')
+    expect(exprBox).toHaveValue(generalPeakExpr)
+
+    // Invalid expression disables Add and shows alert
+    fireEvent.change(exprBox, { target: { value: 'p * 0.1' } })
+    expect(within(dialog).getByRole('alert')).toBeVisible()
+    expect(within(dialog).getByRole('button', { name: 'Add' })).toBeDisabled()
+
+    // Valid custom expression enables Add and saves cleanly
+    const downstreamExpr = 'hour("Asia/Shanghai") >= 9 ? 0.13 : 0.17'
+    fireEvent.change(exprBox, { target: { value: downstreamExpr } })
+    const addButton = within(dialog).getByRole('button', { name: 'Add' })
+    expect(addButton).toBeEnabled()
+    await user.click(addButton)
+
+    // Unified table now displays both All models (0.17) and deepseek-v4.1-flash (Dynamic)
+    expect(screen.getByText('deepseek-v4.1-flash')).toBeVisible()
+    expect(screen.getByText('Dynamic')).toBeVisible()
+
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    const saved = onSave.mock.calls[0][0]
+    expect(JSON.parse(saved.GroupGroupRatio)).toEqual({
+      downstream: { ds: 0.17 },
+    })
+    expect(JSON.parse(saved.GroupRatioExpr ?? '{}')).toEqual({
+      'ds::deepseek-v4.1-flash': generalPeakExpr,
+      'downstream=>ds::deepseek-v4.1-flash': downstreamExpr,
+    })
+
+    // Removing the user group removes both its static and model rules, keeping general rules intact
+    await user.click(screen.getByRole('button', { name: 'Remove downstream' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Save group settings' })
+    )
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2))
+    const savedAfterRemove = onSave.mock.calls[1][0]
+    expect(JSON.parse(savedAfterRemove.GroupGroupRatio)).toEqual({})
+    expect(JSON.parse(savedAfterRemove.GroupRatioExpr ?? '{}')).toEqual({
+      'ds::deepseek-v4.1-flash': generalPeakExpr,
+    })
   })
 })

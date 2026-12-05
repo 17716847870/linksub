@@ -70,6 +70,7 @@ type GroupFormValues = {
   TopupGroupRatio: string
   UserUsableGroups: string
   GroupGroupRatio: string
+  GroupRatioExpr?: string
   AutoGroups: string
   MaxTokenAutoGroups: number
   DefaultUseAutoGroup: boolean
@@ -80,12 +81,14 @@ type GroupRatioFormProps = {
   form: UseFormReturn<GroupFormValues>
   onSave: (values: GroupFormValues) => Promise<void>
   isSaving: boolean
+  modelOptions?: string[]
 }
 
 export const GroupRatioForm = memo(function GroupRatioForm({
   form,
   onSave,
   isSaving,
+  modelOptions,
 }: GroupRatioFormProps) {
   const { t } = useTranslation()
   const values = useWatch({ control: form.control })
@@ -171,6 +174,8 @@ export const GroupRatioForm = memo(function GroupRatioForm({
             topupGroupRatio={values.TopupGroupRatio ?? ''}
             userUsableGroups={values.UserUsableGroups ?? ''}
             groupGroupRatio={values.GroupGroupRatio ?? ''}
+            groupRatioExpr={values.GroupRatioExpr}
+            modelOptions={modelOptions}
             autoGroups={values.AutoGroups ?? ''}
             maxTokenAutoGroupsField={
               <FormField
@@ -335,6 +340,33 @@ export const GroupRatioForm = memo(function GroupRatioForm({
                 </FormItem>
               )}
             />
+
+            {values.GroupRatioExpr !== undefined && (
+              <FormField
+                control={form.control}
+                name='GroupRatioExpr'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Group ratio overrides')}</FormLabel>
+                    <FormControl>
+                      <JsonCodeEditor
+                        value={field.value ?? '{}'}
+                        onChange={field.onChange}
+                        name={field.name}
+                        onBlur={field.onBlur}
+                        textareaRef={field.ref}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'JSON map of "userGroup=>billingGroup::model" or "billingGroup::model" to a numeric ratio or time expression.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            )}
 
             <FormField
               control={form.control}

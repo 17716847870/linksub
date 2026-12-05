@@ -18,7 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { describe, expect, it } from 'vitest'
 
-import { buildPricingChanges, type ModelPricingConfig } from '../api'
+import {
+  buildGroupRatioExprPricingChanges,
+  buildPricingChanges,
+  type ModelPricingConfig,
+} from '../api'
 import {
   applyPriceSyncSelections,
   applyPricingDraft,
@@ -303,4 +307,92 @@ it('tracks per-model group ratio overrides, ignores key order, and preserves the
     'deepseek-v4-flash': { billing_expr: 'tier("base", p * 0.3 + c * 1.2)' },
   })
   expect(synced[key]).toEqual(before[key])
+})
+
+it('diffs only group_ratio_expr per model without promoting built-in expressions', () => {
+  const key = 'billing_setting.group_ratio_expr'
+  const generalExpr = 'hour("Asia/Shanghai") >= 9 ? 0.15 : 0.2'
+  const userExpr = 'hour("Asia/Shanghai") >= 9 ? 0.13 : 0.17'
+  const beforeJson = JSON.stringify({
+    'ds::deepseek-v4.1-flash': generalExpr,
+    'vip=>ds::legacy-model': '0.1',
+  })
+  const snapshot: ModelPricingConfig = {
+    options: pricingOptions({
+      'billing_setting.billing_mode': JSON.stringify({
+        'deepseek-v4.1-flash': 'tiered_expr',
+        'gpt-5': 'tiered_expr',
+      }),
+      'billing_setting.billing_expr': JSON.stringify({
+        'deepseek-v4.1-flash': 'tier("base", p * 1 + c * 4)',
+        'gpt-5': 'tier("base", p * 2 + c * 8)',
+      }),
+      [key]: beforeJson,
+    }),
+    empty_version: 'empty',
+    entries: [
+      {
+        model_name: 'deepseek-v4.1-flash',
+        version: 'v-ds',
+        configured: {
+          'billing_setting.billing_mode': 'tiered_expr',
+          'billing_setting.billing_expr': 'tier("base", p * 1 + c * 4)',
+          [key]: { ds: generalExpr },
+        },
+        effective: {},
+      },
+      {
+        model_name: 'gpt-5',
+        version: 'v-gpt5',
+        configured: {},
+        effective: {
+          'billing_setting.billing_mode': 'tiered_expr',
+          'billing_setting.billing_expr': 'tier("base", p * 2 + c * 8)',
+        },
+      },
+      {
+        model_name: 'legacy-model',
+        version: 'v-legacy',
+        configured: {
+          ModelRatio: 1,
+          [key]: { 'vip=>ds': '0.1' },
+        },
+        effective: {},
+      },
+    ],
+  }
+
+  expect(
+    buildGroupRatioExprPricingChanges(snapshot, beforeJson, beforeJson)
+  ).toEqual([])
+
+  const afterJson = JSON.stringify({
+    'ds::deepseek-v4.1-flash': generalExpr,
+    'vip=>ds::deepseek-v4.1-flash': userExpr,
+    'vip=>ds::gpt-5': '0.5',
+  })
+
+  expect(
+    buildGroupRatioExprPricingChanges(snapshot, beforeJson, afterJson)
+  ).toEqual([
+    {
+      model_name: 'deepseek-v4.1-flash',
+      expected_version: 'v-ds',
+      pricing: {
+        'billing_setting.billing_mode': 'tiered_expr',
+        'billing_setting.billing_expr': 'tier("base", p * 1 + c * 4)',
+        [key]: { ds: generalExpr, 'vip=>ds': userExpr },
+      },
+    },
+    {
+      model_name: 'legacy-model',
+      expected_version: 'v-legacy',
+      pricing: { ModelRatio: 1 },
+    },
+    {
+      model_name: 'gpt-5',
+      expected_version: 'v-gpt5',
+      pricing: { [key]: { 'vip=>ds': '0.5' } },
+    },
+  ])
 })

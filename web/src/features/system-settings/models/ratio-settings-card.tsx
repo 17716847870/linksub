@@ -30,12 +30,14 @@ import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
+  buildGroupRatioExprPricingChanges,
   buildPricingChanges,
   useModelPricing,
   useSaveModelPricing,
   type ModelPricingConfig,
 } from '@/features/model-pricing/api'
 import { pricingOptions } from '@/features/model-pricing/pricing'
+import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -138,6 +140,7 @@ const createGroupSchema = (t: Translate) =>
     TopupGroupRatio: createJsonStringField(t),
     UserUsableGroups: createJsonStringField(t),
     GroupGroupRatio: createJsonStringField(t),
+    GroupRatioExpr: createJsonStringField(t).optional(),
     AutoGroups: createJsonStringField(t, {
       predicate: (parsed) =>
         Array.isArray(parsed) &&
@@ -180,6 +183,9 @@ export function RatioSettingsCard({
 
   const pricingQuery = useModelPricing()
   const savePricing = useSaveModelPricing()
+  const { models: pricingModels } = usePricingData(
+    visibleTabs.includes('groups')
+  )
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)
   useEffect(() => {
@@ -187,6 +193,19 @@ export function RatioSettingsCard({
       setPricingBaseline(pricingQuery.data)
     }
   }, [pricingBaseline, pricingQuery.data])
+
+  const groupModelOptions = useMemo(() => {
+    const names = new Set<string>()
+    for (const entry of pricingBaseline?.entries ?? []) {
+      names.add(entry.model_name)
+    }
+    for (const model of pricingModels) {
+      names.add(model.model_name)
+    }
+    return [...names]
+      .filter((name) => name.trim() !== '')
+      .sort((a, b) => a.localeCompare(b))
+  }, [pricingBaseline, pricingModels])
   const modelDefaults = useMemo(
     () =>
       pricingBaseline
@@ -247,11 +266,15 @@ export function RatioSettingsCard({
     modelNormalizedDefaults.current
   )
 
+  const initialGroupRatioExpr =
+    groupDefaults.GroupRatioExpr ?? initialModelDefaults.GroupRatioExpr ?? '{}'
+
   const groupNormalizedDefaults = useRef({
     GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
     TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
     UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
     GroupGroupRatio: normalizeJsonString(groupDefaults.GroupGroupRatio),
+    GroupRatioExpr: normalizeJsonString(initialGroupRatioExpr),
     AutoGroups: normalizeJsonString(groupDefaults.AutoGroups),
     MaxTokenAutoGroups: groupDefaults.MaxTokenAutoGroups,
     DefaultUseAutoGroup: groupDefaults.DefaultUseAutoGroup,
@@ -293,6 +316,7 @@ export function RatioSettingsCard({
       TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
       UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
       GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
+      GroupRatioExpr: formatJsonForTextarea(initialGroupRatioExpr),
       AutoGroups: formatJsonForTextarea(groupDefaults.AutoGroups),
       GroupSpecialUsableGroup: formatJsonForTextarea(
         groupDefaults.GroupSpecialUsableGroup
@@ -340,11 +364,16 @@ export function RatioSettingsCard({
   }, [modelDefaults, modelForm])
 
   useEffect(() => {
+    const nextGroupRatioExpr =
+      groupDefaults.GroupRatioExpr ??
+      initialModelDefaults.GroupRatioExpr ??
+      '{}'
     groupNormalizedDefaults.current = {
       GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
       TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
       UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
       GroupGroupRatio: normalizeJsonString(groupDefaults.GroupGroupRatio),
+      GroupRatioExpr: normalizeJsonString(nextGroupRatioExpr),
       AutoGroups: normalizeJsonString(groupDefaults.AutoGroups),
       MaxTokenAutoGroups: groupDefaults.MaxTokenAutoGroups,
       DefaultUseAutoGroup: groupDefaults.DefaultUseAutoGroup,
@@ -359,12 +388,29 @@ export function RatioSettingsCard({
       TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
       UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
       GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
+      GroupRatioExpr: formatJsonForTextarea(nextGroupRatioExpr),
       AutoGroups: formatJsonForTextarea(groupDefaults.AutoGroups),
       GroupSpecialUsableGroup: formatJsonForTextarea(
         groupDefaults.GroupSpecialUsableGroup
       ),
     })
-  }, [groupDefaults, groupForm])
+  }, [groupDefaults, initialModelDefaults.GroupRatioExpr, groupForm])
+
+  useEffect(() => {
+    const baselineExpr =
+      pricingBaseline?.options['billing_setting.group_ratio_expr']
+    if (baselineExpr === undefined) return
+    if (groupForm.getFieldState('GroupRatioExpr').isDirty) return
+    const normalized = normalizeJsonString(baselineExpr)
+    if (normalized === groupNormalizedDefaults.current.GroupRatioExpr) return
+    groupNormalizedDefaults.current = {
+      ...groupNormalizedDefaults.current,
+      GroupRatioExpr: normalized,
+    }
+    groupForm.setValue('GroupRatioExpr', formatJsonForTextarea(baselineExpr), {
+      shouldDirty: false,
+    })
+  }, [pricingBaseline, groupForm])
 
   const saveModelRatios = useCallback(
     async (values: ModelFormValues) => {
@@ -419,7 +465,7 @@ export function RatioSettingsCard({
 
   const saveGroupRatios = useCallback(
     async (values: GroupFormValues) => {
-      const normalized = {
+      const normalizedOptionValues = {
         GroupRatio: normalizeJsonString(values.GroupRatio),
         TopupGroupRatio: normalizeJsonString(values.TopupGroupRatio),
         UserUsableGroups: normalizeJsonString(values.UserUsableGroups),
@@ -431,6 +477,41 @@ export function RatioSettingsCard({
           values.GroupSpecialUsableGroup
         ),
       }
+      const normalizedGroupRatioExpr = normalizeJsonString(
+        values.GroupRatioExpr ?? '{}'
+      )
+
+      const groupRatioExprChanged =
+        normalizedGroupRatioExpr !==
+        groupNormalizedDefaults.current.GroupRatioExpr
+
+      let savedPricingChanges = false
+      if (groupRatioExprChanged) {
+        try {
+          const snapshot =
+            pricingBaseline ?? (await pricingQuery.refetch()).data ?? null
+          if (!snapshot) {
+            toast.error(t('Failed to load model pricing'))
+            return
+          }
+          const changes = buildGroupRatioExprPricingChanges(
+            snapshot,
+            groupNormalizedDefaults.current.GroupRatioExpr,
+            normalizedGroupRatioExpr
+          )
+          if (changes.length > 0) {
+            await savePricing.mutateAsync(changes)
+            savedPricingChanges = true
+          }
+          groupNormalizedDefaults.current = {
+            ...groupNormalizedDefaults.current,
+            GroupRatioExpr: normalizedGroupRatioExpr,
+          }
+        } catch (error) {
+          handleServerError(error)
+          return
+        }
+      }
 
       // Map form field names to API keys (most are 1:1, except GroupSpecialUsableGroup)
       const apiKeyMap: Record<string, string> = {
@@ -439,19 +520,36 @@ export function RatioSettingsCard({
       }
 
       const updates = (
-        Object.keys(normalized) as Array<keyof typeof normalized>
+        Object.keys(normalizedOptionValues) as Array<
+          keyof typeof normalizedOptionValues
+        >
       ).filter(
-        (key) => normalized[key] !== groupNormalizedDefaults.current[key]
+        (key) =>
+          normalizedOptionValues[key] !== groupNormalizedDefaults.current[key]
       )
 
       for (const key of updates) {
         const apiKey = apiKeyMap[key] || key
-        await updateOption.mutateAsync({ key: apiKey, value: normalized[key] })
+        await updateOption.mutateAsync({
+          key: apiKey,
+          value: normalizedOptionValues[key],
+        })
       }
 
-      groupNormalizedDefaults.current = normalized
+      groupNormalizedDefaults.current = {
+        ...groupNormalizedDefaults.current,
+        ...normalizedOptionValues,
+      }
+
+      if (savedPricingChanges) {
+        const refreshed = await pricingQuery.refetch()
+        setPricingBaseline(refreshed.data ?? null)
+        if (updates.length === 0) {
+          toast.success(t('Setting updated successfully'))
+        }
+      }
     },
-    [updateOption]
+    [t, updateOption, pricingBaseline, pricingQuery, savePricing]
   )
 
   const handleResetRatios = useCallback(() => {
@@ -523,7 +621,8 @@ export function RatioSettingsCard({
         <GroupRatioForm
           form={groupForm}
           onSave={saveGroupRatios}
-          isSaving={updateOption.isPending}
+          isSaving={updateOption.isPending || savePricing.isPending}
+          modelOptions={groupModelOptions}
         />
       )
     }

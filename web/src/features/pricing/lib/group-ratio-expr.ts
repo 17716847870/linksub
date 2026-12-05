@@ -117,6 +117,30 @@ export function splitGroupRatioExprKey(key: string): [string, string] | null {
   return [group, model]
 }
 
+export function parseGroupRatioExprMap(value?: string): Record<string, string> {
+  const trimmed = value?.trim()
+  if (!trimmed) return {}
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed)
+    ) {
+      return {}
+    }
+    const result: Record<string, string> = {}
+    for (const [key, expr] of Object.entries(parsed)) {
+      if (typeof expr === 'string') {
+        result[key] = expr
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
 export function groupRatioExprsEqual(
   left: Record<string, string> = {},
   right: Record<string, string> = {}

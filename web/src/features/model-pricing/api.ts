@@ -27,6 +27,7 @@ import { t } from 'i18next'
 import {
   GROUP_RATIO_EXPR_OPTION,
   groupRatioExprsEqual,
+  splitGroupRatioExprKey,
 } from '@/features/pricing/lib/group-ratio-expr'
 import { pluginExpressionsEqual } from '@/features/pricing/lib/plugin-pricing'
 import type {
@@ -213,6 +214,62 @@ export function buildPricingChanges(
       pricing['billing_setting.billing_mode'] = 'tiered_expr'
       pricing['billing_setting.billing_expr'] =
         newValues['billing_setting.billing_expr']
+    }
+    changes.push({
+      model_name: name,
+      expected_version: entry?.version ?? snapshot.empty_version,
+      pricing,
+    })
+  }
+  return changes
+}
+
+function parseGroupRatioExprsByModel(
+  raw: string
+): Map<string, Record<string, string>> {
+  const trimmed = raw.trim()
+  if (!trimmed) return new Map()
+  const parsed: unknown = JSON.parse(trimmed)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(t('Pricing must be a JSON object'))
+  }
+  const byModel = new Map<string, Record<string, string>>()
+  for (const [key, value] of Object.entries(parsed)) {
+    const parts = splitGroupRatioExprKey(key)
+    if (!parts || typeof value !== 'string') {
+      throw new Error(t('Invalid pricing value'))
+    }
+    const [scope, modelName] = parts
+    const existing = byModel.get(modelName) ?? {}
+    existing[scope] = value
+    byModel.set(modelName, existing)
+  }
+  return byModel
+}
+
+// Diffs only `billing_setting.group_ratio_expr` entries so group-settings edits
+// never touch billing modes, expressions, or promote built-in prices to overrides.
+export function buildGroupRatioExprPricingChanges(
+  snapshot: ModelPricingConfig,
+  beforeJson: string,
+  afterJson: string
+): ModelPricingChange[] {
+  const previous = parseGroupRatioExprsByModel(beforeJson)
+  const next = parseGroupRatioExprsByModel(afterJson)
+  const entries = new Map(
+    snapshot.entries.map((entry) => [entry.model_name, entry])
+  )
+  const changes: ModelPricingChange[] = []
+  for (const name of new Set([...previous.keys(), ...next.keys()])) {
+    const oldOverrides = previous.get(name) ?? {}
+    const newOverrides = next.get(name) ?? {}
+    if (groupRatioExprsEqual(oldOverrides, newOverrides)) continue
+    const entry = entries.get(name)
+    const pricing: PricingValues = { ...entry?.configured }
+    if (Object.keys(newOverrides).length > 0) {
+      pricing[GROUP_RATIO_EXPR_OPTION] = newOverrides
+    } else {
+      delete pricing[GROUP_RATIO_EXPR_OPTION]
     }
     changes.push({
       model_name: name,
