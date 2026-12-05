@@ -38,6 +38,7 @@ import {
   getQuotaTypeLabels,
 } from '../constants'
 import { getModelQuotaType, parseTags } from '../lib/filters'
+import { evaluateGroupRatioExpr } from '../lib/group-ratio-expr'
 import type { PricingModel, PricingVendor } from '../types'
 
 type FilterOption = {
@@ -200,11 +201,25 @@ export const PricingSidebar = memo(function PricingSidebar(
       value: FILTER_ALL,
       label: t('All Groups'),
     },
-    ...props.groups.map((group) => ({
-      value: group,
-      label: group,
-      suffix: formatGroupRatio(props.groupRatios?.[group]),
-    })),
+    ...props.groups.map((group) => {
+      let effectiveRatio: number | undefined
+      for (const model of props.models) {
+        const expr = model.group_ratio_expr?.[group]
+        if (!expr) continue
+        const evaluated = evaluateGroupRatioExpr(expr)
+        if (
+          evaluated !== null &&
+          (effectiveRatio === undefined || evaluated < effectiveRatio)
+        ) {
+          effectiveRatio = evaluated
+        }
+      }
+      return {
+        value: group,
+        label: group,
+        suffix: formatGroupRatio(effectiveRatio ?? props.groupRatios?.[group]),
+      }
+    }),
   ]
 
   const quotaOptions: FilterOption[] = [

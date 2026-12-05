@@ -2,11 +2,14 @@ package service
 
 import (
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -122,13 +125,52 @@ func GetGroupsEnabledModels(groups []string) []string {
 	return models
 }
 
-// GetUserGroupRatio 获取用户使用某个分组的倍率
-// userGroup 用户分组
-// group 需要获取倍率的分组
+// GetUserGroupRatio 获取用户使用某个分组的当前展示倍率，优先级与计费链路一致：
+// 1. 用户分组 × 计费分组 × 模型动态倍率（GroupRatioExpr["<userGroup>=><group>::<model>"]）
+// 2. 用户分组 × 计费分组固定特殊倍率（GroupGroupRatio[userGroup][group]）
+// 3. 计费分组 × 模型动态倍率（GroupRatioExpr["<group>::<model>"]）
+// 4. 计费分组基础倍率（GroupRatio[group]）
 func GetUserGroupRatio(userGroup, group string) float64 {
-	ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group)
-	if ok {
+	return GetUserGroupRatioAt(userGroup, group, time.Now())
+}
+
+// GetUserGroupRatioAt evaluates the effective display ratio for (userGroup, group) at now.
+func GetUserGroupRatioAt(userGroup, group string, now time.Time) float64 {
+	allExprs := billing_setting.GetGroupRatioExprCopy()
+
+	if userGroup != "" {
+		if ratio, ok := resolveScopeDisplayRatioAt(allExprs, billing_setting.GroupRatioScope(userGroup, group), now); ok {
+			return ratio
+		}
+	}
+	if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
+		return ratio
+	}
+	if ratio, ok := resolveScopeDisplayRatioAt(allExprs, group, now); ok {
 		return ratio
 	}
 	return ratio_setting.GetGroupRatio(group)
+}
+
+func resolveScopeDisplayRatioAt(exprs map[string]string, targetScope string, now time.Time) (float64, bool) {
+	if targetScope == "" || len(exprs) == 0 {
+		return 0, false
+	}
+	found := false
+	var minRatio float64
+	for key, expr := range exprs {
+		scope, _, ok := billing_setting.SplitGroupRatioExprKey(key)
+		if !ok || scope != targetScope || strings.TrimSpace(expr) == "" {
+			continue
+		}
+		ratio, err := billingexpr.RunGroupRatioExprAt(expr, now)
+		if err != nil {
+			continue
+		}
+		if !found || ratio < minRatio {
+			minRatio = ratio
+			found = true
+		}
+	}
+	return minRatio, found
 }
