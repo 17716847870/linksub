@@ -30,6 +30,7 @@ import {
 } from './billing-expression/types'
 
 export const GROUP_RATIO_EXPR_OPTION = 'billing_setting.group_ratio_expr'
+export const GROUP_RATIO_SCOPE_SEPARATOR = '=>'
 
 export const DEEPSEEK_PEAK_CONDITION =
   'weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18))'
@@ -58,17 +59,59 @@ export type GroupRatioBranch = {
   isFallback: boolean
 }
 
+export type ParsedGroupRatioScope = {
+  userGroup: string
+  billingGroup: string
+}
+
+export function buildGroupRatioScope(
+  userGroup: string,
+  billingGroup: string
+): string {
+  const trimmedUser = userGroup.trim()
+  const trimmedBilling = billingGroup.trim()
+  if (!trimmedUser) return trimmedBilling
+  return `${trimmedUser}${GROUP_RATIO_SCOPE_SEPARATOR}${trimmedBilling}`
+}
+
+export function parseGroupRatioScope(
+  scope: string
+): ParsedGroupRatioScope | null {
+  if (!scope || scope !== scope.trim() || scope.includes('::')) {
+    return null
+  }
+  const sepIndex = scope.indexOf(GROUP_RATIO_SCOPE_SEPARATOR)
+  if (sepIndex === -1) {
+    return { userGroup: '', billingGroup: scope }
+  }
+  const userGroup = scope.slice(0, sepIndex)
+  const billingGroup = scope.slice(
+    sepIndex + GROUP_RATIO_SCOPE_SEPARATOR.length
+  )
+  if (
+    !userGroup ||
+    !billingGroup ||
+    userGroup !== userGroup.trim() ||
+    billingGroup !== billingGroup.trim() ||
+    billingGroup.includes(GROUP_RATIO_SCOPE_SEPARATOR)
+  ) {
+    return null
+  }
+  return { userGroup, billingGroup }
+}
+
+export function formatGroupRatioScope(scope: string): string {
+  const parsed = parseGroupRatioScope(scope)
+  if (!parsed || !parsed.userGroup) return scope
+  return `${parsed.userGroup} → ${parsed.billingGroup}`
+}
+
 export function splitGroupRatioExprKey(key: string): [string, string] | null {
   const separator = key.indexOf('::')
   if (separator < 1) return null
   const group = key.slice(0, separator)
   const model = key.slice(separator + 2)
-  if (
-    !group.trim() ||
-    !model.trim() ||
-    group !== group.trim() ||
-    model !== model.trim()
-  ) {
+  if (!parseGroupRatioScope(group) || !model.trim() || model !== model.trim()) {
     return null
   }
   return [group, model]

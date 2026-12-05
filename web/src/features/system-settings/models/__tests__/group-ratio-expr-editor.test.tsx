@@ -134,3 +134,37 @@ it('blocks commit when a group ratio override expression is invalid and allows r
     groupRatioExpr: {},
   })
 })
+
+it('supports adding both general and user-group-specific dynamic overrides on the same billing group', async () => {
+  const user = userEvent.setup()
+  const ref = renderEditor({
+    name: 'deepseek-v4-flash',
+    billingMode: 'tiered_expr',
+    billingExpr: 'tier("base", p * 0.3 + c * 1.2)',
+    groupRatioExpr: { b: `${DEEPSEEK_PEAK_CONDITION} ? 0.15 : 0.2` },
+  })
+
+  const userGroupInput = screen.getByLabelText('User group')
+  await user.type(userGroupInput, 'partner')
+  const groupInput = screen.getByLabelText('Select group')
+  await user.type(groupInput, 'b')
+  await user.click(screen.getByRole('button', { name: 'Add group override' }))
+
+  const textarea = screen.getByLabelText(
+    'Ratio expression for group partner → b'
+  )
+  await user.clear(textarea)
+  await user.type(textarea, '0.13')
+
+  let committed = null
+  await act(async () => {
+    committed = await ref.current?.commitDraft()
+  })
+  expect(committed).toMatchObject({
+    name: 'deepseek-v4-flash',
+    groupRatioExpr: {
+      b: `${DEEPSEEK_PEAK_CONDITION} ? 0.15 : 0.2`,
+      'partner=>b': '0.13',
+    },
+  })
+})

@@ -818,14 +818,16 @@ func TestHandleGroupRatio_ModelGroupOverride(t *testing.T) {
 	})
 
 	const peakOffPeakExpr = `weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? 0.15 : 0.2`
+	const partnerPeakExpr = `weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? 0.13 : 0.17`
 	overrides, err := common.Marshal(map[string]string{
-		"b::deepseek-v4-flash":    peakOffPeakExpr,
-		"free::deepseek-v4-flash": "0",
+		"b::deepseek-v4-flash":          peakOffPeakExpr,
+		"partner=>b::deepseek-v4-flash": partnerPeakExpr,
+		"free::deepseek-v4-flash":       "0",
 	})
 	require.NoError(t, err)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
 		"group_ratio_setting.group_ratio":       `{"a":0.4,"b":0.2,"free":1}`,
-		"group_ratio_setting.group_group_ratio": `{"vip":{"b":0.9}}`,
+		"group_ratio_setting.group_group_ratio": `{"vip":{"b":0.17},"partner":{"b":0.18}}`,
 		"billing_setting.billing_mode":          `{"deepseek-v4-flash":"tiered_expr","other-model":"tiered_expr"}`,
 		"billing_setting.billing_expr":          `{"deepseek-v4-flash":"tier(\"base\", p * 2 + c * 4)","other-model":"tier(\"base\", p * 2 + c * 4)"}`,
 		billing_setting.GroupRatioExprOption:    string(overrides),
@@ -849,10 +851,15 @@ func TestHandleGroupRatio_ModelGroupOverride(t *testing.T) {
 		{"group a keeps base ratio at off-peak", "deepseek-v4-flash", "default", "a", "", offPeakTime, 0.4, false, false},
 		{"group b uses 0.15 at peak", "deepseek-v4-flash", "default", "b", "", peakTime, 0.15, false, false},
 		{"group b uses 0.2 at off-peak", "deepseek-v4-flash", "default", "b", "", offPeakTime, 0.2, false, false},
-		{"model override beats GroupGroupRatio", "deepseek-v4-flash", "vip", "b", "", peakTime, 0.15, false, false},
-		{"other model still uses GroupGroupRatio", "other-model", "vip", "b", "", peakTime, 0.9, true, false},
-		{"auto group switch applies override", "deepseek-v4-flash", "default", "a", "b", peakTime, 0.15, false, false},
-		{"reasoning suffix inherits base model override", "deepseek-v4-flash-max", "default", "b", "", peakTime, 0.15, false, false},
+		{"user special ratio beats general model override at peak", "deepseek-v4-flash", "vip", "b", "", peakTime, 0.17, true, false},
+		{"user special ratio beats general model override at off-peak", "deepseek-v4-flash", "vip", "b", "", offPeakTime, 0.17, true, false},
+		{"user-group model dynamic override beats static special ratio at peak", "deepseek-v4-flash", "partner", "b", "", peakTime, 0.13, true, false},
+		{"user-group model dynamic override beats static special ratio at off-peak", "deepseek-v4-flash", "partner", "b", "", offPeakTime, 0.17, true, false},
+		{"user-group model override inherits reasoning suffix", "deepseek-v4-flash-max", "partner", "b", "", peakTime, 0.13, true, false},
+		{"other model still falls back to user static special ratio", "other-model", "partner", "b", "", peakTime, 0.18, true, false},
+		{"auto group switch applies general override", "deepseek-v4-flash", "default", "a", "b", peakTime, 0.15, false, false},
+		{"auto group switch applies user-group model override", "deepseek-v4-flash", "partner", "a", "b", peakTime, 0.13, true, false},
+		{"reasoning suffix inherits general model override", "deepseek-v4-flash-max", "default", "b", "", peakTime, 0.15, false, false},
 		{"zero override marks free model", "deepseek-v4-flash", "default", "free", "", peakTime, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

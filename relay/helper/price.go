@@ -35,11 +35,18 @@ func modelPriceNotConfiguredError(c *gin.Context, modelName string, userId int) 
 }
 
 // HandleGroupRatio checks for "auto_group" in the context and updates the group ratio and relayInfo.UsingGroup if present.
-// Precedence: model × group ratio override > user group special ratio (GroupGroupRatio) > group base ratio (GroupRatio).
+// Precedence:
+//  1. user group × billing group × model dynamic ratio override (GroupRatioExpr["<userGroup>=><usingGroup>::<model>"])
+//  2. user group × billing group special ratio (GroupGroupRatio[userGroup][usingGroup])
+//  3. billing group × model dynamic ratio override (GroupRatioExpr["<usingGroup>::<model>"])
+//  4. billing group base ratio (GroupRatio[usingGroup])
 func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hosttypes.GroupRatioInfo {
 	groupRatioInfo := hosttypes.GroupRatioInfo{
 		GroupRatio:        1.0, // default ratio
 		GroupSpecialRatio: -1,
+	}
+	if relayInfo == nil {
+		return groupRatioInfo
 	}
 
 	// check auto group
@@ -52,32 +59,43 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	}
 
 	now := time.Now()
-	if relayInfo != nil && !relayInfo.StartTime.IsZero() {
+	if !relayInfo.StartTime.IsZero() {
 		now = relayInfo.StartTime
 	}
 
-	if overrideRatio, ok := resolveModelGroupRatioOverride(relayInfo, now); ok {
+	// 1. User-group-specific model × billing-group dynamic ratio override (highest priority)
+	if relayInfo.UserGroup != "" {
+		userScope := billing_setting.GroupRatioScope(relayInfo.UserGroup, relayInfo.UsingGroup)
+		if overrideRatio, ok := resolveModelGroupRatioOverride(relayInfo, userScope, now); ok {
+			groupRatioInfo.GroupSpecialRatio = overrideRatio
+			groupRatioInfo.GroupRatio = overrideRatio
+			groupRatioInfo.HasSpecialRatio = true
+			return groupRatioInfo
+		}
+	}
+
+	// 2. User-group × billing-group static special ratio (strictly takes precedence over general model overrides)
+	userGroupRatio, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup)
+	if ok {
+		groupRatioInfo.GroupSpecialRatio = userGroupRatio
+		groupRatioInfo.GroupRatio = userGroupRatio
+		groupRatioInfo.HasSpecialRatio = true
+		return groupRatioInfo
+	}
+
+	// 3. General billing-group × model dynamic ratio override
+	if overrideRatio, ok := resolveModelGroupRatioOverride(relayInfo, relayInfo.UsingGroup, now); ok {
 		groupRatioInfo.GroupRatio = overrideRatio
 		return groupRatioInfo
 	}
 
-	// check user group special ratio
-	userGroupRatio, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup)
-	if ok {
-		// user group special ratio
-		groupRatioInfo.GroupSpecialRatio = userGroupRatio
-		groupRatioInfo.GroupRatio = userGroupRatio
-		groupRatioInfo.HasSpecialRatio = true
-	} else {
-		// normal group ratio
-		groupRatioInfo.GroupRatio = ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
-	}
-
+	// 4. Normal billing-group base ratio
+	groupRatioInfo.GroupRatio = ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
 	return groupRatioInfo
 }
 
-func resolveModelGroupRatioOverride(relayInfo *relaycommon.RelayInfo, now time.Time) (float64, bool) {
-	if relayInfo == nil || relayInfo.UsingGroup == "" {
+func resolveModelGroupRatioOverride(relayInfo *relaycommon.RelayInfo, scope string, now time.Time) (float64, bool) {
+	if relayInfo == nil || relayInfo.UsingGroup == "" || scope == "" {
 		return 0, false
 	}
 	origin := relayInfo.GetOriginModelName()
@@ -100,7 +118,7 @@ func resolveModelGroupRatioOverride(relayInfo *relaycommon.RelayInfo, now time.T
 		}
 	}
 	for _, candidate := range candidates {
-		if ratio, ok := billing_setting.ResolveModelGroupRatio(candidate, relayInfo.UsingGroup, now); ok {
+		if ratio, ok := billing_setting.ResolveModelGroupRatio(candidate, scope, now); ok {
 			return ratio, true
 		}
 	}

@@ -87,13 +87,47 @@ func GetBuiltinBillingExpr(model string) (string, bool) {
 	return expression, ok
 }
 
+const GroupRatioScopeSeparator = "=>"
+
+// GroupRatioScope formats the group scope stored before "::" in
+// billing_setting.group_ratio_expr. When userGroup is empty, the override
+// applies to general users calling usingGroup; otherwise it applies specifically
+// to users in userGroup calling usingGroup (highest precedence).
+func GroupRatioScope(userGroup, usingGroup string) string {
+	if userGroup == "" {
+		return usingGroup
+	}
+	return userGroup + GroupRatioScopeSeparator + usingGroup
+}
+
+// ParseGroupRatioScope parses a group scope ("<usingGroup>" or
+// "<userGroup>=><usingGroup>") and rejects empty, padded, or malformed scopes.
+func ParseGroupRatioScope(scope string) (userGroup, usingGroup string, ok bool) {
+	if scope == "" || scope != strings.TrimSpace(scope) || strings.Contains(scope, "::") {
+		return "", "", false
+	}
+	if left, right, hasSep := strings.Cut(scope, GroupRatioScopeSeparator); hasSep {
+		if left == "" || right == "" || left != strings.TrimSpace(left) || right != strings.TrimSpace(right) || strings.Contains(right, GroupRatioScopeSeparator) {
+			return "", "", false
+		}
+		return left, right, true
+	}
+	return "", scope, true
+}
+
 func GroupRatioExprKey(group, model string) string {
 	return group + "::" + model
 }
 
 func SplitGroupRatioExprKey(key string) (group, model string, ok bool) {
 	group, model, ok = strings.Cut(key, "::")
-	if !ok || strings.TrimSpace(group) == "" || strings.TrimSpace(model) == "" || group != strings.TrimSpace(group) || model != strings.TrimSpace(model) {
+	if !ok {
+		return "", "", false
+	}
+	if _, _, validScope := ParseGroupRatioScope(group); !validScope {
+		return "", "", false
+	}
+	if model == "" || model != strings.TrimSpace(model) {
 		return "", "", false
 	}
 	return group, model, true

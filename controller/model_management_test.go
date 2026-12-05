@@ -1700,22 +1700,24 @@ export function parseTaskResult(){return {};}
 func TestModelGroupRatioExprLifecycleAndPricingFilter(t *testing.T) {
 	modelManagementDB(t, "sqlite", "")
 	const (
-		modelName = "deepseek-v4-flash"
-		peakExpr  = `weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? 0.15 : 0.2`
+		modelName   = "deepseek-v4-flash"
+		peakExpr    = `weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? 0.15 : 0.2`
+		partnerExpr = `weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") <= 5 && ((hour("Asia/Shanghai") >= 9 && hour("Asia/Shanghai") < 12) || (hour("Asia/Shanghai") >= 14 && hour("Asia/Shanghai") < 18)) ? 0.13 : 0.17`
 	)
 
 	snapshot, err := model.GetModelPricingSnapshot([]string{modelName})
 	require.NoError(t, err)
 	require.Len(t, snapshot.Entries, 1)
 
-	// Save valid model × group override through versioned model pricing API.
+	// Save general and user-group-specific model × group overrides through versioned model pricing API.
 	change := model.ModelPricingChange{
 		ModelName:       modelName,
 		ExpectedVersion: snapshot.Entries[0].Version,
 		Pricing: model.PricingValues{
 			billing_setting.GroupRatioExprOption: map[string]any{
-				"b":      peakExpr,
-				"hidden": "0.05",
+				"b":          peakExpr,
+				"partner=>b": partnerExpr,
+				"hidden":     "0.05",
 			},
 		},
 	}
@@ -1723,44 +1725,68 @@ func TestModelGroupRatioExprLifecycleAndPricingFilter(t *testing.T) {
 
 	loaded, err := model.GetModelPricingSnapshot([]string{modelName})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]any{"b": peakExpr, "hidden": "0.05"}, loaded.Entries[0].Configured[billing_setting.GroupRatioExprOption])
+	assert.Equal(t, map[string]any{"b": peakExpr, "partner=>b": partnerExpr, "hidden": "0.05"}, loaded.Entries[0].Configured[billing_setting.GroupRatioExprOption])
 	assert.NotContains(t, billing_setting.GetPricingSyncData(map[string]any{}), "group_ratio_expr")
 
-	// Reject disallowed variable or time-dependent negative branch during validation.
-	for _, badExpr := range []string{
-		`p * 0.2`,
-		`hour("UTC") == 13 ? -0.1 : 0.2`,
+	// Reject disallowed variable, negative branch, or malformed user=>billing scopes during validation.
+	for _, badOverride := range []map[string]any{
+		{"b": `p * 0.2`},
+		{"b": `hour("UTC") == 13 ? -0.1 : 0.2`},
+		{"=>b": "0.15"},
+		{"partner=>": "0.15"},
+		{"a=>b=>c": "0.15"},
 	} {
 		err = model.UpdateModelPricing([]model.ModelPricingChange{{
 			ModelName:       modelName,
 			ExpectedVersion: loaded.Entries[0].Version,
 			Pricing: model.PricingValues{
-				billing_setting.GroupRatioExprOption: map[string]any{"b": badExpr},
+				billing_setting.GroupRatioExprOption: badOverride,
 			},
 		}})
 		require.Error(t, err)
 	}
 
 	// PUT /api/option/ also validates keys and expressions.
-	badResp := modelManagementRequest(t, UpdateOption, http.MethodPut, "/api/option/", OptionUpdateRequest{
-		Key:   billing_setting.GroupRatioExprOption,
-		Value: `{"missing-separator":"0.2"}`,
-	}, nil)
-	assert.Contains(t, badResp.Body.String(), `"success":false`)
+	for _, badValue := range []string{
+		`{"missing-separator":"0.2"}`,
+		`{"=>b::deepseek-v4-flash":"0.2"}`,
+		`{"partner=>::deepseek-v4-flash":"0.2"}`,
+	} {
+		badResp := modelManagementRequest(t, UpdateOption, http.MethodPut, "/api/option/", OptionUpdateRequest{
+			Key:   billing_setting.GroupRatioExprOption,
+			Value: badValue,
+		}, nil)
+		assert.Contains(t, badResp.Body.String(), `"success":false`)
+	}
 
-	// Pricing visibility filter must only expose overrides for groups visible to the viewer,
-	// without mutating the underlying slice.
+	// Pricing visibility filter must enforce precedence and never leak other user groups' overrides
+	// or mutate the underlying cached slice.
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"group_ratio_setting.group_group_ratio": `{"vip":{"b":0.17},"partner":{"b":0.18}}`,
+	}))
 	source := []model.Pricing{{
 		ModelName:      modelName,
 		EnableGroup:    []string{"a", "b", "hidden"},
-		GroupRatioExpr: map[string]string{"b": peakExpr, "hidden": "0.05"},
+		GroupRatioExpr: map[string]string{"b": peakExpr, "partner=>b": partnerExpr, "hidden": "0.05"},
 	}}
-	visible := filterPricingByUsableGroups(source, map[string]string{"a": "Group A", "b": "Group B"})
-	require.Len(t, visible, 1)
-	assert.Equal(t, map[string]string{"b": peakExpr}, visible[0].GroupRatioExpr)
-	assert.Equal(t, map[string]string{"b": peakExpr, "hidden": "0.05"}, source[0].GroupRatioExpr, "filter must not mutate cached pricing slice")
+	usableAB := map[string]string{"a": "Group A", "b": "Group B"}
 
-	onlyA := filterPricingByUsableGroups(source, map[string]string{"a": "Group A"})
+	defaultVisible := filterPricingByUsableGroups(source, usableAB, "default")
+	require.Len(t, defaultVisible, 1)
+	assert.Equal(t, map[string]string{"b": peakExpr}, defaultVisible[0].GroupRatioExpr)
+	assert.Equal(t, map[string]string{"b": peakExpr, "partner=>b": partnerExpr, "hidden": "0.05"}, source[0].GroupRatioExpr, "filter must not mutate cached pricing slice")
+
+	// vip has static GroupGroupRatio[vip][b] and no vip=>b model override, so general b override is hidden.
+	vipVisible := filterPricingByUsableGroups(source, usableAB, "vip")
+	require.Len(t, vipVisible, 1)
+	assert.Nil(t, vipVisible[0].GroupRatioExpr)
+
+	// partner has explicit partner=>b model override, which is projected onto key "b" for partner viewers.
+	partnerVisible := filterPricingByUsableGroups(source, usableAB, "partner")
+	require.Len(t, partnerVisible, 1)
+	assert.Equal(t, map[string]string{"b": partnerExpr}, partnerVisible[0].GroupRatioExpr)
+
+	onlyA := filterPricingByUsableGroups(source, map[string]string{"a": "Group A"}, "default")
 	require.Len(t, onlyA, 1)
 	assert.Nil(t, onlyA[0].GroupRatioExpr)
 }

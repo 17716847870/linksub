@@ -21,9 +21,12 @@ import { describe, expect, it } from 'vitest'
 import type { PricingModel } from '../../types'
 import {
   DEEPSEEK_PEAK_CONDITION,
+  buildGroupRatioScope,
   evaluateGroupRatioExpr,
+  formatGroupRatioScope,
   getEffectiveModelGroupRatio,
   parseGroupRatioBranches,
+  parseGroupRatioScope,
   resolveGroupRatioForTier,
   splitGroupRatioExprKey,
   validateGroupRatioExpr,
@@ -144,14 +147,37 @@ describe('group-ratio-expr', () => {
     expect(getDisplayGroupRatio(model, undefined, offPeak)).toBe(0.2)
   })
 
-  it('splits group::model keys while preserving :: in model names', () => {
+  it('splits group::model keys and parses user=>billing scopes while preserving :: in model names', () => {
     expect(splitGroupRatioExprKey('b::deepseek-v4-flash')).toEqual([
       'b',
+      'deepseek-v4-flash',
+    ])
+    expect(splitGroupRatioExprKey('partner=>b::deepseek-v4-flash')).toEqual([
+      'partner=>b',
       'deepseek-v4-flash',
     ])
     expect(splitGroupRatioExprKey('b::ns::model')).toEqual(['b', 'ns::model'])
     expect(splitGroupRatioExprKey('::model')).toBeNull()
     expect(splitGroupRatioExprKey('b::')).toBeNull()
+    expect(splitGroupRatioExprKey('=>b::model')).toBeNull()
+    expect(splitGroupRatioExprKey('partner=>::model')).toBeNull()
+    expect(splitGroupRatioExprKey('a=>b=>c::model')).toBeNull()
     expect(splitGroupRatioExprKey('no-separator')).toBeNull()
+
+    expect(buildGroupRatioScope('', 'b')).toBe('b')
+    expect(buildGroupRatioScope('partner', 'b')).toBe('partner=>b')
+    expect(parseGroupRatioScope('b')).toEqual({
+      userGroup: '',
+      billingGroup: 'b',
+    })
+    expect(parseGroupRatioScope('partner=>b')).toEqual({
+      userGroup: 'partner',
+      billingGroup: 'b',
+    })
+    expect(parseGroupRatioScope('=>b')).toBeNull()
+    expect(parseGroupRatioScope('partner=>')).toBeNull()
+    expect(parseGroupRatioScope('a=>b=>c')).toBeNull()
+    expect(formatGroupRatioScope('b')).toBe('b')
+    expect(formatGroupRatioScope('partner=>b')).toBe('partner → b')
   })
 })

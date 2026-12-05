@@ -24,6 +24,7 @@ import { StaticDataTable } from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
+import { formatGroupRatioScope } from '@/features/pricing/lib/group-ratio-expr'
 
 import type { PricingSyncValues } from '../types'
 import {
@@ -142,7 +143,7 @@ function getPriceGroups(
       key: 'group_ratio_expr',
       title: t('Group ratio overrides'),
       lines: groupOverrides.map(([group, expression]) => ({
-        label: group,
+        label: formatGroupRatioScope(group),
         value: expression,
       })),
     })

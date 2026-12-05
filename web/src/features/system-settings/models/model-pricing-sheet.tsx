@@ -82,6 +82,7 @@ import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
 import {
   evaluateGroupRatioExpr,
+  formatGroupRatioScope,
   groupRatioExprsEqual,
 } from '@/features/pricing/lib/group-ratio-expr'
 import { pluginExpressionsEqual } from '@/features/pricing/lib/plugin-pricing'
@@ -603,7 +604,7 @@ export const ModelPricingEditorPanel = forwardRef<
         const currentRatio = evaluateGroupRatioExpr(expression)
         return {
           key: `group-ratio-${group}`,
-          label: `${t('Group')} · ${group}`,
+          label: `${t('Group')} · ${formatGroupRatioScope(group)}`,
           value:
             currentRatio === null
               ? expression || t('Invalid expression')

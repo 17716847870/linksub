@@ -564,7 +564,7 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 			return errors.New("group ratio expressions must be a group-to-expression object")
 		}
 		for group, rawExpr := range overrides {
-			if strings.TrimSpace(group) == "" || group != strings.TrimSpace(group) || strings.Contains(group, "::") {
+			if _, _, valid := billing_setting.ParseGroupRatioScope(group); !valid {
 				return fmt.Errorf("model %s: invalid group name %q", name, group)
 			}
 			expression, ok := rawExpr.(string)

@@ -31,10 +31,16 @@ import { useBillingTime } from '@/features/pricing/hooks/use-billing-time'
 import { formatBillingCondition } from '@/features/pricing/lib/billing-expression/condition-display'
 import {
   DEEPSEEK_PEAK_CONDITION,
+  GROUP_RATIO_SCOPE_SEPARATOR,
+  buildGroupRatioScope,
+  formatGroupRatioScope,
   parseGroupRatioBranches,
+  parseGroupRatioScope,
   validateGroupRatioExpr,
 } from '@/features/pricing/lib/group-ratio-expr'
 import { getGroups } from '@/features/users/api'
+
+const ALL_USERS_VALUE = ''
 
 type GroupRatioExprEditorProps = {
   expressions: Record<string, string>
@@ -44,6 +50,7 @@ type GroupRatioExprEditorProps = {
 
 export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
   const { t, i18n } = useTranslation()
+  const [selectedUserGroup, setSelectedUserGroup] = useState(ALL_USERS_VALUE)
   const [selectedGroup, setSelectedGroup] = useState('')
   const [groupInputError, setGroupInputError] = useState('')
 
@@ -73,17 +80,38 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
     [billingTime]
   )
 
-  const groupOptions = useMemo(() => {
+  const allGroupNames = useMemo(() => {
     const names = new Set<string>([
       ...(groupsQuery.data ?? []),
       ...Object.keys(props.groupRatios),
     ])
     for (const configured of configuredGroups) {
-      names.delete(configured)
+      const parsed = parseGroupRatioScope(configured)
+      if (parsed?.userGroup) names.add(parsed.userGroup)
+      if (parsed?.billingGroup) names.add(parsed.billingGroup)
     }
     return [...names]
       .filter((name) => name && name !== 'auto')
       .sort((a, b) => a.localeCompare(b))
+  }, [groupsQuery.data, props.groupRatios, configuredGroups])
+
+  const userGroupOptions = useMemo(() => {
+    const options = [
+      { value: ALL_USERS_VALUE, label: t('All users (general)') },
+    ]
+    for (const name of allGroupNames) {
+      options.push({ value: name, label: name })
+    }
+    return options
+  }, [allGroupNames, t])
+
+  const groupOptions = useMemo(() => {
+    const trimmedUserGroup = selectedUserGroup.trim()
+    return allGroupNames
+      .filter((name) => {
+        const candidateScope = buildGroupRatioScope(trimmedUserGroup, name)
+        return !Object.hasOwn(props.expressions, candidateScope)
+      })
       .map((name) => {
         const baseRatio = props.groupRatios[name]
         const label =
@@ -92,19 +120,26 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
             : name
         return { value: name, label }
       })
-  }, [groupsQuery.data, props.groupRatios, configuredGroups])
+  }, [allGroupNames, props.groupRatios, props.expressions, selectedUserGroup])
 
   const handleAddGroup = () => {
+    const userGroup = selectedUserGroup.trim()
     const group = selectedGroup.trim()
     if (!group) {
       setGroupInputError(t('Select or enter a group name'))
       return
     }
-    if (group.includes('::')) {
-      setGroupInputError(t('Group name cannot contain "::"'))
+    if (
+      group.includes('::') ||
+      group.includes(GROUP_RATIO_SCOPE_SEPARATOR) ||
+      userGroup.includes('::') ||
+      userGroup.includes(GROUP_RATIO_SCOPE_SEPARATOR)
+    ) {
+      setGroupInputError(t('Group name cannot contain "::" or "=>"'))
       return
     }
-    if (Object.hasOwn(props.expressions, group)) {
+    const scopeKey = buildGroupRatioScope(userGroup, group)
+    if (Object.hasOwn(props.expressions, scopeKey)) {
       setGroupInputError(t('This group already has an override'))
       return
     }
@@ -113,19 +148,19 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
       typeof baseRatio === 'number' && Number.isFinite(baseRatio)
         ? String(baseRatio)
         : '1'
-    props.onChange((current) => ({ ...current, [group]: initialExpr }))
+    props.onChange((current) => ({ ...current, [scopeKey]: initialExpr }))
     setSelectedGroup('')
     setGroupInputError('')
   }
 
-  const handleExpressionChange = (group: string, value: string) => {
-    props.onChange((current) => ({ ...current, [group]: value }))
+  const handleExpressionChange = (scopeKey: string, value: string) => {
+    props.onChange((current) => ({ ...current, [scopeKey]: value }))
   }
 
-  const handleRemoveGroup = (group: string) => {
+  const handleRemoveGroup = (scopeKey: string) => {
     props.onChange((current) => {
       const next = { ...current }
-      delete next[group]
+      delete next[scopeKey]
       return next
     })
   }
@@ -136,12 +171,26 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
         <FieldLabel>{t('Group ratio overrides')}</FieldLabel>
         <FieldDescription className='text-xs'>
           {t(
-            'Override group ratios for this model with a number or time expression (weekday, hour, minute, month, day). Takes precedence over default and user-group ratios.'
+            'Override group ratios for this model with a number or time expression (weekday, hour, minute, month, day). Precedence: user-group model override > user-group special ratio > general model override > base group ratio.'
           )}
         </FieldDescription>
       </div>
 
       <div className='mt-2 flex flex-col gap-2 sm:flex-row sm:items-start'>
+        <div className='min-w-0 sm:w-44 sm:shrink-0'>
+          <Combobox
+            aria-label={t('User group')}
+            options={userGroupOptions}
+            value={selectedUserGroup}
+            allowCustomValue
+            placeholder={t('Select user group (optional)')}
+            onValueChange={(value) => {
+              setSelectedUserGroup(value ?? '')
+              if (groupInputError) setGroupInputError('')
+            }}
+            className='w-full'
+          />
+        </div>
         <div className='min-w-0 flex-1'>
           <Combobox
             aria-label={t('Select group')}
@@ -175,13 +224,17 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
 
       {configuredGroups.length > 0 && (
         <div className='mt-3 space-y-3'>
-          {configuredGroups.map((group) => {
-            const expr = props.expressions[group] ?? ''
+          {configuredGroups.map((scopeKey) => {
+            const parsedScope = parseGroupRatioScope(scopeKey)
+            const userGroup = parsedScope?.userGroup ?? ''
+            const billingGroup = parsedScope?.billingGroup ?? scopeKey
+            const displayScope = formatGroupRatioScope(scopeKey)
+            const expr = props.expressions[scopeKey] ?? ''
             const validation = validateGroupRatioExpr(expr, billingNow)
             const branches = validation.valid
               ? parseGroupRatioBranches(expr)
               : null
-            const baseRatio = props.groupRatios[group]
+            const baseRatio = props.groupRatios[billingGroup]
             const hasBaseRatio =
               typeof baseRatio === 'number' && Number.isFinite(baseRatio)
             const fallbackLiteral = hasBaseRatio ? String(baseRatio) : '0.2'
@@ -205,12 +258,29 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
 
             return (
               <div
-                key={group}
+                key={scopeKey}
                 className='bg-muted/20 space-y-2 rounded-md border p-3'
               >
                 <div className='flex flex-wrap items-center justify-between gap-2'>
                   <div className='flex flex-wrap items-center gap-2'>
-                    <GroupBadge group={group} size='sm' />
+                    {userGroup ? (
+                      <>
+                        <Badge variant='outline' className='text-xs'>
+                          {t('User group: {{group}}', { group: userGroup })}
+                        </Badge>
+                        <span
+                          className='text-muted-foreground text-xs'
+                          aria-hidden='true'
+                        >
+                          →
+                        </span>
+                      </>
+                    ) : (
+                      <Badge variant='outline' className='text-xs'>
+                        {t('All users')}
+                      </Badge>
+                    )}
+                    <GroupBadge group={billingGroup} size='sm' />
                     {hasBaseRatio && (
                       <span className='text-muted-foreground text-xs'>
                         {t('Default')}: {baseRatio}x
@@ -230,8 +300,10 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
                     type='button'
                     variant='ghost'
                     size='icon-sm'
-                    aria-label={t('Remove group override {{group}}', { group })}
-                    onClick={() => handleRemoveGroup(group)}
+                    aria-label={t('Remove group override {{group}}', {
+                      group: displayScope,
+                    })}
+                    onClick={() => handleRemoveGroup(scopeKey)}
                   >
                     <Trash2 className='size-4' />
                   </Button>
@@ -239,13 +311,13 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
 
                 <Textarea
                   aria-label={t('Ratio expression for group {{group}}', {
-                    group,
+                    group: displayScope,
                   })}
                   aria-invalid={!validation.valid || undefined}
                   data-billing-invalid={validation.valid ? undefined : 'true'}
                   value={expr}
                   onChange={(event) =>
-                    handleExpressionChange(group, event.target.value)
+                    handleExpressionChange(scopeKey, event.target.value)
                   }
                   placeholder={t(
                     'e.g. 0.15 or hour("Asia/Shanghai") >= 9 ? 0.15 : 0.2'
@@ -264,7 +336,7 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
                     size='xs'
                     onClick={() =>
                       handleExpressionChange(
-                        group,
+                        scopeKey,
                         `${DEEPSEEK_PEAK_CONDITION} ? 0.15 : ${fallbackLiteral}`
                       )
                     }
@@ -277,7 +349,7 @@ export function GroupRatioExprEditor(props: GroupRatioExprEditorProps) {
                     size='xs'
                     onClick={() =>
                       handleExpressionChange(
-                        group,
+                        scopeKey,
                         `(hour("Asia/Shanghai") >= 22 || hour("Asia/Shanghai") < 6) ? 0.15 : ${fallbackLiteral}`
                       )
                     }

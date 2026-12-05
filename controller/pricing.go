@@ -6,12 +6,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 )
 
-func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
+func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string, userGroup string) []model.Pricing {
 	if len(pricing) == 0 {
 		return pricing
 	}
@@ -35,12 +36,22 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 		}
 		if len(item.GroupRatioExpr) > 0 {
 			var visibleOverrides map[string]string
-			for group, expr := range item.GroupRatioExpr {
-				if _, ok := usableGroup[group]; ok {
+			for usingGroup := range usableGroup {
+				var expr string
+				var ok bool
+				if userGroup != "" {
+					expr, ok = item.GroupRatioExpr[billing_setting.GroupRatioScope(userGroup, usingGroup)]
+				}
+				if !ok {
+					if _, hasSpecial := ratio_setting.GetGroupGroupRatio(userGroup, usingGroup); !hasSpecial {
+						expr, ok = item.GroupRatioExpr[usingGroup]
+					}
+				}
+				if ok && expr != "" {
 					if visibleOverrides == nil {
 						visibleOverrides = make(map[string]string)
 					}
-					visibleOverrides[group] = expr
+					visibleOverrides[usingGroup] = expr
 				}
 			}
 			item.GroupRatioExpr = visibleOverrides
@@ -71,7 +82,7 @@ func GetPricing(c *gin.Context) {
 	}
 
 	usableGroup = service.GetUserUsableGroups(group)
-	pricing = filterPricingByUsableGroups(pricing, usableGroup)
+	pricing = filterPricingByUsableGroups(pricing, usableGroup, group)
 	// check groupRatio contains usableGroup
 	for group := range ratio_setting.GetGroupRatioCopy() {
 		if _, ok := usableGroup[group]; !ok {
