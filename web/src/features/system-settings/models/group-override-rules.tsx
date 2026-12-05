@@ -90,6 +90,7 @@ type GroupOverrideRulesProps = {
   groupGroupRatio: string
   groupRatioExpr?: string
   modelOptions?: string[]
+  modelsByGroup?: Record<string, string[]>
   onChange: (field: string, value: string) => void
 }
 
@@ -198,10 +199,26 @@ export function GroupOverrideRules(props: GroupOverrideRulesProps) {
     [billingTime]
   )
 
-  const { userGroupCards, generalModelExprs, allModelNames } = useMemo(() => {
+  const {
+    userGroupCards,
+    generalModelExprs,
+    allModelNames,
+    modelsByBillingGroup,
+  } = useMemo(() => {
     const generalMap = new Map<string, string>()
     const modelRowsByUser = new Map<string, ModelGroupOverrideRow[]>()
     const knownModels = new Set<string>(props.modelOptions ?? [])
+    const groupModelSets = new Map<string, Set<string>>()
+
+    for (const [group, models] of Object.entries(props.modelsByGroup ?? {})) {
+      const set = groupModelSets.get(group) ?? new Set<string>()
+      for (const model of models) {
+        if (!model.trim()) continue
+        set.add(model)
+        knownModels.add(model)
+      }
+      groupModelSets.set(group, set)
+    }
 
     for (const [exprKey, expression] of Object.entries(exprMap)) {
       const split = splitGroupRatioExprKey(exprKey)
@@ -210,6 +227,10 @@ export function GroupOverrideRules(props: GroupOverrideRulesProps) {
       knownModels.add(model)
       const parsedScope = parseGroupRatioScope(scope)
       if (!parsedScope) continue
+      const billingSet =
+        groupModelSets.get(parsedScope.billingGroup) ?? new Set<string>()
+      billingSet.add(model)
+      groupModelSets.set(parsedScope.billingGroup, billingSet)
       if (!parsedScope.userGroup) {
         generalMap.set(`${parsedScope.billingGroup}::${model}`, expression)
         continue
@@ -288,14 +309,25 @@ export function GroupOverrideRules(props: GroupOverrideRulesProps) {
       return { userGroup, overrides: rows }
     })
 
+    const sortedModelsByGroup = new Map<string, string[]>()
+    for (const [group, set] of groupModelSets.entries()) {
+      sortedModelsByGroup.set(
+        group,
+        [...set]
+          .filter((name) => name.trim() !== '')
+          .sort((a, b) => a.localeCompare(b))
+      )
+    }
+
     return {
       userGroupCards: cards,
       generalModelExprs: generalMap,
       allModelNames: [...knownModels]
         .filter((name) => name.trim() !== '')
         .sort((a, b) => a.localeCompare(b)),
+      modelsByBillingGroup: sortedModelsByGroup,
     }
-  }, [groupRatioMap, exprMap, props.modelOptions])
+  }, [groupRatioMap, exprMap, props.modelOptions, props.modelsByGroup])
 
   const emitGroupMap = useCallback(
     (map: Record<string, Record<string, number>>) => {
@@ -758,6 +790,8 @@ export function GroupOverrideRules(props: GroupOverrideRulesProps) {
         userGroup={overrideUserGroup}
         groupOptions={registryNames}
         modelOptions={allModelNames}
+        modelsByBillingGroup={modelsByBillingGroup}
+        filterModelsByGroup={props.modelsByGroup !== undefined}
         baseRatioByName={baseRatioByName}
         staticRatiosByTarget={activeStaticRatios}
         generalModelExprs={generalModelExprs}
@@ -779,6 +813,8 @@ type GroupOverrideDialogProps = {
   userGroup: string | null
   groupOptions: string[]
   modelOptions: string[]
+  modelsByBillingGroup: Map<string, string[]>
+  filterModelsByGroup: boolean
   baseRatioByName: Map<string, number>
   staticRatiosByTarget: Record<string, number>
   generalModelExprs: Map<string, string>
@@ -863,13 +899,26 @@ function GroupOverrideDialog(props: GroupOverrideDialogProps) {
     return formatScheduleSummary(expression, t, i18n.language)
   }, [exprValidation, expression, t, i18n.language])
 
+  const availableModels = useMemo(() => {
+    if (!targetGroup) return []
+    if (props.filterModelsByGroup) {
+      return props.modelsByBillingGroup.get(targetGroup) ?? []
+    }
+    return props.modelOptions
+  }, [
+    targetGroup,
+    props.filterModelsByGroup,
+    props.modelsByBillingGroup,
+    props.modelOptions,
+  ])
+
   const modelComboboxOptions = useMemo(() => {
     const names =
-      trimmedModel && !props.modelOptions.includes(trimmedModel)
-        ? [trimmedModel, ...props.modelOptions]
-        : props.modelOptions
+      trimmedModel && !availableModels.includes(trimmedModel)
+        ? [trimmedModel, ...availableModels]
+        : availableModels
     return names.map((name) => ({ value: name, label: name }))
-  }, [props.modelOptions, trimmedModel])
+  }, [availableModels, trimmedModel])
 
   const handleScopeChange = (nextScope: string) => {
     const resolved = nextScope === 'model' ? 'model' : 'group'
@@ -992,6 +1041,14 @@ function GroupOverrideDialog(props: GroupOverrideDialogProps) {
     }
   }
 
+  const modelHintId = `${baseId}-model-hint`
+  let modelPlaceholder = t('Select or enter a model name')
+  if (!targetGroup) {
+    modelPlaceholder = t('Select a billing group first')
+  } else if (props.filterModelsByGroup && availableModels.length === 0) {
+    modelPlaceholder = t('No enabled models in this group; enter a model name')
+  }
+
   return (
     <Dialog
       open={props.open}
@@ -1045,6 +1102,12 @@ function GroupOverrideDialog(props: GroupOverrideDialogProps) {
             placeholder={t('Select a group')}
             onValueChange={(value) => {
               setTargetGroup(value)
+              if (props.filterModelsByGroup && trimmedModel) {
+                const nextModels = props.modelsByBillingGroup.get(value) ?? []
+                if (!nextModels.includes(trimmedModel)) {
+                  setModelName('')
+                }
+              }
               if (formError) setFormError('')
             }}
           />
@@ -1059,17 +1122,35 @@ function GroupOverrideDialog(props: GroupOverrideDialogProps) {
             <Combobox
               id={modelInputId}
               aria-label={t('Model')}
+              aria-describedby={targetGroup ? modelHintId : undefined}
               aria-invalid={duplicateModelRule || undefined}
               className='w-full'
               options={modelComboboxOptions}
               value={modelName}
+              disabled={!targetGroup}
               allowCustomValue
-              placeholder={t('Select or enter a model name')}
+              placeholder={modelPlaceholder}
               onValueChange={(value) => {
                 setModelName(value ?? '')
                 if (formError) setFormError('')
               }}
             />
+            {targetGroup && props.filterModelsByGroup && (
+              <p id={modelHintId} className='text-muted-foreground text-xs'>
+                {availableModels.length > 0
+                  ? t(
+                      'Showing {{count}} models in "{{group}}". You can also enter a custom model name.',
+                      {
+                        count: availableModels.length,
+                        group: targetGroup,
+                      }
+                    )
+                  : t(
+                      'No enabled models found in "{{group}}". You can enter a model name directly.',
+                      { group: targetGroup }
+                    )}
+              </p>
+            )}
             {duplicateModelRule && (
               <p role='alert' className='text-destructive text-xs'>
                 {t('A rule for this billing group and model already exists')}

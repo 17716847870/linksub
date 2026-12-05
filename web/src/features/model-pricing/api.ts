@@ -78,6 +78,7 @@ export type ModelPricingConfig = {
   entries: ModelPricingEntry[]
   options: PricingOptions
   empty_version: string
+  group_models?: Record<string, string[]>
 }
 export type ModelPricingChange = {
   model_name: string

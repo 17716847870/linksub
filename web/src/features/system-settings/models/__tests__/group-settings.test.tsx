@@ -65,6 +65,7 @@ function Fixture(props: {
   initial?: Partial<typeof defaults>
   isSaving?: boolean
   modelOptions?: string[]
+  modelsByGroup?: Record<string, string[]>
 }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
   const form = useForm({
@@ -79,6 +80,7 @@ function Fixture(props: {
         onSave={props.onSave ?? (async () => {})}
         isSaving={props.isSaving ?? false}
         modelOptions={props.modelOptions}
+        modelsByGroup={props.modelsByGroup}
       />
     </SettingsPageProvider>
   )
@@ -449,5 +451,76 @@ describe('group settings workspace', () => {
     expect(JSON.parse(savedAfterRemove.GroupRatioExpr ?? '{}')).toEqual({
       'ds::deepseek-v4.1-flash': generalPeakExpr,
     })
+  })
+
+  it('scopes model options to the selected billing group and resets stale models on group switch', async () => {
+    const user = userEvent.setup()
+    render(
+      <Fixture
+        modelsByGroup={{
+          ds: ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017'],
+          other: ['site-wide-z-image', 'novelai-v5'],
+        }}
+        initial={{
+          GroupRatio: '{"ds":0.2,"other":0.4,"downstream":1}',
+          GroupGroupRatio: '{"downstream":{"ds":0.17}}',
+        }}
+      />
+    )
+
+    await user.click(screen.getByRole('tab', { name: 'Special ratio rules' }))
+    await user.click(screen.getByRole('button', { name: 'Add ratio override' }))
+    const dialog = screen.getByRole('dialog')
+    await user.click(
+      within(dialog).getByRole('tab', { name: 'Specific model (dynamic)' })
+    )
+
+    // Model selector stays disabled until a billing group is selected
+    const modelInput = within(dialog).getByRole('combobox', { name: 'Model' })
+    expect(modelInput).toBeDisabled()
+
+    // Select "ds" billing group -> only ds models appear, never models from "other"
+    await user.click(
+      within(dialog).getByRole('combobox', { name: 'Select a group' })
+    )
+    await user.click(screen.getByRole('option', { name: 'ds' }))
+    expect(modelInput).toBeEnabled()
+
+    await user.click(modelInput)
+    const dsListbox = within(dialog).getByRole('listbox')
+    expect(
+      within(dsListbox).getByRole('option', { name: 'deepseek-v4.1-flash' })
+    ).toBeVisible()
+    expect(
+      within(dsListbox).getByRole('option', {
+        name: 'deepseek-v4.1-flash-1017',
+      })
+    ).toBeVisible()
+    expect(
+      within(dsListbox).queryByRole('option', { name: 'site-wide-z-image' })
+    ).not.toBeInTheDocument()
+
+    // Select a ds model, then switch billing group to "other" -> clears stale model and shows other models
+    await user.click(
+      within(dsListbox).getByRole('option', { name: 'deepseek-v4.1-flash' })
+    )
+    expect(modelInput).toHaveValue('deepseek-v4.1-flash')
+
+    await user.click(
+      within(dialog).getByRole('combobox', { name: 'Select a group' })
+    )
+    await user.click(screen.getByRole('option', { name: 'other' }))
+    expect(modelInput).toHaveValue('')
+
+    await user.click(modelInput)
+    const otherListbox = within(dialog).getByRole('listbox')
+    expect(
+      within(otherListbox).getByRole('option', { name: 'site-wide-z-image' })
+    ).toBeVisible()
+    expect(
+      within(otherListbox).queryByRole('option', {
+        name: 'deepseek-v4.1-flash',
+      })
+    ).not.toBeInTheDocument()
   })
 })

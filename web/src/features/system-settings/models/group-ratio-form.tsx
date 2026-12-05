@@ -82,6 +82,7 @@ type GroupRatioFormProps = {
   onSave: (values: GroupFormValues) => Promise<void>
   isSaving: boolean
   modelOptions?: string[]
+  modelsByGroup?: Record<string, string[]>
 }
 
 export const GroupRatioForm = memo(function GroupRatioForm({
@@ -89,6 +90,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
   onSave,
   isSaving,
   modelOptions,
+  modelsByGroup,
 }: GroupRatioFormProps) {
   const { t } = useTranslation()
   const values = useWatch({ control: form.control })
@@ -176,6 +178,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
             groupGroupRatio={values.GroupGroupRatio ?? ''}
             groupRatioExpr={values.GroupRatioExpr}
             modelOptions={modelOptions}
+            modelsByGroup={modelsByGroup}
             autoGroups={values.AutoGroups ?? ''}
             maxTokenAutoGroupsField={
               <FormField

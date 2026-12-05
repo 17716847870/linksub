@@ -415,9 +415,15 @@ func TestModelPricingSnapshotListsUsedBuiltinPrices(t *testing.T) {
 	require.NoError(t, DB.Create(&Option{Key: "billing_setting.billing_mode", Value: `{"deepseek-v4-pro":"tiered_expr"}`}).Error)
 	insertPricingEndpointAbility(t, 950, "gpt-image-2")
 	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "gpt-image-2.5-flare", ChannelId: 950, Enabled: false}).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "ds-pool", Model: "deepseek-v4.1-flash-1017", ChannelId: 950, Enabled: true}).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "ds-pool", Model: "deepseek-v4.1-flash", ChannelId: 950, Enabled: true}).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "auto", Model: "ignored-auto-model", ChannelId: 950, Enabled: true}).Error)
 
 	full, err := GetModelPricingSnapshot(nil)
 	require.NoError(t, err)
+	assert.Equal(t, []string{"gpt-image-2"}, full.GroupModels["default"])
+	assert.Equal(t, []string{"deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"}, full.GroupModels["ds-pool"])
+	assert.NotContains(t, full.GroupModels, "auto")
 	listed := make(map[string]bool, len(full.Entries))
 	for _, entry := range full.Entries {
 		listed[entry.ModelName] = true

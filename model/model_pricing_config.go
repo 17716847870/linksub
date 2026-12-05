@@ -57,6 +57,7 @@ type ModelPricingSnapshot struct {
 	Entries      []ModelPricingEntry `json:"entries"`
 	Options      map[string]string   `json:"options"`
 	EmptyVersion string              `json:"empty_version"`
+	GroupModels  map[string][]string `json:"group_models,omitempty"`
 }
 
 var ErrModelPricingConflict = errors.New("model pricing changed; reload before saving")
@@ -266,6 +267,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		return nil, err
 	}
 	builtins := billing_setting.GetBuiltinBillingExprCopy()
+	var groupModels map[string][]string
 	if len(names) == 0 {
 		nameSet := make(map[string]bool)
 		for key, entries := range values {
@@ -289,9 +291,30 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		}
 		// A built-in price is listed once it is saved or an enabled channel
 		// serves its model; unused built-ins stay out of the full snapshot.
-		for _, name := range GetEnabledModels() {
-			if _, builtin := builtins[name]; builtin {
-				nameSet[name] = true
+		groupModelSets := make(map[string]map[string]struct{})
+		for _, ability := range GetAllEnableAbilities() {
+			if ability.Model == "" {
+				continue
+			}
+			if _, builtin := builtins[ability.Model]; builtin {
+				nameSet[ability.Model] = true
+			}
+			if ability.Group == "" || ability.Group == "auto" {
+				continue
+			}
+			modelsForGroup := groupModelSets[ability.Group]
+			if modelsForGroup == nil {
+				modelsForGroup = make(map[string]struct{})
+				groupModelSets[ability.Group] = modelsForGroup
+			}
+			modelsForGroup[ability.Model] = struct{}{}
+		}
+		if len(groupModelSets) > 0 {
+			groupModels = make(map[string][]string, len(groupModelSets))
+			for group, modelSet := range groupModelSets {
+				modelsForGroup := slices.Collect(maps.Keys(modelSet))
+				slices.Sort(modelsForGroup)
+				groupModels[group] = modelsForGroup
 			}
 		}
 		maps.DeleteFunc(builtins, func(name, _ string) bool { return !nameSet[name] })
@@ -300,7 +323,12 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		}
 	}
 	sort.Strings(names)
-	result := &ModelPricingSnapshot{Entries: make([]ModelPricingEntry, 0, len(names)), Options: make(map[string]string), EmptyVersion: ModelPricingVersion(PricingValues{})}
+	result := &ModelPricingSnapshot{
+		Entries:      make([]ModelPricingEntry, 0, len(names)),
+		Options:      make(map[string]string),
+		EmptyVersion: ModelPricingVersion(PricingValues{}),
+		GroupModels:  groupModels,
+	}
 	generation := jsplugin.DefaultRegistry.Generation()
 	for _, name := range names {
 		configured := modelPricingValues(values, name)

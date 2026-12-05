@@ -194,17 +194,32 @@ export function RatioSettingsCard({
     }
   }, [pricingBaseline, pricingQuery.data])
 
-  const groupModelOptions = useMemo(() => {
-    const names = new Set<string>()
-    for (const entry of pricingBaseline?.entries ?? []) {
-      names.add(entry.model_name)
+  const groupModelsByGroup = useMemo(() => {
+    const sets = new Map<string, Set<string>>()
+    for (const [group, models] of Object.entries(
+      pricingBaseline?.group_models ?? {}
+    )) {
+      if (!group || group === 'auto') continue
+      const set = sets.get(group) ?? new Set<string>()
+      for (const model of models) {
+        if (model.trim()) set.add(model)
+      }
+      sets.set(group, set)
     }
     for (const model of pricingModels) {
-      names.add(model.model_name)
+      if (!model.model_name.trim()) continue
+      for (const group of model.enable_groups ?? []) {
+        if (!group || group === 'auto') continue
+        const set = sets.get(group) ?? new Set<string>()
+        set.add(model.model_name)
+        sets.set(group, set)
+      }
     }
-    return [...names]
-      .filter((name) => name.trim() !== '')
-      .sort((a, b) => a.localeCompare(b))
+    const result: Record<string, string[]> = {}
+    for (const [group, set] of sets.entries()) {
+      result[group] = [...set].sort((a, b) => a.localeCompare(b))
+    }
+    return result
   }, [pricingBaseline, pricingModels])
   const modelDefaults = useMemo(
     () =>
@@ -622,7 +637,7 @@ export function RatioSettingsCard({
           form={groupForm}
           onSave={saveGroupRatios}
           isSaving={updateOption.isPending || savePricing.isPending}
-          modelOptions={groupModelOptions}
+          modelsByGroup={groupModelsByGroup}
         />
       )
     }

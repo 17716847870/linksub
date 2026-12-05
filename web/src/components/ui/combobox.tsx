@@ -80,6 +80,7 @@ function Combobox(
         id={props.id}
         aria-label={props['aria-label']}
         aria-labelledby={props['aria-labelledby']}
+        aria-describedby={props['aria-describedby']}
         aria-invalid={props['aria-invalid']}
         onKeyDown={props.onKeyDown}
         options={props.options}
@@ -91,6 +92,7 @@ function Combobox(
         popupClassName={props.popupClassName}
         allowCustomValue={props.allowCustomValue}
         openOnFocus={props.openOnFocus}
+        disabled={props.disabled}
       />
     )
   }

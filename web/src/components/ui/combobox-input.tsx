@@ -47,7 +47,64 @@ interface ComboboxInputProps {
   onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>
   'aria-label'?: string
   'aria-labelledby'?: string
+  'aria-describedby'?: string
   'aria-invalid'?: React.AriaAttributes['aria-invalid']
+}
+
+const DROPDOWN_GAP = 4
+const DROPDOWN_MAX_HEIGHT = 200
+const DROPDOWN_MIN_HEIGHT = 96
+const DROPDOWN_FLIP_THRESHOLD = 160
+
+function isActiveCssValue(value: string | undefined): boolean {
+  return Boolean(
+    value && value !== 'none' && value !== 'normal' && value !== 'auto'
+  )
+}
+
+function createsFixedContainingBlock(element: HTMLElement): boolean {
+  const style = window.getComputedStyle(element)
+  if (
+    isActiveCssValue(style.transform) ||
+    isActiveCssValue(style.translate) ||
+    isActiveCssValue(style.scale) ||
+    isActiveCssValue(style.rotate) ||
+    isActiveCssValue(style.perspective) ||
+    isActiveCssValue(style.filter) ||
+    isActiveCssValue(style.backdropFilter)
+  ) {
+    return true
+  }
+  if (
+    style.contain &&
+    /\b(paint|layout|strict|content)\b/.test(style.contain)
+  ) {
+    return true
+  }
+  if (
+    style.willChange &&
+    /\b(transform|translate|scale|rotate|perspective|filter|backdrop-filter)\b/.test(
+      style.willChange
+    )
+  ) {
+    return true
+  }
+  return false
+}
+
+function findFixedContainingBlock(start: HTMLElement): HTMLElement | null {
+  let current: HTMLElement | null = start
+  while (
+    current &&
+    current !== document.body &&
+    current !== document.documentElement
+  ) {
+    if (createsFixedContainingBlock(current)) {
+      return current
+    }
+    current = current.parentElement
+  }
+  return null
 }
 
 export function ComboboxInput({
@@ -65,6 +122,7 @@ export function ComboboxInput({
   onKeyDown,
   'aria-label': ariaLabel,
   'aria-labelledby': ariaLabelledBy,
+  'aria-describedby': ariaDescribedBy,
   'aria-invalid': ariaInvalid,
 }: ComboboxInputProps) {
   const { t } = useTranslation()
@@ -82,9 +140,11 @@ export function ComboboxInput({
   // from treating option clicks as outside presses.
   const [dropdown, setDropdown] = React.useState<{
     container: HTMLElement
-    top: number
+    top?: number
+    bottom?: number
     left: number
     width: number
+    maxHeight: number
   } | null>(null)
   const pointerFocusRef = React.useRef(false)
   const selectedOption = React.useMemo(
@@ -129,6 +189,9 @@ export function ComboboxInput({
   }, [open])
 
   // Position the portaled dropdown under the input and follow scroll/resize.
+  // When portaled inside a transformed modal dialog (e.g. translate(-50%, -50%)),
+  // `position: fixed` is resolved relative to that containing block's padding box
+  // rather than the viewport, so subtract the containing block origin.
   React.useEffect(() => {
     if (!open) {
       setDropdown(null)
@@ -140,19 +203,58 @@ export function ComboboxInput({
       input.closest<HTMLElement>('[role="dialog"]') ?? document.body
     const measure = () => {
       const rect = input.getBoundingClientRect()
+      const fixedBlock =
+        container === document.body ? null : findFixedContainingBlock(container)
+
+      let offsetTop = 0
+      let offsetLeft = 0
+      let boundsTop = 0
+      let boundsBottom = window.innerHeight
+      if (fixedBlock) {
+        const blockRect = fixedBlock.getBoundingClientRect()
+        offsetTop = blockRect.top + fixedBlock.clientTop
+        offsetLeft = blockRect.left + fixedBlock.clientLeft
+        boundsTop = offsetTop
+        boundsBottom =
+          fixedBlock.clientHeight > 0
+            ? offsetTop + fixedBlock.clientHeight
+            : blockRect.bottom
+      }
+
+      const spaceBelow = boundsBottom - rect.bottom - 8
+      const spaceAbove = rect.top - boundsTop - 8
+      const openUpward =
+        spaceBelow < DROPDOWN_FLIP_THRESHOLD && spaceAbove > spaceBelow
+      const availableSpace = openUpward ? spaceAbove : spaceBelow
+      const maxHeight = Math.min(
+        DROPDOWN_MAX_HEIGHT,
+        Math.max(DROPDOWN_MIN_HEIGHT, Math.floor(availableSpace - 8))
+      )
+
       setDropdown({
         container,
-        top: rect.bottom + 4,
-        left: rect.left,
+        top: openUpward ? undefined : rect.bottom + DROPDOWN_GAP - offsetTop,
+        bottom: openUpward
+          ? boundsBottom - (rect.top - DROPDOWN_GAP)
+          : undefined,
+        left: rect.left - offsetLeft,
         width: rect.width,
+        maxHeight,
       })
     }
     measure()
     window.addEventListener('scroll', measure, true)
     window.addEventListener('resize', measure)
+    const resizeObserver =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    resizeObserver?.observe(input)
+    if (container !== document.body) {
+      resizeObserver?.observe(container)
+    }
     return () => {
       window.removeEventListener('scroll', measure, true)
       window.removeEventListener('resize', measure)
+      resizeObserver?.disconnect()
     }
   }, [open])
 
@@ -232,6 +334,7 @@ export function ComboboxInput({
         disabled={disabled}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
+        aria-describedby={ariaDescribedBy}
         aria-invalid={ariaInvalid}
         aria-expanded={!!showDropdown}
         aria-controls={
@@ -292,6 +395,7 @@ export function ComboboxInput({
             style={{
               position: 'fixed',
               top: dropdown.top,
+              bottom: dropdown.bottom,
               left: dropdown.left,
               width: dropdown.width,
             }}
@@ -305,7 +409,8 @@ export function ComboboxInput({
                 ref={listRef}
                 id={listId}
                 role='listbox'
-                className='max-h-[200px] overflow-y-auto p-1'
+                style={{ maxHeight: dropdown.maxHeight }}
+                className='overflow-y-auto p-1'
               >
                 {filteredOptions.map((option, index) => (
                   <li

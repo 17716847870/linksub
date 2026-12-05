@@ -93,6 +93,7 @@ type GroupRatioVisualEditorProps = {
   groupGroupRatio: string
   groupRatioExpr?: string
   modelOptions?: string[]
+  modelsByGroup?: Record<string, string[]>
   autoGroups: string
   maxTokenAutoGroupsField: ReactNode
   groupSpecialUsableGroup: string
@@ -265,6 +266,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
   groupGroupRatio,
   groupRatioExpr,
   modelOptions,
+  modelsByGroup,
   autoGroups,
   maxTokenAutoGroupsField,
   groupSpecialUsableGroup,
@@ -371,6 +373,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
           groupGroupRatio={groupGroupRatio}
           groupRatioExpr={groupRatioExpr}
           modelOptions={modelOptions}
+          modelsByGroup={modelsByGroup}
           onChange={onChange}
         />
       </TabsContent>
