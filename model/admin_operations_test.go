@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,16 +47,25 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 
 			oldDB, oldLog := DB, LOG_DB
 			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			oldQuotaPerUnit := common.QuotaPerUnit
+			oldUSDRate := operation_setting.USDExchangeRate
+			oldDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
 			DB, LOG_DB = db, db
 			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			common.QuotaPerUnit = 500000
+			operation_setting.USDExchangeRate = 1.0
+			operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
 			initCol()
 			t.Cleanup(func() {
 				require.NoError(t, db.Migrator().DropTable(
 					&ReferralRebate{}, &UserSubscription{}, &SubscriptionOrder{},
-					&Redemption{}, &TopUp{}, &Channel{}, &Log{}, &User{},
+					&Redemption{}, &TopUp{}, &Channel{}, &AuditLog{}, &Log{}, &User{},
 				))
 				DB, LOG_DB = oldDB, oldLog
 				common.SetDatabaseTypes(oldMainType, oldLogType)
+				common.QuotaPerUnit = oldQuotaPerUnit
+				operation_setting.USDExchangeRate = oldUSDRate
+				operation_setting.GetGeneralSetting().QuotaDisplayType = oldDisplayType
 				initCol()
 				require.NoError(t, sqlDB.Close())
 			})
@@ -70,7 +80,7 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 
 			require.NoError(t, db.AutoMigrate(
 				&User{}, &TopUp{}, &SubscriptionOrder{}, &UserSubscription{},
-				&Redemption{}, &Channel{}, &ReferralRebate{}, &Log{},
+				&Redemption{}, &Channel{}, &ReferralRebate{}, &AuditLog{}, &Log{},
 			))
 
 			// Anchor at 2026-12-04 15:00:00 UTC+8 (tzOffset = +480).
@@ -80,18 +90,23 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			now := time.Date(2026, 12, 4, 15, 0, 0, 0, loc)
 			todayEarly := time.Date(2026, 12, 4, 0, 30, 0, 0, loc).Unix() // 2026-12-03 16:30 UTC (still today in UTC+8!)
 			todayNoon := time.Date(2026, 12, 4, 12, 0, 0, 0, loc).Unix()
+			todayLate := time.Date(2026, 12, 4, 14, 0, 0, 0, loc).Unix()
 			yesterdayNoon := time.Date(2026, 12, 3, 12, 0, 0, 0, loc).Unix()
 			fiveDaysAgo := time.Date(2026, 11, 29, 10, 0, 0, 0, loc).Unix()
 			twentyDaysAgo := time.Date(2026, 11, 14, 10, 0, 0, 0, loc).Unix()
 
-			// Users: 2 registered today (1 soft-deleted excluded), 1 yesterday, 1 20 days ago (disabled)
+			// Users: 2 registered today (1 soft-deleted excluded), 1 yesterday, 3 20 days ago (1 disabled)
 			alice := User{Username: "alice", Password: "pw", AffCode: "OPS1", Status: common.UserStatusEnabled, Quota: 500000, UsedQuota: 120000, CreatedAt: todayEarly, LastLoginAt: todayNoon}
 			bob := User{Username: "bob", Password: "pw", AffCode: "OPS2", Status: common.UserStatusEnabled, Quota: 300000, UsedQuota: 80000, CreatedAt: yesterdayNoon, LastLoginAt: todayEarly}
 			carol := User{Username: "carol", Password: "pw", AffCode: "OPS3", Status: common.UserStatusDisabled, Quota: -5000, UsedQuota: 40000, CreatedAt: twentyDaysAgo, LastLoginAt: yesterdayNoon}
+			dave := User{Username: "dave", Password: "pw", AffCode: "OPS5", Status: common.UserStatusEnabled, Quota: 0, UsedQuota: 0, CreatedAt: twentyDaysAgo, LastLoginAt: yesterdayNoon}
+			eve := User{Username: "eve", Password: "pw", AffCode: "OPS6", Status: common.UserStatusEnabled, Quota: 0, UsedQuota: 0, CreatedAt: twentyDaysAgo, LastLoginAt: yesterdayNoon}
 			deletedUser := User{Username: "deleted-user", Password: "pw", AffCode: "OPS4", Status: common.UserStatusEnabled, Quota: 999999, UsedQuota: 999999, CreatedAt: todayNoon}
 			require.NoError(t, db.Create(&alice).Error)
 			require.NoError(t, db.Create(&bob).Error)
 			require.NoError(t, db.Create(&carol).Error)
+			require.NoError(t, db.Create(&dave).Error)
+			require.NoError(t, db.Create(&eve).Error)
 			require.NoError(t, db.Create(&deletedUser).Error)
 			require.NoError(t, db.Delete(&deletedUser).Error)
 
@@ -115,14 +130,64 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Create(&TopUp{UserId: carol.Id, Amount: 20, Money: 100.0, TradeNo: "t-yest-1", PaymentMethod: "wxpay", PaymentProvider: PaymentProviderEpay, CreateTime: yesterdayNoon, CompleteTime: yesterdayNoon, Status: common.TopUpStatusSuccess}).Error)
 
 			// Subscription orders:
-			// - alice today external stripe: money=19.9 (same user as top-up -> today paying users MUST still be 2, not 3!)
+			// - alice today external stripe: money=19.9 (same user as top-up -> deduplicated in paying users)
 			// - bob today balance payment: money=30.0 (MUST be excluded to avoid double-counting!)
 			require.NoError(t, db.Create(&SubscriptionOrder{UserId: alice.Id, PlanId: 1, Money: 19.9, TradeNo: "sub-today-1", PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe, CreateTime: todayNoon, CompleteTime: todayNoon, Status: common.TopUpStatusSuccess}).Error)
 			require.NoError(t, db.Create(&SubscriptionOrder{UserId: bob.Id, PlanId: 1, Money: 30.0, TradeNo: "sub-today-bal", PaymentMethod: PaymentMethodBalance, PaymentProvider: PaymentProviderBalance, CreateTime: todayNoon, CompleteTime: todayNoon, Status: common.TopUpStatusSuccess}).Error)
 
-			// Redemptions: 1 used today, 1 unused today (excluded)
+			// Redemptions:
+			// - alice used today: 50,000 quota (0.10) — deduplicated with alice top-up
+			// - dave used today: 10,000,000 quota (20.00) — makes dave a paying user
+			// - unused enabled today (excluded)
+			// - soft-deleted used today (excluded)
 			require.NoError(t, db.Create(&Redemption{UserId: 1, Key: "00000000000000000000000000000101", Name: "gift-1", Quota: 50000, Status: common.RedemptionCodeStatusUsed, CreatedTime: yesterdayNoon, RedeemedTime: todayNoon, UsedUserId: alice.Id}).Error)
+			require.NoError(t, db.Create(&Redemption{UserId: 1, Key: "00000000000000000000000000000103", Name: "card-20", Quota: 10000000, Status: common.RedemptionCodeStatusUsed, CreatedTime: yesterdayNoon, RedeemedTime: todayNoon + 10, UsedUserId: dave.Id}).Error)
 			require.NoError(t, db.Create(&Redemption{UserId: 1, Key: "00000000000000000000000000000102", Name: "gift-2", Quota: 90000, Status: common.RedemptionCodeStatusEnabled, CreatedTime: todayNoon, RedeemedTime: 0}).Error)
+			deletedRed := Redemption{UserId: 1, Key: "00000000000000000000000000000104", Name: "deleted-card", Quota: 5000000, Status: common.RedemptionCodeStatusUsed, CreatedTime: yesterdayNoon, RedeemedTime: todayNoon, UsedUserId: eve.Id}
+			require.NoError(t, db.Create(&deletedRed).Error)
+			require.NoError(t, db.Delete(&deletedRed).Error)
+
+			// Admin manual quota adjustments in audit_logs:
+			// - today add for bob: +15,000,000 (+30.00)
+			// - today subtract for eve: -2,500,000 (-5.00) -> net today admin adjust = +12,500,000 (+25.00); eve NOT a paying user
+			// - today failed add for eve (success=false -> MUST be excluded)
+			// - yesterday override for dave: 1,000,000 -> 6,000,000 (+5,000,000 / +10.00) -> adds dave to yesterday paying users
+			// - yesterday no-op override (delta=0 -> skipped)
+			require.NoError(t, db.Create(&AuditLog{
+				EventId: "evt-add-bob", UserId: 1, Username: "root", ActorRole: common.RoleRootUser,
+				CreatedAt: todayLate, Category: AuditCategoryOperation, Action: adminQuotaActionAdd, Success: true,
+				Other: AuditOther{Op: &AuditOperation{Action: adminQuotaActionAdd, Params: AuditFields{
+					"target_user_id": bob.Id, "target_username": "bob", "from": int64(300000), "to": int64(15300000), "quota": int64(15000000),
+				}}},
+			}).Error)
+			require.NoError(t, db.Create(&AuditLog{
+				EventId: "evt-sub-eve", UserId: 1, Username: "root", ActorRole: common.RoleRootUser,
+				CreatedAt: todayLate - 10, Category: AuditCategoryOperation, Action: adminQuotaActionSubtract, Success: true,
+				Other: AuditOther{Op: &AuditOperation{Action: adminQuotaActionSubtract, Params: AuditFields{
+					"target_user_id": eve.Id, "target_username": "eve", "from": int64(5000000), "to": int64(2500000), "quota": int64(2500000),
+				}}},
+			}).Error)
+			require.NoError(t, db.Create(&AuditLog{
+				EventId: "evt-fail-eve", UserId: 1, Username: "root", ActorRole: common.RoleRootUser,
+				CreatedAt: todayLate, Category: AuditCategoryOperation, Action: adminQuotaActionAdd, Success: false,
+				Other: AuditOther{Op: &AuditOperation{Action: adminQuotaActionAdd, Params: AuditFields{
+					"target_user_id": eve.Id, "target_username": "eve", "from": int64(0), "to": int64(999999999), "quota": int64(999999999),
+				}}},
+			}).Error)
+			require.NoError(t, db.Create(&AuditLog{
+				EventId: "evt-override-dave", UserId: 1, Username: "root", ActorRole: common.RoleRootUser,
+				CreatedAt: yesterdayNoon + 10, Category: AuditCategoryOperation, Action: adminQuotaActionOverride, Success: true,
+				Other: AuditOther{Op: &AuditOperation{Action: adminQuotaActionOverride, Params: AuditFields{
+					"target_user_id": dave.Id, "target_username": "", "from": int64(1000000), "to": int64(6000000),
+				}}},
+			}).Error)
+			require.NoError(t, db.Create(&AuditLog{
+				EventId: "evt-override-noop", UserId: 1, Username: "root", ActorRole: common.RoleRootUser,
+				CreatedAt: yesterdayNoon + 20, Category: AuditCategoryOperation, Action: adminQuotaActionOverride, Success: true,
+				Other: AuditOther{Op: &AuditOperation{Action: adminQuotaActionOverride, Params: AuditFields{
+					"target_user_id": eve.Id, "target_username": "eve", "from": int64(1000000), "to": int64(1000000),
+				}}},
+			}).Error)
 
 			// Referral rebates: 1 today, 1 five days ago
 			topUpID1 := 1
@@ -152,7 +217,7 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 480, dash.TzOffsetMinutes)
 			assert.Equal(t, time.Date(2026, 12, 4, 0, 0, 0, 0, loc).Unix(), dash.TodayStart)
 
-			// Today stats
+			// Today stats (75.5 top-up + 19.9 sub + 20.1 redemption + 25.0 net admin adjust = 140.5)
 			assert.Equal(t, int64(2), dash.Today.ActiveUsers, "alice and bob; user_id=0 excluded")
 			assert.Equal(t, int64(2), dash.Today.LoginUsers, "alice and bob logged in today")
 			assert.Equal(t, int64(1), dash.Today.NewUsers, "only alice; deleted-user excluded")
@@ -161,39 +226,55 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, int64(2), dash.Today.TopUpOrders)
 			assert.InDelta(t, 19.9, dash.Today.SubscriptionMoney, 1e-6)
 			assert.Equal(t, int64(1), dash.Today.SubscriptionOrders)
-			assert.InDelta(t, 95.4, dash.Today.TotalRevenueMoney, 1e-6)
-			assert.Equal(t, int64(2), dash.Today.PayingUsers, "alice deduplicated across topup + subscription")
-			assert.Equal(t, int64(50000), dash.Today.RedemptionQuota)
-			assert.Equal(t, int64(1), dash.Today.RedemptionCount)
+			assert.Equal(t, int64(10050000), dash.Today.RedemptionQuota)
+			assert.Equal(t, int64(2), dash.Today.RedemptionCount)
+			assert.InDelta(t, 20.1, dash.Today.RedemptionMoney, 1e-6)
+			assert.Equal(t, int64(12500000), dash.Today.AdminAdjustQuota)
+			assert.Equal(t, int64(2), dash.Today.AdminAdjustCount)
+			assert.InDelta(t, 25.0, dash.Today.AdminAdjustMoney, 1e-6)
+			assert.InDelta(t, 140.5, dash.Today.TotalRevenueMoney, 1e-6)
+			assert.Equal(t, int64(3), dash.Today.PayingUsers, "alice, bob, dave; eve negative-only excluded")
 			assert.Equal(t, int64(6600), dash.Today.ConsumeQuota)
 			assert.Equal(t, int64(4), dash.Today.RequestCount)
 			assert.Equal(t, int64(1), dash.Today.ErrorCount)
 			assert.Equal(t, int64(565), dash.Today.TotalTokens)
 			assert.Equal(t, int64(5000), dash.Today.ReferralRebateQuota)
 
-			// Yesterday stats
+			// Yesterday stats (100.0 top-up + 10.0 admin override = 110.0)
 			assert.Equal(t, int64(1), dash.Yesterday.ActiveUsers)
 			assert.Equal(t, int64(1), dash.Yesterday.NewUsers)
-			assert.InDelta(t, 100.0, dash.Yesterday.TotalRevenueMoney, 1e-6)
+			assert.Equal(t, int64(5000000), dash.Yesterday.AdminAdjustQuota)
+			assert.Equal(t, int64(1), dash.Yesterday.AdminAdjustCount)
+			assert.InDelta(t, 10.0, dash.Yesterday.AdminAdjustMoney, 1e-6)
+			assert.InDelta(t, 110.0, dash.Yesterday.TotalRevenueMoney, 1e-6)
+			assert.Equal(t, int64(2), dash.Yesterday.PayingUsers, "carol top-up + dave override")
 			assert.Equal(t, int64(4000), dash.Yesterday.ConsumeQuota)
 
 			// 7-day and 30-day windows
 			assert.Equal(t, int64(3), dash.Last7Days.ActiveUsers)
 			assert.Equal(t, int64(2), dash.Last7Days.NewUsers)
-			assert.InDelta(t, 195.4, dash.Last7Days.TotalRevenueMoney, 1e-6)
-			assert.Equal(t, int64(3), dash.Last7Days.PayingUsers)
+			assert.InDelta(t, 250.5, dash.Last7Days.TotalRevenueMoney, 1e-6)
+			assert.Equal(t, int64(10050000), dash.Last7Days.RedemptionQuota)
+			assert.InDelta(t, 20.1, dash.Last7Days.RedemptionMoney, 1e-6)
+			assert.Equal(t, int64(17500000), dash.Last7Days.AdminAdjustQuota)
+			assert.InDelta(t, 35.0, dash.Last7Days.AdminAdjustMoney, 1e-6)
+			assert.Equal(t, int64(4), dash.Last7Days.PayingUsers)
 			assert.Equal(t, int64(11600), dash.Last7Days.ConsumeQuota)
-			assert.Equal(t, int64(3), dash.Last30Days.NewUsers)
+			assert.Equal(t, int64(5), dash.Last30Days.NewUsers)
 			assert.Equal(t, int64(13600), dash.Last30Days.ConsumeQuota)
 
 			// Platform snapshot
-			assert.Equal(t, int64(3), dash.Platform.TotalUsers)
-			assert.Equal(t, int64(2), dash.Platform.EnabledUsers)
-			assert.Equal(t, int64(3), dash.Platform.TotalPayingUsers)
+			assert.Equal(t, int64(5), dash.Platform.TotalUsers)
+			assert.Equal(t, int64(4), dash.Platform.EnabledUsers)
+			assert.Equal(t, int64(4), dash.Platform.TotalPayingUsers)
 			assert.Equal(t, int64(800000), dash.Platform.TotalRemainingQuota, "negative balance clamped to 0")
 			assert.Equal(t, int64(240000), dash.Platform.TotalConsumedQuota)
-			assert.InDelta(t, 195.4, dash.Platform.AllTimeRevenueMoney, 1e-6)
-			assert.Equal(t, int64(4), dash.Platform.AllTimeTopUpOrders)
+			assert.Equal(t, int64(10050000), dash.Platform.AllTimeRedemptionQuota)
+			assert.InDelta(t, 20.1, dash.Platform.AllTimeRedemptionMoney, 1e-6)
+			assert.Equal(t, int64(17500000), dash.Platform.AllTimeAdminAdjustQuota)
+			assert.InDelta(t, 35.0, dash.Platform.AllTimeAdminAdjustMoney, 1e-6)
+			assert.InDelta(t, 250.5, dash.Platform.AllTimeRevenueMoney, 1e-6)
+			assert.Equal(t, int64(9), dash.Platform.AllTimeTopUpOrders, "3 top-ups + 1 sub + 2 redemptions + 3 admin adjustments")
 			assert.Equal(t, int64(1), dash.Platform.ActiveSubscriptions)
 			assert.Equal(t, int64(2), dash.Platform.EnabledChannels)
 			assert.Equal(t, int64(3), dash.Platform.TotalChannels)
@@ -205,12 +286,20 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "2026-12-04", dash.DailyTrend[6].Date)
 			assert.Equal(t, int64(2), dash.DailyTrend[6].ActiveUsers)
 			assert.Equal(t, int64(1), dash.DailyTrend[6].NewUsers)
-			assert.InDelta(t, 95.4, dash.DailyTrend[6].TotalRevenueMoney, 1e-6)
+			assert.InDelta(t, 20.1, dash.DailyTrend[6].RedemptionMoney, 1e-6)
+			assert.Equal(t, int64(2), dash.DailyTrend[6].RedemptionCount)
+			assert.Equal(t, int64(12500000), dash.DailyTrend[6].AdminAdjustQuota)
+			assert.InDelta(t, 25.0, dash.DailyTrend[6].AdminAdjustMoney, 1e-6)
+			assert.Equal(t, int64(2), dash.DailyTrend[6].AdminAdjustCount)
+			assert.InDelta(t, 140.5, dash.DailyTrend[6].TotalRevenueMoney, 1e-6)
+			assert.Equal(t, int64(7), dash.DailyTrend[6].OrderCount)
 			assert.Equal(t, int64(6600), dash.DailyTrend[6].ConsumeQuota)
 			assert.Equal(t, int64(1), dash.DailyTrend[6].ErrorCount)
-			assert.Equal(t, int64(50000), dash.DailyTrend[6].RedemptionQuota)
+			assert.Equal(t, int64(10050000), dash.DailyTrend[6].RedemptionQuota)
 			assert.Equal(t, "2026-12-03", dash.DailyTrend[5].Date)
-			assert.InDelta(t, 100.0, dash.DailyTrend[5].TotalRevenueMoney, 1e-6)
+			assert.InDelta(t, 10.0, dash.DailyTrend[5].AdminAdjustMoney, 1e-6)
+			assert.InDelta(t, 110.0, dash.DailyTrend[5].TotalRevenueMoney, 1e-6)
+			assert.Equal(t, int64(2), dash.DailyTrend[5].OrderCount)
 
 			// Top users today (bob's missing username enriched from users table)
 			require.Len(t, dash.TopUsersToday, 2)
@@ -229,13 +318,46 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "gpt-4.1", dash.TopModelsToday[1].ModelName)
 			assert.Equal(t, int64(2100), dash.TopModelsToday[1].ConsumeQuota)
 
-			// Payment breakdown & recent top-ups
-			require.Len(t, dash.PaymentBreakdown, 4)
+			// Payment breakdown (6 channels sorted descending by TotalMoney)
+			require.Len(t, dash.PaymentBreakdown, 6)
 			assert.Equal(t, "wxpay", dash.PaymentBreakdown[0].PaymentMethod)
 			assert.InDelta(t, 100.0, dash.PaymentBreakdown[0].TotalMoney, 1e-6)
+			assert.Equal(t, "alipay", dash.PaymentBreakdown[1].PaymentMethod)
+			assert.InDelta(t, 50.0, dash.PaymentBreakdown[1].TotalMoney, 1e-6)
+			assert.Equal(t, "admin_adjust", dash.PaymentBreakdown[2].Source)
+			assert.Equal(t, int64(3), dash.PaymentBreakdown[2].OrderCount)
+			assert.InDelta(t, 35.0, dash.PaymentBreakdown[2].TotalMoney, 1e-6)
+			assert.Equal(t, "stripe", dash.PaymentBreakdown[3].PaymentMethod)
+			assert.Equal(t, "redemption", dash.PaymentBreakdown[4].Source)
+			assert.Equal(t, int64(2), dash.PaymentBreakdown[4].OrderCount)
+			assert.InDelta(t, 20.1, dash.PaymentBreakdown[4].TotalMoney, 1e-6)
+			assert.Equal(t, "subscription", dash.PaymentBreakdown[5].Source)
 
-			require.Len(t, dash.RecentTopUps, 4)
-			assert.Equal(t, "alice", dash.RecentTopUps[2].Username)
+			// Recent top-ups include online orders, redemptions, and admin adjustments (newest first)
+			require.Len(t, dash.RecentTopUps, 9)
+			assert.Equal(t, "admin_adjust", dash.RecentTopUps[0].Source)
+			assert.Equal(t, adminQuotaActionAdd, dash.RecentTopUps[0].PaymentMethod)
+			assert.Equal(t, "bob", dash.RecentTopUps[0].Username)
+			assert.Equal(t, int64(15000000), dash.RecentTopUps[0].Quota)
+			assert.InDelta(t, 30.0, dash.RecentTopUps[0].Money, 1e-6)
+
+			assert.Equal(t, "admin_adjust", dash.RecentTopUps[1].Source)
+			assert.Equal(t, adminQuotaActionSubtract, dash.RecentTopUps[1].PaymentMethod)
+			assert.Equal(t, "eve", dash.RecentTopUps[1].Username)
+			assert.Equal(t, int64(-2500000), dash.RecentTopUps[1].Quota)
+			assert.InDelta(t, -5.0, dash.RecentTopUps[1].Money, 1e-6)
+
+			assert.Equal(t, "redemption", dash.RecentTopUps[2].Source)
+			assert.Equal(t, "dave", dash.RecentTopUps[2].Username)
+			assert.Equal(t, int64(10000000), dash.RecentTopUps[2].Quota)
+			assert.InDelta(t, 20.0, dash.RecentTopUps[2].Money, 1e-6)
+
+			// Yesterday override had empty target_username in audit log -> enriched from users table
+			assert.Equal(t, "admin_adjust", dash.RecentTopUps[7].Source)
+			assert.Equal(t, adminQuotaActionOverride, dash.RecentTopUps[7].PaymentMethod)
+			assert.Equal(t, "dave", dash.RecentTopUps[7].Username)
+			assert.Equal(t, int64(5000000), dash.RecentTopUps[7].Quota)
+			assert.InDelta(t, 10.0, dash.RecentTopUps[7].Money, 1e-6)
 		})
 	}
 }
@@ -255,12 +377,21 @@ func TestAdminOperationsDashboardSupportsSeparateLogDatabase(t *testing.T) {
 
 	oldDB, oldLog := DB, LOG_DB
 	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldQuotaPerUnit := common.QuotaPerUnit
+	oldUSDRate := operation_setting.USDExchangeRate
+	oldDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
 	DB, LOG_DB = mainDB, logDB
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.QuotaPerUnit = 500000
+	operation_setting.USDExchangeRate = 7.0
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeCNY
 	initCol()
 	t.Cleanup(func() {
 		DB, LOG_DB = oldDB, oldLog
 		common.SetDatabaseTypes(oldMainType, oldLogType)
+		common.QuotaPerUnit = oldQuotaPerUnit
+		operation_setting.USDExchangeRate = oldUSDRate
+		operation_setting.GetGeneralSetting().QuotaDisplayType = oldDisplayType
 		initCol()
 		require.NoError(t, mainSQL.Close())
 		require.NoError(t, logSQL.Close())
@@ -270,7 +401,7 @@ func TestAdminOperationsDashboardSupportsSeparateLogDatabase(t *testing.T) {
 		&User{}, &TopUp{}, &SubscriptionOrder{}, &UserSubscription{},
 		&Redemption{}, &Channel{}, &ReferralRebate{},
 	))
-	require.NoError(t, logDB.AutoMigrate(&Log{}))
+	require.NoError(t, logDB.AutoMigrate(&Log{}, &AuditLog{}))
 
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	u := User{Username: "split-user", Password: "pw", AffCode: "SPLIT1", Status: common.UserStatusEnabled, CreatedAt: now.Unix()}
@@ -279,13 +410,28 @@ func TestAdminOperationsDashboardSupportsSeparateLogDatabase(t *testing.T) {
 		UserId: u.Id, Username: "", Type: LogTypeConsume, ModelName: "split-model",
 		Quota: 4200, PromptTokens: 30, CompletionTokens: 20, CreatedAt: now.Unix(),
 	}).Error)
+	require.NoError(t, logDB.Create(&AuditLog{
+		EventId: "evt-split-add", UserId: 1, Username: "root", ActorRole: common.RoleRootUser,
+		CreatedAt: now.Unix(), Category: AuditCategoryOperation, Action: adminQuotaActionAdd, Success: true,
+		Other: AuditOther{Op: &AuditOperation{Action: adminQuotaActionAdd, Params: AuditFields{
+			"target_user_id": u.Id, "from": int64(0), "to": int64(500000), "quota": int64(500000),
+		}}},
+	}).Error)
 
 	dash, err := GetAdminOperationsDashboard(now, 7, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), dash.Today.ActiveUsers)
 	assert.Equal(t, int64(4200), dash.Today.ConsumeQuota)
+	assert.Equal(t, int64(500000), dash.Today.AdminAdjustQuota)
+	assert.InDelta(t, 7.0, dash.Today.AdminAdjustMoney, 1e-6, "500,000 quota at CNY rate 7 = 7.00")
+	assert.InDelta(t, 7.0, dash.Today.TotalRevenueMoney, 1e-6)
+	assert.Equal(t, int64(1), dash.Today.PayingUsers)
 	require.Len(t, dash.TopUsersToday, 1)
 	assert.Equal(t, "split-user", dash.TopUsersToday[0].Username)
+	require.Len(t, dash.RecentTopUps, 1)
+	assert.Equal(t, "split-user", dash.RecentTopUps[0].Username)
+	assert.Equal(t, "admin_adjust", dash.RecentTopUps[0].Source)
+	assert.InDelta(t, 7.0, dash.RecentTopUps[0].Money, 1e-6)
 }
 
 func TestAdminOperationsDashboardUsesQuotaDataForHistoricalRanges(t *testing.T) {

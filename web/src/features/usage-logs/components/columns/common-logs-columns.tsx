@@ -56,7 +56,6 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 import { LOG_TYPE_ALL_VALUE } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
-  calculateTokensPerSecond,
   decodeBillingExprB64,
   getTieredBillingSummary,
   hasAnyCacheTokens,
@@ -701,11 +700,10 @@ export function useCommonLogsColumns(
 
           const useTime = row.getValue('use_time') as number
           const other = parseLogOther(log.other)
-          const tokensPerSecond = calculateTokensPerSecond(
-            useTime,
-            log.completion_tokens,
-            { isStream: log.is_stream, frtMs: other?.frt }
-          )
+          const tokensPerSecond =
+            useTime > 0 && log.completion_tokens > 0
+              ? log.completion_tokens / useTime
+              : null
 
           return (
             <StreamTpsCell

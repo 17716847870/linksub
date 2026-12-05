@@ -1,13 +1,16 @@
 package model
 
 import (
+	"cmp"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
 )
 
@@ -20,6 +23,10 @@ type AdminOperationsPeriodStats struct {
 	TopUpOrders         int64   `json:"top_up_orders"`
 	SubscriptionMoney   float64 `json:"subscription_money"`
 	SubscriptionOrders  int64   `json:"subscription_orders"`
+	RedemptionMoney     float64 `json:"redemption_money"`
+	AdminAdjustQuota    int64   `json:"admin_adjust_quota"`
+	AdminAdjustMoney    float64 `json:"admin_adjust_money"`
+	AdminAdjustCount    int64   `json:"admin_adjust_count"`
 	TotalRevenueMoney   float64 `json:"total_revenue_money"`
 	PayingUsers         int64   `json:"paying_users"`
 	RedemptionQuota     int64   `json:"redemption_quota"`
@@ -39,6 +46,9 @@ type AdminOperationsWindowStats struct {
 	ConsumeQuota      int64   `json:"consume_quota"`
 	RequestCount      int64   `json:"request_count"`
 	RedemptionQuota   int64   `json:"redemption_quota"`
+	RedemptionMoney   float64 `json:"redemption_money"`
+	AdminAdjustQuota  int64   `json:"admin_adjust_quota"`
+	AdminAdjustMoney  float64 `json:"admin_adjust_money"`
 }
 
 type AdminOperationsPlatformStats struct {
@@ -49,6 +59,10 @@ type AdminOperationsPlatformStats struct {
 	TotalConsumedQuota       int64   `json:"total_consumed_quota"`
 	AllTimeRevenueMoney      float64 `json:"all_time_revenue_money"`
 	AllTimeTopUpOrders       int64   `json:"all_time_top_up_orders"`
+	AllTimeRedemptionQuota   int64   `json:"all_time_redemption_quota"`
+	AllTimeRedemptionMoney   float64 `json:"all_time_redemption_money"`
+	AllTimeAdminAdjustQuota  int64   `json:"all_time_admin_adjust_quota"`
+	AllTimeAdminAdjustMoney  float64 `json:"all_time_admin_adjust_money"`
 	ActiveSubscriptions      int64   `json:"active_subscriptions"`
 	EnabledChannels          int64   `json:"enabled_channels"`
 	TotalChannels            int64   `json:"total_channels"`
@@ -62,6 +76,11 @@ type AdminOperationsDailyPoint struct {
 	NewUsers          int64   `json:"new_users"`
 	TopUpMoney        float64 `json:"top_up_money"`
 	SubscriptionMoney float64 `json:"subscription_money"`
+	RedemptionMoney   float64 `json:"redemption_money"`
+	RedemptionCount   int64   `json:"redemption_count"`
+	AdminAdjustQuota  int64   `json:"admin_adjust_quota"`
+	AdminAdjustMoney  float64 `json:"admin_adjust_money"`
+	AdminAdjustCount  int64   `json:"admin_adjust_count"`
 	TotalRevenueMoney float64 `json:"total_revenue_money"`
 	OrderCount        int64   `json:"order_count"`
 	RedemptionQuota   int64   `json:"redemption_quota"`
@@ -102,6 +121,7 @@ type AdminOperationsRecentTopUp struct {
 	Source        string  `json:"source"`
 	PaymentMethod string  `json:"payment_method"`
 	Amount        int64   `json:"amount"`
+	Quota         int64   `json:"quota,omitempty"`
 	Money         float64 `json:"money"`
 	CompletedAt   int64   `json:"completed_at"`
 }
@@ -126,13 +146,160 @@ type AdminOperationsDashboard struct {
 const (
 	adminOpsEffectiveOrderTimeExpr = "CASE WHEN complete_time > 0 THEN complete_time ELSE create_time END"
 	secondsPerDay                  = 86400
+	adminQuotaActionAdd            = "user.quota_add"
+	adminQuotaActionSubtract       = "user.quota_subtract"
+	adminQuotaActionOverride       = "user.quota_override"
 )
+
+var adminQuotaAdjustmentActions = []string{
+	adminQuotaActionAdd,
+	adminQuotaActionSubtract,
+	adminQuotaActionOverride,
+}
+
+type adminQuotaAdjustmentRecord struct {
+	ID             int
+	TargetUserID   int
+	TargetUsername string
+	Action         string
+	DeltaQuota     int64
+	CreatedAt      int64
+}
 
 func roundAdminOpsMoney(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0
 	}
 	return math.Round(v*10000) / 10000
+}
+
+func adminOpsQuotaToMoney(quota int64) float64 {
+	if quota == 0 {
+		return 0
+	}
+	quotaPerUnit := common.QuotaPerUnit
+	if quotaPerUnit <= 0 {
+		quotaPerUnit = 500000
+	}
+	rate := operation_setting.GetUsdToCurrencyRate(operation_setting.USDExchangeRate)
+	if rate <= 0 {
+		rate = 1
+	}
+	return roundAdminOpsMoney((float64(quota) / quotaPerUnit) * rate)
+}
+
+func auditFieldInt64(fields AuditFields, key string) (int64, bool) {
+	raw, ok := fields[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case json.RawMessage:
+		var n int64
+		if err := common.Unmarshal(v, &n); err == nil {
+			return n, true
+		}
+		var f float64
+		if err := common.Unmarshal(v, &f); err == nil {
+			return int64(f), true
+		}
+		return 0, false
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case float64:
+		return int64(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func auditFieldString(fields AuditFields, key string) string {
+	raw, ok := fields[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch v := raw.(type) {
+	case json.RawMessage:
+		var s string
+		if err := common.Unmarshal(v, &s); err == nil {
+			return s
+		}
+		return ""
+	case string:
+		return v
+	default:
+		return ""
+	}
+}
+
+func loadAdminQuotaAdjustments(logDB *gorm.DB) ([]adminQuotaAdjustmentRecord, error) {
+	if logDB == nil || !logDB.Migrator().HasTable(&AuditLog{}) {
+		return nil, nil
+	}
+	query := logDB.Model(&AuditLog{})
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		query = query.WithContext(clickhouse.Context(query.Statement.Context, clickhouse.WithSettings(clickhouse.Settings{
+			"output_format_native_write_json_as_string": 1,
+			"output_format_json_quote_64bit_integers":   0,
+		})))
+	}
+	var rows []AuditLog
+	if err := query.
+		Select("id, action, other, created_at").
+		Where("success = ? AND action IN ?", true, adminQuotaAdjustmentActions).
+		Order("created_at ASC, id ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	records := make([]adminQuotaAdjustmentRecord, 0, len(rows))
+	for _, row := range rows {
+		if row.Other.Op == nil || row.Other.Op.Params == nil {
+			continue
+		}
+		params := row.Other.Op.Params
+		var deltaQuota int64
+		fromVal, hasFrom := auditFieldInt64(params, "from")
+		toVal, hasTo := auditFieldInt64(params, "to")
+		if hasFrom && hasTo {
+			deltaQuota = toVal - fromVal
+		} else if q, hasQuota := auditFieldInt64(params, "quota"); hasQuota {
+			switch row.Action {
+			case adminQuotaActionAdd:
+				deltaQuota = q
+			case adminQuotaActionSubtract:
+				deltaQuota = -q
+			}
+		}
+		if deltaQuota == 0 {
+			continue
+		}
+		targetUserID, _ := auditFieldInt64(params, "target_user_id")
+		records = append(records, adminQuotaAdjustmentRecord{
+			ID:             row.Id,
+			TargetUserID:   int(targetUserID),
+			TargetUsername: auditFieldString(params, "target_username"),
+			Action:         row.Action,
+			DeltaQuota:     deltaQuota,
+			CreatedAt:      row.CreatedAt,
+		})
+	}
+	return records, nil
+}
+
+func summarizeAdminQuotaAdjustments(records []adminQuotaAdjustmentRecord, startTime int64, endTime int64) (quota int64, count int64) {
+	for _, rec := range records {
+		if startTime > 0 && endTime > 0 && (rec.CreatedAt < startTime || rec.CreatedAt >= endTime) {
+			continue
+		}
+		quota += rec.DeltaQuota
+		count++
+	}
+	return quota, count
 }
 
 func mainDBDayBucketExpr(colExpr string, rangeStart int64) string {
@@ -208,34 +375,39 @@ func GetAdminOperationsDashboard(now time.Time, days int, tzOffsetMinutes int) (
 	}
 	result.TopUsersToday = todayConsume.topUsers
 
+	adminAdjustments, err := loadAdminQuotaAdjustments(adminOpsLogDB())
+	if err != nil {
+		return nil, err
+	}
+
 	histStart := min(last30dStart, rangeStart)
 	useQuotaData := canUseAdminOpsQuotaData(tzOffsetMinutes, histStart, todayStart)
 
-	if result.Today, err = queryAdminOperationsPeriodStats(todayStart, tomorrowStart, &todayConsume, false); err != nil {
+	if result.Today, err = queryAdminOperationsPeriodStats(todayStart, tomorrowStart, &todayConsume, false, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.Yesterday, err = queryAdminOperationsPeriodStats(yesterdayStart, todayStart, nil, useQuotaData); err != nil {
+	if result.Yesterday, err = queryAdminOperationsPeriodStats(yesterdayStart, todayStart, nil, useQuotaData, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.Last7Days, err = queryAdminOperationsWindowStats(last7dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData); err != nil {
+	if result.Last7Days, err = queryAdminOperationsWindowStats(last7dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.Last30Days, err = queryAdminOperationsWindowStats(last30dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData); err != nil {
+	if result.Last30Days, err = queryAdminOperationsWindowStats(last30dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.Platform, err = queryAdminOperationsPlatformStats(now.Unix()); err != nil {
+	if result.Platform, err = queryAdminOperationsPlatformStats(now.Unix(), adminAdjustments); err != nil {
 		return nil, err
 	}
-	if err = populateAdminOperationsDailyTrend(result.DailyTrend, rangeStart, todayStart, tomorrowStart, result.Today, useQuotaData); err != nil {
+	if err = populateAdminOperationsDailyTrend(result.DailyTrend, rangeStart, todayStart, tomorrowStart, result.Today, useQuotaData, adminAdjustments); err != nil {
 		return nil, err
 	}
 	if result.TopModelsToday, err = queryAdminOperationsTopModels(todayStart, tomorrowStart, 10); err != nil {
 		return nil, err
 	}
-	if result.PaymentBreakdown, err = queryAdminOperationsPaymentBreakdown(rangeStart, tomorrowStart); err != nil {
+	if result.PaymentBreakdown, err = queryAdminOperationsPaymentBreakdown(rangeStart, tomorrowStart, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.RecentTopUps, err = queryAdminOperationsRecentTopUps(10); err != nil {
+	if result.RecentTopUps, err = queryAdminOperationsRecentTopUps(10, adminAdjustments); err != nil {
 		return nil, err
 	}
 
@@ -313,7 +485,7 @@ func queryAdminOperationsTodayConsume(startTime int64, endTime int64, topLimit i
 	return summary, nil
 }
 
-func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed *adminOpsTodayConsume, useQuotaData bool) (AdminOperationsPeriodStats, error) {
+func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed *adminOpsTodayConsume, useQuotaData bool, adminAdjustments []adminQuotaAdjustmentRecord) (AdminOperationsPeriodStats, error) {
 	var stats AdminOperationsPeriodStats
 	logDB := adminOpsLogDB()
 
@@ -360,14 +532,6 @@ func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed
 	}
 	stats.SubscriptionMoney = roundAdminOpsMoney(subAgg.Money)
 	stats.SubscriptionOrders = subAgg.Orders
-	stats.TotalRevenueMoney = roundAdminOpsMoney(stats.TopUpMoney + stats.SubscriptionMoney)
-
-	// Distinct paying users across top-ups and external subscription orders
-	payingUsers, err := countDistinctPayingUsers(startTime, endTime)
-	if err != nil {
-		return stats, err
-	}
-	stats.PayingUsers = payingUsers
 
 	// Redemption codes redeemed in [startTime, endTime)
 	var redAgg struct {
@@ -383,6 +547,22 @@ func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed
 	}
 	stats.RedemptionQuota = redAgg.Quota
 	stats.RedemptionCount = redAgg.Count
+	stats.RedemptionMoney = adminOpsQuotaToMoney(redAgg.Quota)
+
+	// Admin manual quota adjustments in [startTime, endTime)
+	stats.AdminAdjustQuota, stats.AdminAdjustCount = summarizeAdminQuotaAdjustments(adminAdjustments, startTime, endTime)
+	stats.AdminAdjustMoney = adminOpsQuotaToMoney(stats.AdminAdjustQuota)
+
+	stats.TotalRevenueMoney = roundAdminOpsMoney(
+		stats.TopUpMoney + stats.SubscriptionMoney + stats.RedemptionMoney + stats.AdminAdjustMoney,
+	)
+
+	// Distinct paying users across top-ups, external subscriptions, redemptions, and positive admin adjustments
+	payingUsers, err := countDistinctPayingUsers(startTime, endTime, adminAdjustments)
+	if err != nil {
+		return stats, err
+	}
+	stats.PayingUsers = payingUsers
 
 	// Referral rebates generated in [startTime, endTime)
 	var rebateAgg struct {
@@ -440,7 +620,7 @@ func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed
 	return stats, nil
 }
 
-func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime int64, todayPrecomputed *adminOpsTodayConsume, useQuotaData bool) (AdminOperationsWindowStats, error) {
+func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime int64, todayPrecomputed *adminOpsTodayConsume, useQuotaData bool, adminAdjustments []adminQuotaAdjustmentRecord) (AdminOperationsWindowStats, error) {
 	var stats AdminOperationsWindowStats
 	logDB := adminOpsLogDB()
 
@@ -467,14 +647,6 @@ func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime 
 		Scan(&subMoney).Error; err != nil {
 		return stats, err
 	}
-	stats.TotalRevenueMoney = roundAdminOpsMoney(topUpMoney + subMoney)
-
-	payingUsers, err := countDistinctPayingUsers(startTime, endTime)
-	if err != nil {
-		return stats, err
-	}
-	stats.PayingUsers = payingUsers
-
 	if err := DB.Model(&Redemption{}).
 		Select("COALESCE(SUM(quota), 0)").
 		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
@@ -482,6 +654,20 @@ func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime 
 		Scan(&stats.RedemptionQuota).Error; err != nil {
 		return stats, err
 	}
+	stats.RedemptionMoney = adminOpsQuotaToMoney(stats.RedemptionQuota)
+
+	stats.AdminAdjustQuota, _ = summarizeAdminQuotaAdjustments(adminAdjustments, startTime, endTime)
+	stats.AdminAdjustMoney = adminOpsQuotaToMoney(stats.AdminAdjustQuota)
+
+	stats.TotalRevenueMoney = roundAdminOpsMoney(
+		topUpMoney + subMoney + stats.RedemptionMoney + stats.AdminAdjustMoney,
+	)
+
+	payingUsers, err := countDistinctPayingUsers(startTime, endTime, adminAdjustments)
+	if err != nil {
+		return stats, err
+	}
+	stats.PayingUsers = payingUsers
 
 	if useQuotaData && todayPrecomputed != nil && startTime < todayStart {
 		var histAgg struct {
@@ -531,7 +717,7 @@ func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime 
 	return stats, nil
 }
 
-func queryAdminOperationsPlatformStats(nowUnix int64) (AdminOperationsPlatformStats, error) {
+func queryAdminOperationsPlatformStats(nowUnix int64, adminAdjustments []adminQuotaAdjustmentRecord) (AdminOperationsPlatformStats, error) {
 	var stats AdminOperationsPlatformStats
 
 	var userAgg struct {
@@ -550,7 +736,7 @@ func queryAdminOperationsPlatformStats(nowUnix int64) (AdminOperationsPlatformSt
 	stats.TotalRemainingQuota = userAgg.TotalRemainingQuota
 	stats.TotalConsumedQuota = userAgg.TotalConsumedQuota
 
-	payingUsers, err := countDistinctPayingUsers(0, 0)
+	payingUsers, err := countDistinctPayingUsers(0, 0, adminAdjustments)
 	if err != nil {
 		return stats, err
 	}
@@ -577,8 +763,28 @@ func queryAdminOperationsPlatformStats(nowUnix int64) (AdminOperationsPlatformSt
 		Scan(&subAll).Error; err != nil {
 		return stats, err
 	}
-	stats.AllTimeRevenueMoney = roundAdminOpsMoney(topUpAll.Money + subAll.Money)
-	stats.AllTimeTopUpOrders = topUpAll.Orders + subAll.Orders
+
+	var redAll struct {
+		Quota int64 `gorm:"column:quota"`
+		Count int64 `gorm:"column:cnt"`
+	}
+	if err := DB.Model(&Redemption{}).
+		Select("COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
+		Where("status = ?", common.RedemptionCodeStatusUsed).
+		Scan(&redAll).Error; err != nil {
+		return stats, err
+	}
+	stats.AllTimeRedemptionQuota = redAll.Quota
+	stats.AllTimeRedemptionMoney = adminOpsQuotaToMoney(redAll.Quota)
+
+	var adminAdjustCount int64
+	stats.AllTimeAdminAdjustQuota, adminAdjustCount = summarizeAdminQuotaAdjustments(adminAdjustments, 0, 0)
+	stats.AllTimeAdminAdjustMoney = adminOpsQuotaToMoney(stats.AllTimeAdminAdjustQuota)
+
+	stats.AllTimeRevenueMoney = roundAdminOpsMoney(
+		topUpAll.Money + subAll.Money + stats.AllTimeRedemptionMoney + stats.AllTimeAdminAdjustMoney,
+	)
+	stats.AllTimeTopUpOrders = topUpAll.Orders + subAll.Orders + redAll.Count + adminAdjustCount
 
 	if err := DB.Model(&UserSubscription{}).
 		Where("status = ? AND (end_time = 0 OR end_time > ?)", "active", nowUnix).
@@ -607,35 +813,60 @@ func queryAdminOperationsPlatformStats(nowUnix int64) (AdminOperationsPlatformSt
 	return stats, nil
 }
 
-func countDistinctPayingUsers(startTime int64, endTime int64) (int64, error) {
-	topUpsTable := DB.NamingStrategy.TableName("top_ups")
-	subOrdersTable := DB.NamingStrategy.TableName("subscription_orders")
-	var total int64
-	if startTime > 0 && endTime > 0 {
-		sql := `SELECT COUNT(*) FROM (
-			SELECT user_id FROM ` + topUpsTable + ` WHERE status = ? AND user_id > 0 AND (` + adminOpsEffectiveOrderTimeExpr + `) >= ? AND (` + adminOpsEffectiveOrderTimeExpr + `) < ?
-			UNION
-			SELECT user_id FROM ` + subOrdersTable + ` WHERE status = ? AND payment_method <> ? AND user_id > 0 AND (` + adminOpsEffectiveOrderTimeExpr + `) >= ? AND (` + adminOpsEffectiveOrderTimeExpr + `) < ?
-		) AS paying_users`
-		err := DB.Raw(sql,
-			common.TopUpStatusSuccess, startTime, endTime,
-			common.TopUpStatusSuccess, PaymentMethodBalance, startTime, endTime,
-		).Scan(&total).Error
-		return total, err
+func countDistinctPayingUsers(startTime int64, endTime int64, adminAdjustments []adminQuotaAdjustmentRecord) (int64, error) {
+	bounded := startTime > 0 && endTime > 0
+	userSet := make(map[int]struct{})
+
+	topUpQuery := DB.Model(&TopUp{}).Where("status = ? AND user_id > 0", common.TopUpStatusSuccess)
+	if bounded {
+		topUpQuery = topUpQuery.Where("("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?", startTime, endTime)
 	}
-	sql := `SELECT COUNT(*) FROM (
-		SELECT user_id FROM ` + topUpsTable + ` WHERE status = ? AND user_id > 0
-		UNION
-		SELECT user_id FROM ` + subOrdersTable + ` WHERE status = ? AND payment_method <> ? AND user_id > 0
-	) AS paying_users`
-	err := DB.Raw(sql,
-		common.TopUpStatusSuccess,
-		common.TopUpStatusSuccess, PaymentMethodBalance,
-	).Scan(&total).Error
-	return total, err
+	var topUpIDs []int
+	if err := topUpQuery.Distinct("user_id").Pluck("user_id", &topUpIDs).Error; err != nil {
+		return 0, err
+	}
+	for _, id := range topUpIDs {
+		userSet[id] = struct{}{}
+	}
+
+	subQuery := DB.Model(&SubscriptionOrder{}).Where("status = ? AND payment_method <> ? AND user_id > 0", common.TopUpStatusSuccess, PaymentMethodBalance)
+	if bounded {
+		subQuery = subQuery.Where("("+adminOpsEffectiveOrderTimeExpr+") >= ? AND ("+adminOpsEffectiveOrderTimeExpr+") < ?", startTime, endTime)
+	}
+	var subIDs []int
+	if err := subQuery.Distinct("user_id").Pluck("user_id", &subIDs).Error; err != nil {
+		return 0, err
+	}
+	for _, id := range subIDs {
+		userSet[id] = struct{}{}
+	}
+
+	redQuery := DB.Model(&Redemption{}).Where("status = ? AND used_user_id > 0", common.RedemptionCodeStatusUsed)
+	if bounded {
+		redQuery = redQuery.Where("redeemed_time >= ? AND redeemed_time < ?", startTime, endTime)
+	}
+	var redIDs []int
+	if err := redQuery.Distinct("used_user_id").Pluck("used_user_id", &redIDs).Error; err != nil {
+		return 0, err
+	}
+	for _, id := range redIDs {
+		userSet[id] = struct{}{}
+	}
+
+	for _, rec := range adminAdjustments {
+		if rec.DeltaQuota <= 0 || rec.TargetUserID <= 0 {
+			continue
+		}
+		if bounded && (rec.CreatedAt < startTime || rec.CreatedAt >= endTime) {
+			continue
+		}
+		userSet[rec.TargetUserID] = struct{}{}
+	}
+
+	return int64(len(userSet)), nil
 }
 
-func populateAdminOperationsDailyTrend(points []AdminOperationsDailyPoint, rangeStart int64, todayStart int64, endTime int64, todayStats AdminOperationsPeriodStats, useQuotaData bool) error {
+func populateAdminOperationsDailyTrend(points []AdminOperationsDailyPoint, rangeStart int64, todayStart int64, endTime int64, todayStats AdminOperationsPeriodStats, useQuotaData bool, adminAdjustments []adminQuotaAdjustmentRecord) error {
 	logDB := adminOpsLogDB()
 	n := len(points)
 	if n == 0 {
@@ -703,18 +934,15 @@ func populateAdminOperationsDailyTrend(points []AdminOperationsDailyPoint, range
 			points[row.DayIndex].OrderCount += row.Orders
 		}
 	}
-	for i := range points {
-		points[i].TotalRevenueMoney = roundAdminOpsMoney(points[i].TopUpMoney + points[i].SubscriptionMoney)
-	}
-
 	// 4. Daily redemptions
 	redBucket := mainDBDayBucketExpr("redeemed_time", rangeStart)
 	var redRows []struct {
 		DayIndex int   `gorm:"column:day_index"`
 		Quota    int64 `gorm:"column:quota"`
+		Count    int64 `gorm:"column:cnt"`
 	}
 	if err := DB.Model(&Redemption{}).
-		Select(redBucket+" AS day_index, COALESCE(SUM(quota), 0) AS quota").
+		Select(redBucket+" AS day_index, COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
 		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
 			common.RedemptionCodeStatusUsed, rangeStart, endTime).
 		Group(redBucket).
@@ -724,7 +952,29 @@ func populateAdminOperationsDailyTrend(points []AdminOperationsDailyPoint, range
 	for _, row := range redRows {
 		if row.DayIndex >= 0 && row.DayIndex < n {
 			points[row.DayIndex].RedemptionQuota = row.Quota
+			points[row.DayIndex].RedemptionMoney = adminOpsQuotaToMoney(row.Quota)
+			points[row.DayIndex].RedemptionCount = row.Count
+			points[row.DayIndex].OrderCount += row.Count
 		}
+	}
+
+	// 4b. Daily admin manual quota adjustments
+	for _, rec := range adminAdjustments {
+		if rec.CreatedAt < rangeStart || rec.CreatedAt >= endTime {
+			continue
+		}
+		dayIdx := int((rec.CreatedAt - rangeStart) / secondsPerDay)
+		if dayIdx >= 0 && dayIdx < n {
+			points[dayIdx].AdminAdjustQuota += rec.DeltaQuota
+			points[dayIdx].AdminAdjustCount++
+			points[dayIdx].OrderCount++
+		}
+	}
+	for i := range points {
+		points[i].AdminAdjustMoney = adminOpsQuotaToMoney(points[i].AdminAdjustQuota)
+		points[i].TotalRevenueMoney = roundAdminOpsMoney(
+			points[i].TopUpMoney + points[i].SubscriptionMoney + points[i].RedemptionMoney + points[i].AdminAdjustMoney,
+		)
 	}
 
 	// 5. Daily consumption, tokens, requests & DAU
@@ -884,7 +1134,7 @@ func queryAdminOperationsTopModels(startTime int64, endTime int64, limit int) ([
 	return rows, nil
 }
 
-func queryAdminOperationsPaymentBreakdown(startTime int64, endTime int64) ([]AdminOperationsPaymentStat, error) {
+func queryAdminOperationsPaymentBreakdown(startTime int64, endTime int64, adminAdjustments []adminQuotaAdjustmentRecord) ([]AdminOperationsPaymentStat, error) {
 	stats := make([]AdminOperationsPaymentStat, 0)
 
 	var topUpRows []struct {
@@ -933,21 +1183,51 @@ func queryAdminOperationsPaymentBreakdown(startTime int64, endTime int64) ([]Adm
 		})
 	}
 
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].TotalMoney != stats[j].TotalMoney {
-			return stats[i].TotalMoney > stats[j].TotalMoney
+	var redAgg struct {
+		Quota int64 `gorm:"column:quota"`
+		Count int64 `gorm:"column:cnt"`
+	}
+	if err := DB.Model(&Redemption{}).
+		Select("COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
+		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
+			common.RedemptionCodeStatusUsed, startTime, endTime).
+		Scan(&redAgg).Error; err != nil {
+		return nil, err
+	}
+	if redAgg.Count > 0 {
+		stats = append(stats, AdminOperationsPaymentStat{
+			PaymentMethod: "redemption",
+			Source:        "redemption",
+			OrderCount:    redAgg.Count,
+			TotalMoney:    adminOpsQuotaToMoney(redAgg.Quota),
+		})
+	}
+
+	adminAdjustQuota, adminAdjustCount := summarizeAdminQuotaAdjustments(adminAdjustments, startTime, endTime)
+	if adminAdjustCount > 0 {
+		stats = append(stats, AdminOperationsPaymentStat{
+			PaymentMethod: "admin_adjust",
+			Source:        "admin_adjust",
+			OrderCount:    adminAdjustCount,
+			TotalMoney:    adminOpsQuotaToMoney(adminAdjustQuota),
+		})
+	}
+
+	slices.SortFunc(stats, func(a, b AdminOperationsPaymentStat) int {
+		if c := cmp.Compare(b.TotalMoney, a.TotalMoney); c != 0 {
+			return c
 		}
-		if stats[i].OrderCount != stats[j].OrderCount {
-			return stats[i].OrderCount > stats[j].OrderCount
+		if c := cmp.Compare(b.OrderCount, a.OrderCount); c != 0 {
+			return c
 		}
-		return stats[i].PaymentMethod < stats[j].PaymentMethod
+		return cmp.Compare(a.PaymentMethod, b.PaymentMethod)
 	})
 
 	return stats, nil
 }
 
-func queryAdminOperationsRecentTopUps(limit int) ([]AdminOperationsRecentTopUp, error) {
-	items := make([]AdminOperationsRecentTopUp, 0, limit*2)
+func queryAdminOperationsRecentTopUps(limit int, adminAdjustments []adminQuotaAdjustmentRecord) ([]AdminOperationsRecentTopUp, error) {
+	items := make([]AdminOperationsRecentTopUp, 0, limit*4)
 
 	var topUps []struct {
 		Id            int     `gorm:"column:id"`
@@ -1003,11 +1283,55 @@ func queryAdminOperationsRecentTopUps(limit int) ([]AdminOperationsRecentTopUp, 
 		})
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].CompletedAt != items[j].CompletedAt {
-			return items[i].CompletedAt > items[j].CompletedAt
+	var redemptions []struct {
+		Id           int   `gorm:"column:id"`
+		UsedUserId   int   `gorm:"column:used_user_id"`
+		Quota        int64 `gorm:"column:quota"`
+		RedeemedTime int64 `gorm:"column:redeemed_time"`
+	}
+	if err := DB.Model(&Redemption{}).
+		Select("id, used_user_id, quota, redeemed_time").
+		Where("status = ?", common.RedemptionCodeStatusUsed).
+		Order("redeemed_time DESC, id DESC").
+		Limit(limit).
+		Scan(&redemptions).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range redemptions {
+		items = append(items, AdminOperationsRecentTopUp{
+			Id:            row.Id,
+			UserId:        row.UsedUserId,
+			Source:        "redemption",
+			PaymentMethod: "redemption",
+			Quota:         row.Quota,
+			Money:         adminOpsQuotaToMoney(row.Quota),
+			CompletedAt:   row.RedeemedTime,
+		})
+	}
+
+	startIdx := max(0, len(adminAdjustments)-limit)
+	for i := len(adminAdjustments) - 1; i >= startIdx; i-- {
+		rec := adminAdjustments[i]
+		items = append(items, AdminOperationsRecentTopUp{
+			Id:            rec.ID,
+			UserId:        rec.TargetUserID,
+			Username:      rec.TargetUsername,
+			Source:        "admin_adjust",
+			PaymentMethod: rec.Action,
+			Quota:         rec.DeltaQuota,
+			Money:         adminOpsQuotaToMoney(rec.DeltaQuota),
+			CompletedAt:   rec.CreatedAt,
+		})
+	}
+
+	slices.SortFunc(items, func(a, b AdminOperationsRecentTopUp) int {
+		if c := cmp.Compare(b.CompletedAt, a.CompletedAt); c != 0 {
+			return c
 		}
-		return items[i].Id > items[j].Id
+		if c := cmp.Compare(b.Id, a.Id); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Source, b.Source)
 	})
 	if len(items) > limit {
 		items = items[:limit]
@@ -1021,7 +1345,9 @@ func queryAdminOperationsRecentTopUps(limit int) ([]AdminOperationsRecentTopUp, 
 	}
 	nameByID := fetchUsernamesByIDs(ids)
 	for i := range items {
-		items[i].Username = nameByID[items[i].UserId]
+		if name := nameByID[items[i].UserId]; name != "" {
+			items[i].Username = name
+		}
 	}
 
 	return items, nil

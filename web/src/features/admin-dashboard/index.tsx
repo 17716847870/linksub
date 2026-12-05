@@ -111,7 +111,10 @@ interface PlatformSnapshotItem {
   icon: typeof Wallet
 }
 
-function formatMoney(value: number | undefined, locale: string): string {
+function formatMoney(
+  value: number | undefined,
+  locale: string | undefined
+): string {
   return formatLocalCurrencyAmount(value ?? 0, {
     locale,
     digitsLarge: 2,
@@ -120,7 +123,10 @@ function formatMoney(value: number | undefined, locale: string): string {
   })
 }
 
-function formatQuotaValue(value: number | undefined, locale: string): string {
+function formatQuotaValue(
+  value: number | undefined,
+  locale: string | undefined
+): string {
   return formatQuotaWithCurrency(value ?? 0, {
     locale,
     digitsLarge: 2,
@@ -177,7 +183,10 @@ export function AdminOperationsDashboard() {
   )
 
   const todayOrderCount =
-    (today?.top_up_orders ?? 0) + (today?.subscription_orders ?? 0)
+    (today?.top_up_orders ?? 0) +
+    (today?.subscription_orders ?? 0) +
+    (today?.redemption_count ?? 0) +
+    (today?.admin_adjust_count ?? 0)
   const todayErrorRate = computeErrorRatePercent(
     today?.request_count ?? 0,
     today?.error_count ?? 0
@@ -215,8 +224,8 @@ export function AdminOperationsDashboard() {
       value: `${formatNumber(todayOrderCount, locale)} / ${formatNumber(today?.paying_users ?? 0, locale)}`,
     },
     {
-      label: t('Redemptions today'),
-      value: formatQuotaValue(today?.redemption_quota, locale),
+      label: t('Redemptions / Admin'),
+      value: `${formatMoney(today?.redemption_money, locale)} / ${formatMoney(today?.admin_adjust_money, locale)}`,
     },
   ]
 

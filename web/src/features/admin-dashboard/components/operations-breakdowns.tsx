@@ -36,6 +36,7 @@ import {
   formatNumber,
   formatTimestampToDate,
 } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
 import { computeSharePercent } from '../lib/charts'
 import type {
@@ -78,10 +79,36 @@ function formatPaymentLabel(
       return 'Waffo'
     case 'waffo_pancake':
       return 'Waffo Pancake'
+    case 'redemption':
+      return t('Redemption Code')
+    case 'admin_adjust':
+      return t('Admin Adjustment')
+    case 'user.quota_add':
+      return t('Admin Add')
+    case 'user.quota_subtract':
+      return t('Admin Subtract')
+    case 'user.quota_override':
+      return t('Admin Override')
     case '':
       return t('Unknown')
     default:
       return method
+  }
+}
+
+function formatSourceBadgeLabel(
+  source: string,
+  t: (key: string) => string
+): string {
+  switch (source) {
+    case 'subscription':
+      return t('Subscription')
+    case 'redemption':
+      return t('Redemption')
+    case 'admin_adjust':
+      return t('Manual')
+    default:
+      return t('Top-up')
   }
 }
 
@@ -213,14 +240,14 @@ export function OperationsBreakdowns(props: OperationsBreakdownsProps) {
     () => [
       {
         id: 'method',
-        header: t('Payment Method'),
+        header: t('Channel'),
         cell: (row) => (
           <div className='flex items-center gap-2'>
             <span className='font-medium'>
               {formatPaymentLabel(row.payment_method, t)}
             </span>
             <Badge variant='secondary' className='text-[11px]'>
-              {row.source === 'subscription' ? t('Subscription') : t('Top-up')}
+              {formatSourceBadgeLabel(row.source, t)}
             </Badge>
           </div>
         ),
@@ -234,16 +261,19 @@ export function OperationsBreakdowns(props: OperationsBreakdownsProps) {
       },
       {
         id: 'money',
-        header: t('Paid Revenue'),
+        header: t('Revenue'),
         className: 'text-right',
         cellClassName: 'text-right font-mono font-semibold tabular-nums',
-        cell: (row) =>
-          formatLocalCurrencyAmount(row.total_money, {
-            locale,
-            digitsLarge: 2,
-            digitsSmall: 2,
-            abbreviate: false,
-          }),
+        cell: (row) => (
+          <span className={cn(row.total_money < 0 && 'text-destructive')}>
+            {formatLocalCurrencyAmount(row.total_money, {
+              locale,
+              digitsLarge: 2,
+              digitsSmall: 2,
+              abbreviate: false,
+            })}
+          </span>
+        ),
       },
       {
         id: 'share',
@@ -278,38 +308,51 @@ export function OperationsBreakdowns(props: OperationsBreakdownsProps) {
               {formatPaymentLabel(row.payment_method, t)}
             </span>
             <Badge variant='outline' className='text-[10px]'>
-              {row.source === 'subscription' ? t('Subscription') : t('Top-up')}
+              {formatSourceBadgeLabel(row.source, t)}
             </Badge>
           </div>
         ),
       },
       {
         id: 'money',
-        header: t('Paid'),
+        header: t('Amount'),
         className: 'text-right',
         cellClassName: 'text-right font-mono font-semibold tabular-nums',
-        cell: (row) =>
-          formatLocalCurrencyAmount(row.money, {
-            locale,
-            digitsLarge: 2,
-            digitsSmall: 2,
-            abbreviate: false,
-          }),
+        cell: (row) => (
+          <span className={cn(row.money < 0 && 'text-destructive')}>
+            {formatLocalCurrencyAmount(row.money, {
+              locale,
+              digitsLarge: 2,
+              digitsSmall: 2,
+              abbreviate: false,
+            })}
+          </span>
+        ),
       },
       {
         id: 'credit',
         header: t('Credited'),
         className: 'text-right',
         cellClassName: 'text-right font-mono text-xs tabular-nums',
-        cell: (row) =>
-          row.source === 'topup' && row.amount > 0
-            ? formatCurrencyFromUSD(row.amount, {
-                locale,
-                digitsLarge: 2,
-                digitsSmall: 2,
-                abbreviate: false,
-              })
-            : '-',
+        cell: (row) => {
+          if (row.source === 'topup' && row.amount > 0) {
+            return formatCurrencyFromUSD(row.amount, {
+              locale,
+              digitsLarge: 2,
+              digitsSmall: 2,
+              abbreviate: false,
+            })
+          }
+          if (typeof row.quota === 'number' && row.quota !== 0) {
+            return formatQuotaWithCurrency(row.quota, {
+              locale,
+              digitsLarge: 2,
+              digitsSmall: 4,
+              abbreviate: false,
+            })
+          }
+          return '-'
+        },
       },
       {
         id: 'time',
@@ -368,16 +411,16 @@ export function OperationsBreakdowns(props: OperationsBreakdownsProps) {
       </PanelWrapper>
 
       <PanelWrapper
-        title={t('Revenue by Payment Method')}
+        title={t('Revenue by Channel')}
         description={t(
-          'Paid top-ups and external subscriptions in last {{days}} days',
+          'Online payments, redemptions, and admin adjustments in last {{days}} days',
           {
             days: props.days,
           }
         )}
         loading={props.loading}
         empty={!props.loading && props.paymentBreakdown.length === 0}
-        emptyMessage={t('No paid orders in this period')}
+        emptyMessage={t('No revenue recorded in this period')}
         height='h-56'
         contentClassName='p-0 sm:p-0'
       >
@@ -388,17 +431,19 @@ export function OperationsBreakdowns(props: OperationsBreakdownsProps) {
           containerProps={{
             tabIndex: 0,
             role: 'region',
-            'aria-label': t('Revenue by Payment Method'),
+            'aria-label': t('Revenue by Channel'),
           }}
         />
       </PanelWrapper>
 
       <PanelWrapper
-        title={t('Recent Paid Orders')}
-        description={t('Latest completed top-up and subscription orders')}
+        title={t('Recent Revenue Records')}
+        description={t(
+          'Latest completed top-ups, subscriptions, redemptions, and admin adjustments'
+        )}
         loading={props.loading}
         empty={!props.loading && props.recentTopUps.length === 0}
-        emptyMessage={t('No completed orders yet')}
+        emptyMessage={t('No revenue records yet')}
         height='h-56'
         contentClassName='p-0 sm:p-0'
       >
@@ -409,7 +454,7 @@ export function OperationsBreakdowns(props: OperationsBreakdownsProps) {
           containerProps={{
             tabIndex: 0,
             role: 'region',
-            'aria-label': t('Recent Paid Orders'),
+            'aria-label': t('Recent Revenue Records'),
           }}
         />
       </PanelWrapper>

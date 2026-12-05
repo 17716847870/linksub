@@ -223,37 +223,6 @@ export function getThroughputColor(
 }
 
 /**
- * Calculate output throughput in tokens per second.
- * For streaming requests with a valid first-response time (frt, in ms) shorter
- * than total duration, subtract TTFT so throughput reflects decode speed rather
- * than initial wait time.
- */
-export function calculateTokensPerSecond(
-  useTimeSec: number,
-  completionTokens: number,
-  options?: { isStream?: boolean; frtMs?: number }
-): number | null {
-  if (
-    !Number.isFinite(useTimeSec) ||
-    !Number.isFinite(completionTokens) ||
-    useTimeSec <= 0 ||
-    completionTokens <= 0
-  ) {
-    return null
-  }
-  const frtSec =
-    options?.isStream &&
-    options.frtMs != null &&
-    Number.isFinite(options.frtMs) &&
-    options.frtMs > 0
-      ? options.frtMs / 1000
-      : 0
-  const durationSec =
-    frtSec > 0 && useTimeSec > frtSec ? useTimeSec - frtSec : useTimeSec
-  return completionTokens / durationSec
-}
-
-/**
  * Get response color using throughput only when enough output tokens exist.
  */
 export function getResponseTimeColor(

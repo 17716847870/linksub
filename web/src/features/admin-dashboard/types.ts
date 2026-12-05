@@ -25,6 +25,10 @@ export interface AdminOperationsPeriodStats {
   top_up_orders: number
   subscription_money: number
   subscription_orders: number
+  redemption_money: number
+  admin_adjust_quota: number
+  admin_adjust_money: number
+  admin_adjust_count: number
   total_revenue_money: number
   paying_users: number
   redemption_quota: number
@@ -44,6 +48,9 @@ export interface AdminOperationsWindowStats {
   consume_quota: number
   request_count: number
   redemption_quota: number
+  redemption_money: number
+  admin_adjust_quota: number
+  admin_adjust_money: number
 }
 
 export interface AdminOperationsPlatformStats {
@@ -54,6 +61,10 @@ export interface AdminOperationsPlatformStats {
   total_consumed_quota: number
   all_time_revenue_money: number
   all_time_top_up_orders: number
+  all_time_redemption_quota: number
+  all_time_redemption_money: number
+  all_time_admin_adjust_quota: number
+  all_time_admin_adjust_money: number
   active_subscriptions: number
   enabled_channels: number
   total_channels: number
@@ -67,6 +78,11 @@ export interface AdminOperationsDailyPoint {
   new_users: number
   top_up_money: number
   subscription_money: number
+  redemption_money: number
+  redemption_count: number
+  admin_adjust_quota: number
+  admin_adjust_money: number
+  admin_adjust_count: number
   total_revenue_money: number
   order_count: number
   redemption_quota: number
@@ -94,7 +110,7 @@ export interface AdminOperationsTopModel {
 
 export interface AdminOperationsPaymentStat {
   payment_method: string
-  source: 'topup' | 'subscription' | string
+  source: 'topup' | 'subscription' | 'redemption' | 'admin_adjust' | string
   order_count: number
   total_money: number
   credit_usd: number
@@ -104,9 +120,10 @@ export interface AdminOperationsRecentTopUp {
   id: number
   user_id: number
   username: string
-  source: 'topup' | 'subscription' | string
+  source: 'topup' | 'subscription' | 'redemption' | 'admin_adjust' | string
   payment_method: string
   amount: number
+  quota?: number
   money: number
   completed_at: number
 }

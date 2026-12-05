@@ -27,7 +27,6 @@ import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 
 import { usageLogSchema, type UsageLog } from '../../data/schema'
-import { calculateTokensPerSecond } from '../../lib/format'
 import { useCommonLogsColumns } from '../columns/common-logs-columns'
 import { UsageLogsMobileList } from '../usage-logs-mobile-card'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
@@ -287,36 +286,6 @@ it('omits unused token and throughput placeholders for async jobs', () => {
     .getByRole('button', { name: /^Time:/ })
     .closest('[data-slot="log-time-and-timing"]')
   expect(within(timing as HTMLElement).queryByText('—')).not.toBeInTheDocument()
-})
-
-it('excludes first-token wait time from streaming tokens per second', () => {
-  expect(
-    Math.round(
-      calculateTokensPerSecond(4, 1084, { isStream: true, frtMs: 800 }) ?? 0
-    )
-  ).toBe(339)
-  expect(
-    Math.round(
-      calculateTokensPerSecond(4, 1084, { isStream: false, frtMs: 800 }) ?? 0
-    )
-  ).toBe(271)
-  expect(
-    calculateTokensPerSecond(58, 116, { isStream: true, frtMs: 58000 })
-  ).toBe(2)
-  expect(calculateTokensPerSecond(0, 100, { isStream: true })).toBeNull()
-
-  renderLogs({
-    logs: [
-      {
-        ...log,
-        is_stream: true,
-        use_time: 4,
-        completion_tokens: 1084,
-        other: JSON.stringify({ frt: 800 }),
-      },
-    ],
-  })
-  expect(screen.getByText('339 t/s')).toBeVisible()
 })
 
 it('labels a task whose result was returned in the response as synchronous', () => {

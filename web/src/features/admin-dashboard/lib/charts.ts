@@ -91,29 +91,46 @@ export function buildOperationsTrendSpec(args: {
   tab: OperationsTrendTab
   points: AdminOperationsDailyPoint[]
   t: TFunction
-  locale: string
+  locale: string | undefined
 }): ICommonChartSpec {
   const colors = getDashboardChartColors(4)
   const primaryColor = colors[0] ?? '#3b82f6'
   const secondaryColor = colors[1] ?? '#10b981'
 
-  const rows = args.points.map((point) => ({
-    date: formatShortDate(point.date),
-    fullDate: point.date,
-    revenueMoney: Number(point.total_revenue_money) || 0,
-    topUpMoney: Number(point.top_up_money) || 0,
-    subscriptionMoney: Number(point.subscription_money) || 0,
-    orderCount: Number(point.order_count) || 0,
-    consumeQuota: Number(point.consume_quota) || 0,
-    consumeDisplay: quotaUnitsToDollars(Number(point.consume_quota) || 0),
-    requestCount: Number(point.request_count) || 0,
-    activeUsers: Number(point.active_users) || 0,
-    newUsers: Number(point.new_users) || 0,
-  }))
+  const rows = args.points.map((point) => {
+    const topUpMoney = Number(point.top_up_money) || 0
+    const subscriptionMoney = Number(point.subscription_money) || 0
+    return {
+      date: formatShortDate(point.date),
+      fullDate: point.date,
+      revenueMoney: Number(point.total_revenue_money) || 0,
+      topUpMoney,
+      subscriptionMoney,
+      onlinePaidMoney: topUpMoney + subscriptionMoney,
+      redemptionMoney: Number(point.redemption_money) || 0,
+      adminAdjustMoney: Number(point.admin_adjust_money) || 0,
+      orderCount: Number(point.order_count) || 0,
+      consumeQuota: Number(point.consume_quota) || 0,
+      consumeDisplay: quotaUnitsToDollars(Number(point.consume_quota) || 0),
+      requestCount: Number(point.request_count) || 0,
+      activeUsers: Number(point.active_users) || 0,
+      newUsers: Number(point.new_users) || 0,
+    }
+  })
 
   if (args.tab === 'revenue') {
-    const revenueLabel = args.t('Paid Revenue')
-    const ordersLabel = args.t('Paid Orders')
+    const revenueLabel = args.t('Revenue')
+    const onlinePaidLabel = args.t('Online Paid')
+    const redemptionLabel = args.t('Redemption Code')
+    const adminAdjustLabel = args.t('Admin Adjustment')
+    const ordersLabel = args.t('Orders')
+    const formatMoneyTooltip = (val: unknown) =>
+      formatLocalCurrencyAmount(Number(val ?? 0), {
+        locale: args.locale,
+        digitsLarge: 2,
+        digitsSmall: 2,
+        abbreviate: false,
+      })
     return {
       type: 'common',
       data: [
@@ -140,15 +157,7 @@ export function buildOperationsTrendSpec(args: {
                 {
                   key: revenueLabel,
                   value: (datum?: Record<string, unknown>) =>
-                    formatLocalCurrencyAmount(
-                      Number(datum?.revenueMoney ?? 0),
-                      {
-                        locale: args.locale,
-                        digitsLarge: 2,
-                        digitsSmall: 2,
-                        abbreviate: false,
-                      }
-                    ),
+                    formatMoneyTooltip(datum?.revenueMoney),
                 },
               ],
             },
@@ -232,12 +241,22 @@ export function buildOperationsTrendSpec(args: {
             {
               key: revenueLabel,
               value: (datum?: Record<string, unknown>) =>
-                formatLocalCurrencyAmount(Number(datum?.revenueMoney ?? 0), {
-                  locale: args.locale,
-                  digitsLarge: 2,
-                  digitsSmall: 2,
-                  abbreviate: false,
-                }),
+                formatMoneyTooltip(datum?.revenueMoney),
+            },
+            {
+              key: onlinePaidLabel,
+              value: (datum?: Record<string, unknown>) =>
+                formatMoneyTooltip(datum?.onlinePaidMoney),
+            },
+            {
+              key: redemptionLabel,
+              value: (datum?: Record<string, unknown>) =>
+                formatMoneyTooltip(datum?.redemptionMoney),
+            },
+            {
+              key: adminAdjustLabel,
+              value: (datum?: Record<string, unknown>) =>
+                formatMoneyTooltip(datum?.adminAdjustMoney),
             },
             {
               key: ordersLabel,
