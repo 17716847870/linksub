@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +51,12 @@ func setupStudioControllerTest(t *testing.T) *gin.Engine {
 	}).Error)
 	oldDB := model.DB
 	model.DB = db
-	t.Cleanup(func() { model.DB = oldDB })
+	oldSecret := common.CryptoSecret
+	common.CryptoSecret = "studio-controller-test-secret"
+	t.Cleanup(func() {
+		model.DB = oldDB
+		common.CryptoSecret = oldSecret
+	})
 	t.Setenv("STUDIO_MEDIA_DIR", t.TempDir())
 
 	engine := gin.New()
@@ -74,6 +81,7 @@ func setupStudioControllerTest(t *testing.T) *gin.Engine {
 	studio.GET("/media/:name", GetStudioMedia)
 	studio.GET("/plaza", ListStudioPlazaVideos)
 	studio.GET("/plaza/:id/content", GetStudioPlazaVideoContent)
+	studio.HEAD("/plaza/:id/content", GetStudioPlazaVideoContent)
 	studio.POST("/plaza/:id/unshare", UnshareStudioPlazaVideo)
 	return engine
 }
@@ -144,24 +152,65 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	require.Len(t, itemResp.Data.Media, 1)
 	mediaURL := itemResp.Data.Media[0].URL
 	assert.Contains(t, mediaURL, "/api/studio/media/101_")
+	assert.Contains(t, mediaURL, "?exp=")
+	assert.Contains(t, mediaURL, "&sig=")
 	assert.Equal(t, "image/png", itemResp.Data.Media[0].MimeType)
+	mediaPathOnly, _, _ := strings.Cut(mediaURL, "?")
+	mediaFileName := strings.TrimPrefix(mediaPathOnly, studioMediaPrefix)
+	expectedPNG, err := base64.StdEncoding.DecodeString(studioTestPNG)
+	require.NoError(t, err)
 
-	// Owner can fetch the stored image; another user gets 404.
-	ownerMediaReq := httptest.NewRequest(http.MethodGet, mediaURL, nil)
+	// Browser <img> request with valid signed capability URL succeeds without Authorization/session header.
+	signedMediaRec := httptest.NewRecorder()
+	router.ServeHTTP(signedMediaRec, httptest.NewRequest(http.MethodGet, mediaURL, nil))
+	require.Equal(t, http.StatusOK, signedMediaRec.Code)
+	assert.Equal(t, expectedPNG, signedMediaRec.Body.Bytes())
+	assert.Equal(t, "nosniff", signedMediaRec.Header().Get("X-Content-Type-Options"))
+	assert.Equal(t, "no-referrer", signedMediaRec.Header().Get("Referrer-Policy"))
+	assert.Equal(t, "private, no-store", signedMediaRec.Header().Get("Cache-Control"))
+
+	// Authenticated owner can also fetch via clean path.
+	ownerMediaReq := httptest.NewRequest(http.MethodGet, mediaPathOnly, nil)
 	ownerMediaReq.Header.Set("X-Test-User", "101")
 	ownerMediaRec := httptest.NewRecorder()
 	router.ServeHTTP(ownerMediaRec, ownerMediaReq)
 	require.Equal(t, http.StatusOK, ownerMediaRec.Code)
-	expectedPNG, err := base64.StdEncoding.DecodeString(studioTestPNG)
-	require.NoError(t, err)
 	assert.Equal(t, expectedPNG, ownerMediaRec.Body.Bytes())
-	assert.Equal(t, "nosniff", ownerMediaRec.Header().Get("X-Content-Type-Options"))
+
+	// Unsigned, tampered, expired, cross-file/cross-scope replayed, or different-user requests get 404.
+	expiredExp := common.GetTimestamp() - 30
+	expiredMediaSig, ok := signStudioCapability(studioMediaCapScope, expiredExp, "101", mediaFileName)
+	require.True(t, ok)
+	futureExp := common.GetTimestamp() + 3600
+	wrongFileSig, ok := signStudioCapability(studioMediaCapScope, futureExp, "101", "101_0000000000000000.png")
+	require.True(t, ok)
+	wrongScopeSig, ok := signStudioCapability(studioPlazaCapScope, futureExp, "101", mediaFileName)
+	require.True(t, ok)
+	for _, badURL := range []string{
+		mediaPathOnly,
+		mediaURL + "x",
+		fmt.Sprintf("%s?exp=%d&sig=%s", mediaPathOnly, expiredExp, expiredMediaSig),
+		fmt.Sprintf("%s?exp=%d&sig=%s", mediaPathOnly, futureExp, wrongFileSig),
+		fmt.Sprintf("%s?exp=%d&sig=%s", mediaPathOnly, futureExp, wrongScopeSig),
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badURL, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, "expected 404 for %s", badURL)
+	}
 
 	otherMediaReq := httptest.NewRequest(http.MethodGet, mediaURL, nil)
 	otherMediaReq.Header.Set("X-Test-User", "202")
 	otherMediaRec := httptest.NewRecorder()
 	router.ServeHTTP(otherMediaRec, otherMediaReq)
 	assert.Equal(t, http.StatusNotFound, otherMediaRec.Code)
+
+	// Re-submitting the signed media URL normalizes back to the clean path in DB without error.
+	resaveRec := doStudioJSON(t, router, 101, http.MethodPatch, fmt.Sprintf("/api/studio/items/%d", itemResp.Data.ID), map[string]any{
+		"media": []map[string]any{
+			{"kind": "image", "url": mediaURL, "mime_type": "image/png"},
+		},
+	})
+	require.Equal(t, http.StatusOK, resaveRec.Code)
 
 	// User 202 cannot update or delete user 101's item or group.
 	assert.Equal(t, http.StatusNotFound, doStudioJSON(t, router, 202, http.MethodPatch, fmt.Sprintf("/api/studio/items/%d", itemResp.Data.ID), map[string]any{"favorite": true}).Code)
@@ -245,13 +294,11 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	require.Len(t, vidResp.Data.Media, 1)
 	assert.Contains(t, vidResp.Data.Media[0].URL, "/v1/tasks/task_studio_vid_1/artifacts/video/content")
 
-	// 6. Deleting item also removes local media file.
+	// 6. Deleting item also removes local media file and revokes the previously signed URL immediately.
 	delItemRec := doStudioJSON(t, router, 101, http.MethodDelete, fmt.Sprintf("/api/studio/items/%d", itemResp.Data.ID), nil)
 	require.Equal(t, http.StatusOK, delItemRec.Code)
-	afterDelReq := httptest.NewRequest(http.MethodGet, mediaURL, nil)
-	afterDelReq.Header.Set("X-Test-User", "101")
 	afterDelRec := httptest.NewRecorder()
-	router.ServeHTTP(afterDelRec, afterDelReq)
+	router.ServeHTTP(afterDelRec, httptest.NewRequest(http.MethodGet, mediaURL, nil))
 	assert.Equal(t, http.StatusNotFound, afterDelRec.Code)
 
 	// 7. 7-day auto cleanup removes expired image/video records and their stored media files,
@@ -274,7 +321,8 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(expiredImgRec.Body.Bytes(), &expiredImgResp))
 	expiredMediaURL := expiredImgResp.Data.Media[0].URL
-	expiredFileName := strings.TrimPrefix(expiredMediaURL, studioMediaPrefix)
+	expiredMediaPath, _, _ := strings.Cut(expiredMediaURL, "?")
+	expiredFileName := strings.TrimPrefix(expiredMediaPath, studioMediaPrefix)
 	expiredFilePath := filepath.Join(studioMediaDir(), expiredFileName)
 	_, statErr := os.Stat(expiredFilePath)
 	require.NoError(t, statErr)
@@ -390,21 +438,107 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	assert.Equal(t, "Alice Creator", plazaResp.Data.Items[0].AuthorName)
 	assert.False(t, plazaResp.Data.Items[0].IsOwner)
 	assert.False(t, plazaResp.Data.Items[0].CanUnshare)
-	assert.Equal(t, fmt.Sprintf("/api/studio/plaza/%d/content", vidResp.Data.ID), plazaResp.Data.Items[0].VideoURL)
+	plazaVideoURL := plazaResp.Data.Items[0].VideoURL
+	expectedPlazaPath := fmt.Sprintf("/api/studio/plaza/%d/content", vidResp.Data.ID)
+	parsedPlazaURL, parseErr := url.Parse(plazaVideoURL)
+	require.NoError(t, parseErr)
+	assert.Equal(t, expectedPlazaPath, parsedPlazaURL.Path)
+	assert.NotEmpty(t, parsedPlazaURL.Query().Get("sig"))
+	plazaExp, expErr := strconv.ParseInt(parsedPlazaURL.Query().Get("exp"), 10, 64)
+	require.NoError(t, expErr)
+	assert.Greater(t, plazaExp, common.GetTimestamp())
+	assert.LessOrEqual(t, plazaExp, plazaResp.Data.Items[0].ExpiresAt)
+
+	// Verify unauthenticated Video Plaza playback security: unsigned, tampered, expired,
+	// cross-item replayed, and cross-scope replayed requests MUST return 401.
+	expiredPlazaSig, ok := signStudioCapability(studioPlazaCapScope, expiredExp, strconv.FormatInt(vidResp.Data.ID, 10))
+	require.True(t, ok)
+	wrongItemSig, ok := signStudioCapability(studioPlazaCapScope, futureExp, strconv.FormatInt(vidResp.Data.ID+999, 10))
+	require.True(t, ok)
+	wrongPlazaScopeSig, ok := signStudioCapability(studioMediaCapScope, futureExp, strconv.FormatInt(vidResp.Data.ID, 10))
+	require.True(t, ok)
+	for _, badURL := range []string{
+		expectedPlazaPath,
+		plazaVideoURL + "x",
+		fmt.Sprintf("%s?exp=%d&sig=%s", expectedPlazaPath, expiredExp, expiredPlazaSig),
+		fmt.Sprintf("%s?exp=%d&sig=%s", expectedPlazaPath, futureExp, wrongItemSig),
+		fmt.Sprintf("%s?exp=%d&sig=%s", expectedPlazaPath, futureExp, wrongPlazaScopeSig),
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badURL, nil))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code, "expected 401 for %s", badURL)
+	}
+
+	// Verify real browser <video> playback (no Authorization / X-Test-User header) streams 200 OK
+	// with another user's shared Studio video via the signed capability URL.
+	mp4Payload := []byte("fake-mp4-video-stream-bytes")
+	require.NoError(t, model.DB.Create(&model.Task{
+		TaskID:   "task_studio_vid_stream",
+		Platform: constant.TaskPlatform("kling"),
+		Action:   constant.TaskActionTextToVideo,
+		UserId:   101,
+		Status:   model.TaskStatusSuccess,
+		Progress: "100%",
+		PrivateData: model.TaskPrivateData{
+			ResultURL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(mp4Payload),
+		},
+	}).Error)
+	streamItemRec := doStudioJSON(t, router, 101, http.MethodPost, "/api/studio/items", map[string]any{
+		"group_id":        0,
+		"kind":            "video",
+		"mode":            "text_to_video",
+		"model":           "muse-video",
+		"prompt":          "Streamable shared video",
+		"task_id":         "task_studio_vid_stream",
+		"status":          "succeeded",
+		"shared_to_plaza": true,
+	})
+	require.Equal(t, http.StatusOK, streamItemRec.Code)
+	var streamItemResp struct {
+		Success bool               `json:"success"`
+		Data    StudioItemResponse `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(streamItemRec.Body.Bytes(), &streamItemResp))
+	require.True(t, streamItemResp.Success)
+
+	streamPlazaListRec := doStudioJSON(t, router, 202, http.MethodGet, "/api/studio/plaza?keyword=Streamable", nil)
+	require.Equal(t, http.StatusOK, streamPlazaListRec.Code)
+	require.NoError(t, common.Unmarshal(streamPlazaListRec.Body.Bytes(), &plazaResp))
+	require.Len(t, plazaResp.Data.Items, 1)
+	streamSignedURL := plazaResp.Data.Items[0].VideoURL
+
+	// Browser <video> GET & HEAD without Authorization header succeed with 200 OK and exact bytes.
+	videoGetRec := httptest.NewRecorder()
+	router.ServeHTTP(videoGetRec, httptest.NewRequest(http.MethodGet, streamSignedURL, nil))
+	require.Equal(t, http.StatusOK, videoGetRec.Code)
+	assert.Equal(t, mp4Payload, videoGetRec.Body.Bytes())
+	assert.Equal(t, "no-referrer", videoGetRec.Header().Get("Referrer-Policy"))
+
+	videoHeadRec := httptest.NewRecorder()
+	router.ServeHTTP(videoHeadRec, httptest.NewRequest(http.MethodHead, streamSignedURL, nil))
+	require.Equal(t, http.StatusOK, videoHeadRec.Code)
+	assert.Empty(t, videoHeadRec.Body.Bytes())
 
 	unauthUnshareRec := doStudioJSON(t, router, 202, http.MethodPost, fmt.Sprintf("/api/studio/plaza/%d/unshare", vidResp.Data.ID), nil)
 	assert.Equal(t, http.StatusNotFound, unauthUnshareRec.Code)
 
-	// Owner (101) can unshare; video disappears immediately from Plaza and content endpoint returns 404.
+	// Owner (101) can unshare; video disappears immediately from Plaza and previously valid signed URL returns 404.
 	ownerUnshareRec := doStudioJSON(t, router, 101, http.MethodPost, fmt.Sprintf("/api/studio/plaza/%d/unshare", vidResp.Data.ID), nil)
 	require.Equal(t, http.StatusOK, ownerUnshareRec.Code)
+	ownerUnshareStreamRec := doStudioJSON(t, router, 101, http.MethodPost, fmt.Sprintf("/api/studio/plaza/%d/unshare", streamItemResp.Data.ID), nil)
+	require.Equal(t, http.StatusOK, ownerUnshareStreamRec.Code)
 
 	plazaAfterUnshare := doStudioJSON(t, router, 202, http.MethodGet, "/api/studio/plaza", nil)
 	require.NoError(t, common.Unmarshal(plazaAfterUnshare.Body.Bytes(), &plazaResp))
 	assert.Equal(t, int64(0), plazaResp.Data.Total)
 	assert.Empty(t, plazaResp.Data.Items)
 
-	contentAfterUnshareReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/studio/plaza/%d/content", vidResp.Data.ID), nil)
+	// Previously valid signed capability URL MUST be revoked immediately upon unshare.
+	signedAfterUnshareRec := httptest.NewRecorder()
+	router.ServeHTTP(signedAfterUnshareRec, httptest.NewRequest(http.MethodGet, streamSignedURL, nil))
+	assert.Equal(t, http.StatusNotFound, signedAfterUnshareRec.Code)
+
+	contentAfterUnshareReq := httptest.NewRequest(http.MethodGet, expectedPlazaPath, nil)
 	contentAfterUnshareReq.Header.Set("X-Test-User", "202")
 	contentAfterUnshareRec := httptest.NewRecorder()
 	router.ServeHTTP(contentAfterUnshareRec, contentAfterUnshareReq)

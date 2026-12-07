@@ -417,7 +417,6 @@ func SetApiRouter(router *gin.Engine) {
 			studioRoute.PATCH("/items/:id", middleware.DisableCache(), controller.UpdateStudioItem)
 			studioRoute.POST("/items/:id/sync", middleware.DisableCache(), controller.SyncStudioItem)
 			studioRoute.DELETE("/items/:id", middleware.DisableCache(), controller.DeleteStudioItem)
-			studioRoute.GET("/media/:name", controller.GetStudioMedia)
 			studioRoute.GET("/plaza", middleware.DisableCache(), controller.ListStudioPlazaVideos)
 			studioRoute.POST("/plaza/:id/unshare", middleware.DisableCache(), controller.UnshareStudioPlazaVideo)
 		}
@@ -477,15 +476,20 @@ func SetApiRouter(router *gin.Engine) {
 		}
 	}
 
-	// Video Plaza media streaming sits outside gzip middleware so HTTP Range video seeking stays intact.
-	studioPlazaContentRoute := router.Group("/api/studio/plaza")
-	studioPlazaContentRoute.Use(
+	// Studio binary media & Video Plaza streaming sit outside gzip middleware so compressed
+	// assets are not re-compressed and HTTP Range video seeking stays intact.
+	// Browser <img>/<video>/<a download> elements cannot attach Authorization headers, so these
+	// endpoints accept short-lived HMAC-signed capability URLs or a dashboard session via TryUserAuth.
+	studioMediaContentRoute := router.Group("/api/studio")
+	studioMediaContentRoute.Use(
 		middleware.RouteTag("api"),
+		middleware.AccessTokenAudit(),
 		middleware.GlobalAPIRateLimit(),
-		middleware.UserAuth(),
+		middleware.TryUserAuth(),
 	)
 	{
-		studioPlazaContentRoute.GET("/:id/content", controller.GetStudioPlazaVideoContent)
-		studioPlazaContentRoute.HEAD("/:id/content", controller.GetStudioPlazaVideoContent)
+		studioMediaContentRoute.GET("/media/:name", controller.GetStudioMedia)
+		studioMediaContentRoute.GET("/plaza/:id/content", controller.GetStudioPlazaVideoContent)
+		studioMediaContentRoute.HEAD("/plaza/:id/content", controller.GetStudioPlazaVideoContent)
 	}
 }

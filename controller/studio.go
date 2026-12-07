@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -30,15 +32,19 @@ import (
 )
 
 const (
-	studioMediaPrefix      = "/api/studio/media/"
-	studioMediaMaxBytes    = 25 << 20
-	studioMaxMediaPerItem  = 16
-	studioMaxPromptRunes   = 12000
-	studioMaxGroupNameLen  = 100
-	studioMaxGroupDescLen  = 500
-	studioDefaultMediaPath = "data/studio_media"
-	studioCleanupInterval  = 10 * time.Minute
-	studioCleanupBatchSize = 200
+	studioMediaPrefix         = "/api/studio/media/"
+	studioMediaMaxBytes       = 25 << 20
+	studioMaxMediaPerItem     = 16
+	studioMaxPromptRunes      = 12000
+	studioMaxGroupNameLen     = 100
+	studioMaxGroupDescLen     = 500
+	studioDefaultMediaPath    = "data/studio_media"
+	studioCleanupInterval     = 10 * time.Minute
+	studioCleanupBatchSize    = 200
+	studioSignedURLTTLSeconds = 6 * 3600
+	studioMediaCapScope       = "studio_media_v1"
+	studioPlazaCapScope       = "studio_plaza_v1"
+	studioCapabilitySigLen    = 43 // base64.RawURLEncoding length of 32-byte HMAC-SHA256
 )
 
 var (
@@ -157,6 +163,56 @@ type studioUpdateItemRequest struct {
 	Media         *[]StudioMediaAsset `json:"media"`
 }
 
+func signStudioCapability(scope string, exp int64, parts ...string) (string, bool) {
+	if common.CryptoSecret == "" || exp <= 0 {
+		return "", false
+	}
+	mac := hmac.New(sha256.New, []byte(common.CryptoSecret))
+	_, _ = mac.Write([]byte(scope))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(strconv.FormatInt(exp, 10)))
+	for _, part := range parts {
+		_, _ = mac.Write([]byte{0})
+		_, _ = mac.Write([]byte(part))
+	}
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), true
+}
+
+func verifyStudioCapability(rawExp, rawSig, scope string, parts ...string) bool {
+	if len(rawSig) != studioCapabilitySigLen || common.CryptoSecret == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(rawExp, 10, 64)
+	if err != nil || exp <= 0 || rawExp != strconv.FormatInt(exp, 10) || common.GetTimestamp() > exp {
+		return false
+	}
+	actualSig, err := base64.RawURLEncoding.Strict().DecodeString(rawSig)
+	if err != nil || len(actualSig) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(common.CryptoSecret))
+	_, _ = mac.Write([]byte(scope))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(rawExp))
+	for _, part := range parts {
+		_, _ = mac.Write([]byte{0})
+		_, _ = mac.Write([]byte(part))
+	}
+	return hmac.Equal(actualSig, mac.Sum(nil))
+}
+
+func buildStudioSignedURL(basePath, scope string, expiresAt int64, parts ...string) string {
+	exp := common.GetTimestamp() + studioSignedURLTTLSeconds
+	if expiresAt > 0 && expiresAt < exp {
+		exp = expiresAt
+	}
+	sig, ok := signStudioCapability(scope, exp, parts...)
+	if !ok {
+		return basePath
+	}
+	return fmt.Sprintf("%s?exp=%d&sig=%s", basePath, exp, sig)
+}
+
 func studioMediaDir() string {
 	if custom := strings.TrimSpace(os.Getenv("STUDIO_MEDIA_DIR")); custom != "" {
 		return custom
@@ -240,26 +296,30 @@ func persistStudioMediaAssets(userId int, rawAssets []StudioMediaAsset) ([]Studi
 
 		rawURL := strings.TrimSpace(asset.URL)
 		if rawURL != "" {
-			if !isSafeStudioMediaURL(userId, rawURL) {
+			normalizedURL, ok := normalizeStudioMediaURL(userId, rawURL)
+			if !ok {
 				return nil, errors.New("unsupported media URL scheme")
 			}
-			cleaned.URL = rawURL
+			cleaned.URL = normalizedURL
 		}
 		result = append(result, cleaned)
 	}
 	return result, nil
 }
 
-func isSafeStudioMediaURL(userId int, rawURL string) bool {
+func normalizeStudioMediaURL(userId int, rawURL string) (string, bool) {
 	lower := strings.ToLower(rawURL)
 	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
-		return true
+		return rawURL, true
 	}
-	if name, ok := strings.CutPrefix(rawURL, studioMediaPrefix); ok {
+	if rest, ok := strings.CutPrefix(rawURL, studioMediaPrefix); ok {
+		name, _, _ := strings.Cut(rest, "?")
 		matches := studioMediaFilenamePattern.FindStringSubmatch(name)
-		return len(matches) == 3 && matches[1] == strconv.Itoa(userId)
+		if len(matches) == 3 && matches[1] == strconv.Itoa(userId) {
+			return studioMediaPrefix + name, true
+		}
 	}
-	return false
+	return "", false
 }
 
 func saveStudioBase64Image(userId int, encoded string) (string, string, error) {
@@ -326,10 +386,11 @@ func removeOwnedStudioMediaFiles(userId int, mediaJSON string) {
 	ownerPrefix := strconv.Itoa(userId)
 	dir := studioMediaDir()
 	for _, asset := range assets {
-		name, ok := strings.CutPrefix(strings.TrimSpace(asset.URL), studioMediaPrefix)
+		rest, ok := strings.CutPrefix(strings.TrimSpace(asset.URL), studioMediaPrefix)
 		if !ok {
 			continue
 		}
+		name, _, _ := strings.Cut(rest, "?")
 		matches := studioMediaFilenamePattern.FindStringSubmatch(name)
 		if len(matches) != 3 || matches[1] != ownerPrefix {
 			continue
@@ -376,6 +437,17 @@ func hydrateStudioItem(userId int, item *model.StudioItem) StudioItemResponse {
 		}
 	}
 
+	expiresAt := item.CreatedAt + model.StudioRetentionSeconds
+	ownerStr := strconv.Itoa(userId)
+	for i := range media {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(media[i].URL), studioMediaPrefix); ok {
+			name, _, _ := strings.Cut(rest, "?")
+			if matches := studioMediaFilenamePattern.FindStringSubmatch(name); len(matches) == 3 && matches[1] == ownerStr {
+				media[i].URL = buildStudioSignedURL(studioMediaPrefix+name, studioMediaCapScope, expiresAt, ownerStr, name)
+			}
+		}
+	}
+
 	return StudioItemResponse{
 		ID:            item.ID,
 		GroupId:       item.GroupId,
@@ -397,7 +469,7 @@ func hydrateStudioItem(userId int, item *model.StudioItem) StudioItemResponse {
 		SharedAt:      item.SharedAt,
 		CreatedAt:     item.CreatedAt,
 		UpdatedAt:     item.UpdatedAt,
-		ExpiresAt:     item.CreatedAt + model.StudioRetentionSeconds,
+		ExpiresAt:     expiresAt,
 	}
 }
 
@@ -1058,10 +1130,21 @@ func DeleteStudioItem(c *gin.Context) {
 }
 
 func GetStudioMedia(c *gin.Context) {
-	userId := c.GetInt("id")
 	fileName := strings.TrimSpace(c.Param("name"))
 	matches := studioMediaFilenamePattern.FindStringSubmatch(fileName)
-	if len(matches) != 3 || matches[1] != strconv.Itoa(userId) {
+	if len(matches) != 3 {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	ownerUserId := matches[1]
+	if viewerUserId := c.GetInt("id"); viewerUserId > 0 {
+		if ownerUserId != strconv.Itoa(viewerUserId) {
+			c.Header("Cache-Control", "private, no-store")
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+	} else if !verifyStudioCapability(c.Query("exp"), c.Query("sig"), studioMediaCapScope, ownerUserId, fileName) {
+		c.Header("Cache-Control", "private, no-store")
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
@@ -1095,8 +1178,10 @@ func GetStudioMedia(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("Content-Security-Policy", "sandbox; default-src 'none'")
+	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Cache-Control", "private, max-age=86400")
 	c.Data(http.StatusOK, contentType, data)
 }
 
@@ -1229,6 +1314,13 @@ func ListStudioPlazaVideos(c *gin.Context) {
 			sharedAt = item.CreatedAt
 		}
 		isOwner := item.UserId == viewerUserId
+		expiresAt := item.CreatedAt + model.StudioRetentionSeconds
+		videoURL := buildStudioSignedURL(
+			fmt.Sprintf("/api/studio/plaza/%d/content", item.ID),
+			studioPlazaCapScope,
+			expiresAt,
+			strconv.FormatInt(item.ID, 10),
+		)
 		items = append(items, StudioPlazaItemResponse{
 			ID:         item.ID,
 			Mode:       item.Mode,
@@ -1236,13 +1328,13 @@ func ListStudioPlazaVideos(c *gin.Context) {
 			Vendor:     item.Vendor,
 			Prompt:     item.Prompt,
 			Params:     params,
-			VideoURL:   fmt.Sprintf("/api/studio/plaza/%d/content", item.ID),
+			VideoURL:   videoURL,
 			AuthorName: authorName,
 			IsOwner:    isOwner,
 			CanUnshare: isOwner || isAdmin,
 			SharedAt:   sharedAt,
 			CreatedAt:  item.CreatedAt,
-			ExpiresAt:  item.CreatedAt + model.StudioRetentionSeconds,
+			ExpiresAt:  expiresAt,
 		})
 	}
 
@@ -1268,6 +1360,11 @@ func GetStudioPlazaVideoContent(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
+	if c.GetInt("id") <= 0 && !verifyStudioCapability(c.Query("exp"), c.Query("sig"), studioPlazaCapScope, strconv.FormatInt(itemId, 10)) {
+		c.Header("Cache-Control", "private, no-store")
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
 	item, err := model.GetSharedStudioVideoById(itemId)
 	if err != nil || item == nil {
 		c.AbortWithStatus(http.StatusNotFound)
@@ -1283,6 +1380,7 @@ func GetStudioPlazaVideoContent(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
+	c.Header("Referrer-Policy", "no-referrer")
 	serveTaskArtifactContent(c, task, artifactKey)
 }
 
