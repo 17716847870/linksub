@@ -155,34 +155,41 @@ function videoRequest(req) {
     body.resolution = resolution;
   }
 
+  if (source.video !== undefined && source.video !== null && source.video !== "") {
+    throw new Error("reference video is not supported by this model");
+  }
+  if (source.video_url !== undefined && source.video_url !== null && source.video_url !== "") {
+    throw new Error("reference video is not supported by this model");
+  }
+  if (source.audio !== undefined && source.audio !== null && source.audio !== "") {
+    throw new Error("reference audio is not supported by this model");
+  }
+  if (source.audio_url !== undefined && source.audio_url !== null && source.audio_url !== "") {
+    throw new Error("reference audio is not supported by this model");
+  }
+
   let hasImage = false;
-  if (source.image_urls !== undefined && source.image_urls !== null) {
-    const urls = mediaList(source.image_urls, "image_urls");
-    if (urls.length) {
-      body.image_urls = urls;
-      hasImage = true;
-    }
+  let normalizedImages = [];
+  if (source.images !== undefined && source.images !== null) {
+    normalizedImages = mediaList(source.images, "images");
+  } else if (source.image_urls !== undefined && source.image_urls !== null) {
+    normalizedImages = mediaList(source.image_urls, "image_urls");
   } else if (source.reference_images !== undefined && source.reference_images !== null) {
-    const refs = mediaList(source.reference_images, "reference_images");
-    if (refs.length) {
-      body.reference_images = refs;
-      hasImage = true;
-    }
+    normalizedImages = mediaList(source.reference_images, "reference_images");
   } else if (source.image !== undefined && source.image !== null) {
-    body.image = mediaInput(source.image, "image");
-    hasImage = true;
+    normalizedImages = [mediaInput(source.image, "image")];
+  } else if (source.image_url !== undefined && source.image_url !== null) {
+    normalizedImages = [mediaInput(source.image_url, "image_url")];
   } else if (source.input_reference !== undefined && source.input_reference !== null) {
-    body.input_reference = mediaInput(source.input_reference, "input_reference");
+    normalizedImages = [mediaInput(source.input_reference, "input_reference")];
+  }
+
+  if (normalizedImages.length === 1) {
+    body.image = normalizedImages[0];
     hasImage = true;
-  } else if (source.images !== undefined && source.images !== null) {
-    const images = mediaList(source.images, "images");
-    if (images.length === 1) {
-      body.input_reference = images[0];
-      hasImage = true;
-    } else if (images.length > 1) {
-      body.image_urls = images;
-      hasImage = true;
-    }
+  } else if (normalizedImages.length > 1) {
+    body.images = normalizedImages;
+    hasImage = true;
   }
 
   return {
@@ -400,8 +407,8 @@ export const protocols = {
         if (value && !images.includes(value)) images.push(value);
       }
       const source = { prompt: prompt };
-      if (images.length === 1) source.input_reference = images[0];
-      else if (images.length > 1) source.image_urls = images;
+      if (images.length === 1) source.image = images[0];
+      else if (images.length > 1) source.images = images;
       for (const key of ["metadata", "seconds", "duration", "size", "aspect_ratio", "resolution", "n"]) {
         if (req[key] !== undefined) source[key] = req[key];
       }
@@ -474,8 +481,8 @@ export const protocols = {
           if (!["input_reference", "image", "image_urls", "images"].includes(file.field)) throw new Error("unexpected file field: " + file.field);
           uploaded.push({ __fileRef: file.ref, encoding: "dataUrl" });
         }
-        if (uploaded.length === 1) req.input_reference = uploaded[0];
-        else if (uploaded.length > 1) req.image_urls = uploaded;
+        if (uploaded.length === 1) req.image = uploaded[0];
+        else if (uploaded.length > 1) req.images = uploaded;
       }
       const request = videoRequest(req);
       return {

@@ -7988,7 +7988,9 @@
     "Unshare from Video Plaza": "動画広場の共有を解除",
     "Video Plaza": "動画広場",
     "Video generation submitted and queued for Video Plaza": "動画生成を送信しました（完了後に動画広場へ公開されます）",
-    "Wait for the video to finish generating before sharing": "動画の生成が完了してから共有してください"
+    "Wait for the video to finish generating before sharing": "動画の生成が完了してから共有してください",
+    "Image to video": "画像から動画",
+    "This model supports up to {{count}} reference image (PNG, JPEG, WEBP, GIF, max {{max}}MB). Video and audio references are not supported by this model.": "このモデルは参照画像を最大 {{count}} 枚までサポートします（PNG・JPEG・WEBP・GIF、最大 {{max}}MB）。動画・音声参照には対応していません。"
   },
   "Using built-in plugin default pricing": "プラグイン組み込みのデフォルト価格を使用中"
 }

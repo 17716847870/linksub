@@ -7988,7 +7988,9 @@
     "Unshare from Video Plaza": "取消广场分享",
     "Video Plaza": "视频广场",
     "Video generation submitted and queued for Video Plaza": "视频生成任务已提交，完成后将自动展示到视频广场",
-    "Wait for the video to finish generating before sharing": "请等待视频生成完成后再分享到视频广场"
+    "Wait for the video to finish generating before sharing": "请等待视频生成完成后再分享到视频广场",
+    "Image to video": "图生视频",
+    "This model supports up to {{count}} reference image (PNG, JPEG, WEBP, GIF, max {{max}}MB). Video and audio references are not supported by this model.": "当前模型支持最多 {{count}} 张参考图（PNG、JPEG、WEBP、GIF，单张不超过 {{max}}MB），暂不支持参考视频或参考音频。"
   },
   "Using built-in plugin default pricing": "使用插件内置默认定价"
 }

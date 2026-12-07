@@ -7988,7 +7988,9 @@
     "Unshare from Video Plaza": "Gỡ khỏi Quảng trường Video",
     "Video Plaza": "Quảng trường Video",
     "Video generation submitted and queued for Video Plaza": "Đã gửi tác vụ tạo video và sẽ tự động chia sẻ lên Quảng trường Video khi hoàn tất",
-    "Wait for the video to finish generating before sharing": "Vui lòng đợi video tạo xong trước khi chia sẻ"
+    "Wait for the video to finish generating before sharing": "Vui lòng đợi video tạo xong trước khi chia sẻ",
+    "Image to video": "Ảnh sang video",
+    "This model supports up to {{count}} reference image (PNG, JPEG, WEBP, GIF, max {{max}}MB). Video and audio references are not supported by this model.": "Mô hình này hỗ trợ tối đa {{count}} ảnh tham chiếu (PNG, JPEG, WEBP, GIF, tối đa {{max}}MB). Không hỗ trợ tham chiếu video hoặc âm thanh."
   },
   "Using built-in plugin default pricing": "Đang dùng giá mặc định tích hợp sẵn của plugin"
 }

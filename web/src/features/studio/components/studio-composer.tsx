@@ -226,10 +226,25 @@ export function StudioComposer(props: StudioComposerProps) {
     label: resolveQualityLabel(quality, t),
   }))
 
+  const supportsRefImage = selectedModel?.supports_reference_image ?? true
+  const supportsRefVideo = selectedModel?.supports_reference_video ?? false
+  const supportsRefAudio = selectedModel?.supports_reference_audio ?? false
+  const supportsOmniMedia = supportsRefVideo || supportsRefAudio
+  const supportsFirstLastFrame = selectedModel
+    ? selectedModel.modes.includes('first_last_frame')
+    : false
+  const maxRefImages =
+    selectedModel?.max_reference_images ||
+    (state.kind === 'image' ? STUDIO_MAX_REFERENCE_IMAGES : 1)
+
   const showOmniSlots =
-    state.kind === 'video' && state.videoMode === 'omni_reference'
+    state.kind === 'video' &&
+    state.videoMode === 'omni_reference' &&
+    (supportsRefImage || supportsRefVideo || supportsRefAudio)
   const showFirstLastSlots =
-    state.kind === 'video' && state.videoMode === 'first_last_frame'
+    state.kind === 'video' &&
+    state.videoMode === 'first_last_frame' &&
+    supportsFirstLastFrame
   const showImageEditSlot =
     state.kind === 'image' && state.imageMode === 'image_to_image'
   const hasUploadPanel =
@@ -252,11 +267,8 @@ export function StudioComposer(props: StudioComposerProps) {
     const maxBytes = STUDIO_MAX_UPLOAD_MB * 1024 * 1024
     const nextAssets: StudioReferenceAsset[] = []
 
-    const existingImageCount = imageRefs.length
-    const remainingImageSlots = Math.max(
-      0,
-      STUDIO_MAX_REFERENCE_IMAGES - existingImageCount
-    )
+    const existingImageCount = maxRefImages === 1 ? 0 : imageRefs.length
+    const remainingImageSlots = Math.max(0, maxRefImages - existingImageCount)
 
     const fileList = [...files]
     const selectedFiles =
@@ -267,7 +279,7 @@ export function StudioComposer(props: StudioComposerProps) {
     if (slot === 'image' && fileList.length > remainingImageSlots) {
       toast.warning(
         t('Up to {{count}} reference images are allowed.', {
-          count: STUDIO_MAX_REFERENCE_IMAGES,
+          count: maxRefImages,
         })
       )
     }
@@ -407,22 +419,30 @@ export function StudioComposer(props: StudioComposerProps) {
                     onClick={() => props.onVideoModeChange('omni_reference')}
                   >
                     <Sparkles className='size-3.5' aria-hidden='true' />
-                    <span>{t('Omni reference')}</span>
+                    <span>
+                      {supportsOmniMedia
+                        ? t('Omni reference')
+                        : t('Image to video')}
+                    </span>
                   </Button>
-                  <Button
-                    type='button'
-                    size='xs'
-                    variant={
-                      state.videoMode === 'first_last_frame'
-                        ? 'secondary'
-                        : 'ghost'
-                    }
-                    aria-pressed={state.videoMode === 'first_last_frame'}
-                    onClick={() => props.onVideoModeChange('first_last_frame')}
-                  >
-                    <Images className='size-3.5' aria-hidden='true' />
-                    <span>{t('First & last frame')}</span>
-                  </Button>
+                  {supportsFirstLastFrame && (
+                    <Button
+                      type='button'
+                      size='xs'
+                      variant={
+                        state.videoMode === 'first_last_frame'
+                          ? 'secondary'
+                          : 'ghost'
+                      }
+                      aria-pressed={state.videoMode === 'first_last_frame'}
+                      onClick={() =>
+                        props.onVideoModeChange('first_last_frame')
+                      }
+                    >
+                      <Images className='size-3.5' aria-hidden='true' />
+                      <span>{t('First & last frame')}</span>
+                    </Button>
+                  )}
                   <Button
                     type='button'
                     size='xs'
@@ -490,7 +510,7 @@ export function StudioComposer(props: StudioComposerProps) {
                   ref={imageInputRef}
                   type='file'
                   accept='image/png,image/jpeg,image/webp,image/gif'
-                  multiple
+                  multiple={maxRefImages > 1}
                   className='sr-only'
                   onChange={(event) => {
                     void handleFileSelection('image', event.target.files)
@@ -539,19 +559,30 @@ export function StudioComposer(props: StudioComposerProps) {
                 />
 
                 <div className='flex flex-wrap items-center gap-2'>
-                  {(showOmniSlots || showImageEditSlot) && (
+                  {((showOmniSlots && supportsRefImage) ||
+                    showImageEditSlot) && (
                     <button
                       type='button'
                       onClick={() => imageInputRef.current?.click()}
-                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
                     >
-                      <ImagePlus
-                        className='text-muted-foreground size-4'
-                        aria-hidden='true'
-                      />
-                      <span className='text-muted-foreground text-[11px] leading-tight'>
-                        {t('Reference image')}
-                      </span>
+                      {maxRefImages === 1 && imageRefs[0] ? (
+                        <img
+                          src={imageRefs[0].previewUrl}
+                          alt={imageRefs[0].name}
+                          className='absolute inset-0 size-full object-cover'
+                        />
+                      ) : (
+                        <>
+                          <ImagePlus
+                            className='text-muted-foreground size-4'
+                            aria-hidden='true'
+                          />
+                          <span className='text-muted-foreground text-[11px] leading-tight'>
+                            {t('Reference image')}
+                          </span>
+                        </>
+                      )}
                       {imageRefs.length > 0 && (
                         <Badge
                           variant='secondary'
@@ -563,52 +594,52 @@ export function StudioComposer(props: StudioComposerProps) {
                     </button>
                   )}
 
-                  {showOmniSlots && (
-                    <>
-                      <button
-                        type='button'
-                        onClick={() => videoInputRef.current?.click()}
-                        className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
-                      >
-                        <Video
-                          className='text-muted-foreground size-4'
-                          aria-hidden='true'
-                        />
-                        <span className='text-muted-foreground text-[11px] leading-tight'>
-                          {t('Reference video')}
-                        </span>
-                        {videoRef && (
-                          <Badge
-                            variant='secondary'
-                            className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px]'
-                          >
-                            1
-                          </Badge>
-                        )}
-                      </button>
+                  {showOmniSlots && supportsRefVideo && (
+                    <button
+                      type='button'
+                      onClick={() => videoInputRef.current?.click()}
+                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                    >
+                      <Video
+                        className='text-muted-foreground size-4'
+                        aria-hidden='true'
+                      />
+                      <span className='text-muted-foreground text-[11px] leading-tight'>
+                        {t('Reference video')}
+                      </span>
+                      {videoRef && (
+                        <Badge
+                          variant='secondary'
+                          className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px]'
+                        >
+                          1
+                        </Badge>
+                      )}
+                    </button>
+                  )}
 
-                      <button
-                        type='button'
-                        onClick={() => audioInputRef.current?.click()}
-                        className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
-                      >
-                        <Music
-                          className='text-muted-foreground size-4'
-                          aria-hidden='true'
-                        />
-                        <span className='text-muted-foreground text-[11px] leading-tight'>
-                          {t('Reference audio')}
-                        </span>
-                        {audioRef && (
-                          <Badge
-                            variant='secondary'
-                            className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px]'
-                          >
-                            1
-                          </Badge>
-                        )}
-                      </button>
-                    </>
+                  {showOmniSlots && supportsRefAudio && (
+                    <button
+                      type='button'
+                      onClick={() => audioInputRef.current?.click()}
+                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                    >
+                      <Music
+                        className='text-muted-foreground size-4'
+                        aria-hidden='true'
+                      />
+                      <span className='text-muted-foreground text-[11px] leading-tight'>
+                        {t('Reference audio')}
+                      </span>
+                      {audioRef && (
+                        <Badge
+                          variant='secondary'
+                          className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px]'
+                        >
+                          1
+                        </Badge>
+                      )}
+                    </button>
                   )}
 
                   {showFirstLastSlots && (
@@ -682,13 +713,21 @@ export function StudioComposer(props: StudioComposerProps) {
                         <PopoverHeader>
                           <PopoverTitle>{t('Asset guidelines')}</PopoverTitle>
                           <PopoverDescription>
-                            {t(
-                              'Attach reference images (PNG, JPEG, WEBP, GIF, up to {{count}} files, {{max}}MB each) or optional video/audio references. Use @ to mention an asset in your prompt.',
-                              {
-                                count: STUDIO_MAX_REFERENCE_IMAGES,
-                                max: STUDIO_MAX_UPLOAD_MB,
-                              }
-                            )}
+                            {supportsOmniMedia
+                              ? t(
+                                  'Attach reference images (PNG, JPEG, WEBP, GIF, up to {{count}} files, {{max}}MB each) or optional video/audio references. Use @ to mention an asset in your prompt.',
+                                  {
+                                    count: maxRefImages,
+                                    max: STUDIO_MAX_UPLOAD_MB,
+                                  }
+                                )
+                              : t(
+                                  'This model supports up to {{count}} reference image (PNG, JPEG, WEBP, GIF, max {{max}}MB). Video and audio references are not supported by this model.',
+                                  {
+                                    count: maxRefImages,
+                                    max: STUDIO_MAX_UPLOAD_MB,
+                                  }
+                                )}
                           </PopoverDescription>
                         </PopoverHeader>
                       </PopoverContent>

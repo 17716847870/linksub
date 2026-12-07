@@ -355,8 +355,17 @@ export function Studio(props: StudioProps = {}) {
       : DEFAULT_IMAGE_QUALITIES
     const maxCount = selectedCatalogModel?.max_count || 4
 
+    const supportsFirstLast = selectedCatalogModel
+      ? selectedCatalogModel.modes.includes('first_last_frame')
+      : false
+    const effectiveVideoMode: StudioVideoMode =
+      composer.videoMode === 'first_last_frame' && !supportsFirstLast
+        ? 'omni_reference'
+        : composer.videoMode
+
     return {
       ...composer,
+      videoMode: effectiveVideoMode,
       series: effectiveSeries,
       model: effectiveModelName,
       duration: durations.includes(composer.duration)
@@ -482,11 +491,34 @@ export function Studio(props: StudioProps = {}) {
       const apiKey = await resolveBearerKey(selectedToken)
 
       if (state.kind === 'video') {
+        const supportsVideoRef = Boolean(
+          selectedCatalogModel?.supports_reference_video
+        )
+        const supportsAudioRef = Boolean(
+          selectedCatalogModel?.supports_reference_audio
+        )
+        const maxVideoImages = selectedCatalogModel?.max_reference_images || 1
+        let imageRefCount = 0
         const videoReferences =
-          state.videoMode === 'text_to_video' ? [] : state.references
+          state.videoMode === 'text_to_video'
+            ? []
+            : state.references.filter((ref) => {
+                if (ref.slot === 'video') return supportsVideoRef
+                if (ref.slot === 'audio') return supportsAudioRef
+                if (ref.slot === 'first_frame' || ref.slot === 'last_frame') {
+                  return state.videoMode === 'first_last_frame'
+                }
+                if (ref.slot === 'image') {
+                  if (imageRefCount >= maxVideoImages) return false
+                  imageRefCount += 1
+                  return true
+                }
+                return false
+              })
         const result = await submitStudioVideoGeneration({
           apiKey,
           model: state.model,
+          mode: state.videoMode,
           prompt: trimmedPrompt,
           duration: state.duration,
           aspectRatio: state.aspectRatio,
@@ -705,14 +737,27 @@ export function Studio(props: StudioProps = {}) {
   }
 
   const handleAddReferences = (assets: StudioReferenceAsset[]) => {
+    const maxImages =
+      selectedCatalogModel?.max_reference_images ||
+      (composer.kind === 'image' ? STUDIO_MAX_REFERENCE_IMAGES : 1)
     setComposer((prev) => {
       const next = [...prev.references]
       for (const incoming of assets) {
         if (incoming.slot === 'image') {
+          if (maxImages === 1) {
+            for (let i = next.length - 1; i >= 0; i -= 1) {
+              if (next[i].slot === 'image') {
+                revokeAssetUrl(next[i])
+                next.splice(i, 1)
+              }
+            }
+            next.push(incoming)
+            continue
+          }
           const currentImageCount = next.filter(
             (ref) => ref.slot === 'image'
           ).length
-          if (currentImageCount < STUDIO_MAX_REFERENCE_IMAGES) {
+          if (currentImageCount < maxImages) {
             next.push(incoming)
           } else {
             revokeAssetUrl(incoming)

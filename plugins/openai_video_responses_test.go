@@ -131,11 +131,11 @@ func TestOpenAIVideoLifecycleAndContracts(t *testing.T) {
 		assert.Equal(t, "POST", descriptor["method"])
 		assert.Nil(t, descriptor["bodyType"])
 		assert.Equal(t, map[string]any{
-			"model":           "muse-video",
-			"prompt":          "animate this frame",
-			"duration":        float64(6),
-			"aspect_ratio":    "16:9",
-			"input_reference": map[string]any{"__fileRef": "request_file:input_reference", "encoding": "dataUrl"},
+			"model":        "muse-video",
+			"prompt":       "animate this frame",
+			"duration":     float64(6),
+			"aspect_ratio": "16:9",
+			"image":        map[string]any{"__fileRef": "request_file:input_reference", "encoding": "dataUrl"},
 		}, descriptor["body"])
 	})
 
@@ -154,6 +154,8 @@ func TestOpenAIVideoLifecycleAndContracts(t *testing.T) {
 			{"invalid resolution", map[string]any{"model": "muse-video", "prompt": "x", "resolution": "8k"}, "resolution must be one of"},
 			{"batch n rejected", map[string]any{"model": "muse-video", "prompt": "x", "n": 2}, "n must be an integer between 1 and 1"},
 			{"file_id rejected", map[string]any{"model": "muse-video", "prompt": "x", "image": map[string]any{"file_id": "file-1"}}, "file_id is not supported"},
+			{"reference video rejected", map[string]any{"model": "muse-video", "prompt": "x", "video_url": "data:video/mp4;base64,AAAA"}, "reference video is not supported"},
+			{"reference audio rejected", map[string]any{"model": "muse-video", "prompt": "x", "audio_url": "data:audio/mp3;base64,AAAA"}, "reference audio is not supported"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

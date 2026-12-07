@@ -70,10 +70,14 @@ const sampleCatalog: StudioCatalogResponse = {
       series: 'Muse',
       vendor_name: 'Muse',
       enable_groups: ['default'],
-      modes: ['omni_reference', 'first_last_frame', 'text_to_video'],
+      modes: ['omni_reference', 'text_to_video'],
       durations: [4, 5, 8],
       aspect_ratios: ['16:9', '9:16'],
       resolutions: ['480p', '720p', '1080p'],
+      supports_reference_image: true,
+      supports_reference_video: false,
+      supports_reference_audio: false,
+      max_reference_images: 1,
     },
   ],
   image_models: [
@@ -169,8 +173,14 @@ describe('Studio', () => {
       )
     ).toBeInTheDocument()
     expect(
-      screen.getByRole('button', { name: 'Omni reference' })
+      screen.getByRole('button', { name: 'Image to video' })
     ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Reference video' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Reference audio' })
+    ).not.toBeInTheDocument()
 
     await user.click(
       screen.getByRole('button', { name: 'Ink Cloud Sea · White Cranes' })

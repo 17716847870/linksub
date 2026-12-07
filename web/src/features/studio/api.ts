@@ -208,16 +208,32 @@ export async function unshareStudioPlazaVideo(id: number): Promise<void> {
   requireServerSuccess(res.data)
 }
 
+function unwrapErrorText(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const inner = JSON.parse(trimmed) as unknown
+      const extracted = readErrorMessage(inner, '')
+      if (extracted) return extracted
+    } catch {
+      // Keep original text when not valid JSON
+    }
+  }
+  return trimmed
+}
+
 function readErrorMessage(payload: unknown, fallback: string): string {
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>
     const err = obj.error
     if (err && typeof err === 'object') {
       const msg = (err as Record<string, unknown>).message
-      if (typeof msg === 'string' && msg.trim()) return msg.trim()
+      if (typeof msg === 'string' && msg.trim()) {
+        return unwrapErrorText(msg)
+      }
     }
     if (typeof obj.message === 'string' && obj.message.trim()) {
-      return obj.message.trim()
+      return unwrapErrorText(obj.message)
     }
   }
   return fallback
@@ -231,57 +247,153 @@ function normalizeBearerKey(apiKey: string): string {
 export async function submitStudioVideoGeneration(params: {
   apiKey: string
   model: string
+  mode?: string
   prompt: string
   duration?: number
   aspectRatio?: string
   resolution?: string
   references: StudioReferenceAsset[]
 }): Promise<{ taskId: string; status: string; progress?: string }> {
-  const orderedImageRefs = [
-    ...params.references.filter((ref) => ref.slot === 'first_frame'),
-    ...params.references.filter((ref) => ref.slot === 'image'),
-    ...params.references.filter((ref) => ref.slot === 'last_frame'),
+  const authHeader = `Bearer ${normalizeBearerKey(params.apiKey)}`
+  const lowerModel = params.model.trim().toLowerCase()
+  const firstFrameRef = params.references.find(
+    (ref) => ref.slot === 'first_frame'
+  )
+  const lastFrameRef = params.references.find(
+    (ref) => ref.slot === 'last_frame'
+  )
+  const imageRefs = params.references.filter((ref) => ref.slot === 'image')
+  const orderedImageAssets = [
+    ...(firstFrameRef ? [firstFrameRef] : []),
+    ...imageRefs,
+    ...(lastFrameRef ? [lastFrameRef] : []),
   ]
+  const orderedImageRefs = orderedImageAssets
     .map((ref) => ref.dataUrl || ref.remoteUrl || '')
     .filter(Boolean)
   const videoRef = params.references.find((ref) => ref.slot === 'video')
   const audioRef = params.references.find((ref) => ref.slot === 'audio')
 
-  const body: Record<string, unknown> = {
-    model: params.model,
-    prompt: params.prompt,
-  }
-  if (params.duration && params.duration > 0) {
-    body.duration = params.duration
-    body.seconds = params.duration
-  }
-  if (params.aspectRatio) {
-    body.aspect_ratio = params.aspectRatio
-  }
-  if (params.resolution) {
-    body.resolution = params.resolution
-  }
-  if (orderedImageRefs.length === 1) {
-    body.input_reference = orderedImageRefs[0]
-  } else if (orderedImageRefs.length > 1) {
-    body.image_urls = orderedImageRefs
-  }
-  if (videoRef && (videoRef.dataUrl || videoRef.remoteUrl)) {
-    body.video_url = videoRef.dataUrl || videoRef.remoteUrl
-  }
-  if (audioRef && (audioRef.dataUrl || audioRef.remoteUrl)) {
-    body.audio_url = audioRef.dataUrl || audioRef.remoteUrl
-  }
+  let response: Response
+  const singleFile =
+    lowerModel.startsWith('sora') &&
+    orderedImageAssets.length === 1 &&
+    orderedImageAssets[0].file
+      ? orderedImageAssets[0]
+      : null
 
-  const response = await fetch('/v1/videos', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      Authorization: `Bearer ${normalizeBearerKey(params.apiKey)}`,
-    },
-    body: JSON.stringify(body),
-  })
+  if (singleFile?.file) {
+    const formData = new FormData()
+    formData.append('model', params.model)
+    formData.append('prompt', params.prompt)
+    if (params.duration && params.duration > 0) {
+      formData.append('seconds', String(params.duration))
+    }
+    formData.append('input_reference', singleFile.file, singleFile.name)
+    response = await fetch('/v1/videos', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: authHeader,
+      },
+      body: formData,
+    })
+  } else {
+    const body: Record<string, unknown> = {
+      model: params.model,
+      prompt: params.prompt,
+    }
+    if (params.duration && params.duration > 0) {
+      body.duration = params.duration
+      body.seconds = params.duration
+    }
+    if (params.aspectRatio) {
+      body.aspect_ratio = params.aspectRatio
+    }
+    if (params.resolution) {
+      body.resolution = params.resolution
+    }
+
+    if (lowerModel.includes('seedance')) {
+      const content: Record<string, unknown>[] = []
+      if (firstFrameRef && (firstFrameRef.dataUrl || firstFrameRef.remoteUrl)) {
+        content.push({
+          type: 'image_url',
+          role: 'first_frame',
+          image_url: { url: firstFrameRef.dataUrl || firstFrameRef.remoteUrl },
+        })
+      }
+      if (lastFrameRef && (lastFrameRef.dataUrl || lastFrameRef.remoteUrl)) {
+        content.push({
+          type: 'image_url',
+          role: 'last_frame',
+          image_url: { url: lastFrameRef.dataUrl || lastFrameRef.remoteUrl },
+        })
+      }
+      for (const img of imageRefs) {
+        const url = img.dataUrl || img.remoteUrl
+        if (url) {
+          content.push({
+            type: 'image_url',
+            role: 'reference_image',
+            image_url: { url },
+          })
+        }
+      }
+      if (videoRef && (videoRef.dataUrl || videoRef.remoteUrl)) {
+        content.push({
+          type: 'video_url',
+          role: 'reference_video',
+          video_url: { url: videoRef.dataUrl || videoRef.remoteUrl },
+        })
+      }
+      if (audioRef && (audioRef.dataUrl || audioRef.remoteUrl)) {
+        content.push({
+          type: 'audio_url',
+          role: 'reference_audio',
+          audio_url: { url: audioRef.dataUrl || audioRef.remoteUrl },
+        })
+      }
+      if (content.length > 0) {
+        body.metadata = { content }
+      }
+    } else if (lowerModel.startsWith('kling')) {
+      const firstUrl =
+        firstFrameRef?.dataUrl ||
+        firstFrameRef?.remoteUrl ||
+        orderedImageRefs[0]
+      if (firstUrl) {
+        body.image = firstUrl
+      }
+      const lastUrl = lastFrameRef?.dataUrl || lastFrameRef?.remoteUrl
+      if (lastUrl) {
+        body.metadata = { image_tail: lastUrl }
+      }
+    } else {
+      if (orderedImageRefs.length === 1) {
+        body.image = orderedImageRefs[0]
+      } else if (orderedImageRefs.length > 1) {
+        body.images = orderedImageRefs
+      }
+      if (
+        lowerModel === 'grok-imagine-video' &&
+        videoRef &&
+        (videoRef.dataUrl || videoRef.remoteUrl)
+      ) {
+        body.video = { url: videoRef.dataUrl || videoRef.remoteUrl }
+      }
+    }
+
+    response = await fetch('/v1/videos', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: authHeader,
+      },
+      body: JSON.stringify(body),
+    })
+  }
 
   const rawText = await response.text()
   let parsed: Record<string, unknown> = {}

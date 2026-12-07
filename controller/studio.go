@@ -101,22 +101,26 @@ type StudioPlazaItemResponse struct {
 }
 
 type StudioCatalogModel struct {
-	ModelName    string                               `json:"model_name"`
-	Kind         string                               `json:"kind"`
-	Series       string                               `json:"series"`
-	VendorName   string                               `json:"vendor_name,omitempty"`
-	VendorIcon   string                               `json:"vendor_icon,omitempty"`
-	Icon         string                               `json:"icon,omitempty"`
-	Description  string                               `json:"description,omitempty"`
-	EnableGroups []string                             `json:"enable_groups"`
-	Modes        []string                             `json:"modes"`
-	Durations    []int                                `json:"durations,omitempty"`
-	AspectRatios []string                             `json:"aspect_ratios,omitempty"`
-	Resolutions  []string                             `json:"resolutions,omitempty"`
-	Sizes        []string                             `json:"sizes,omitempty"`
-	Qualities    []string                             `json:"qualities,omitempty"`
-	MaxCount     int                                  `json:"max_count,omitempty"`
-	UsageSchema  map[string]jsplugin.UsageFieldSchema `json:"usage_schema,omitempty"`
+	ModelName              string                               `json:"model_name"`
+	Kind                   string                               `json:"kind"`
+	Series                 string                               `json:"series"`
+	VendorName             string                               `json:"vendor_name,omitempty"`
+	VendorIcon             string                               `json:"vendor_icon,omitempty"`
+	Icon                   string                               `json:"icon,omitempty"`
+	Description            string                               `json:"description,omitempty"`
+	EnableGroups           []string                             `json:"enable_groups"`
+	Modes                  []string                             `json:"modes"`
+	Durations              []int                                `json:"durations,omitempty"`
+	AspectRatios           []string                             `json:"aspect_ratios,omitempty"`
+	Resolutions            []string                             `json:"resolutions,omitempty"`
+	Sizes                  []string                             `json:"sizes,omitempty"`
+	Qualities              []string                             `json:"qualities,omitempty"`
+	MaxCount               int                                  `json:"max_count,omitempty"`
+	SupportsReferenceImage bool                                 `json:"supports_reference_image"`
+	SupportsReferenceVideo bool                                 `json:"supports_reference_video"`
+	SupportsReferenceAudio bool                                 `json:"supports_reference_audio"`
+	MaxReferenceImages     int                                  `json:"max_reference_images,omitempty"`
+	UsageSchema            map[string]jsplugin.UsageFieldSchema `json:"usage_schema,omitempty"`
 }
 
 type studioGroupRequest struct {
@@ -580,20 +584,49 @@ func GetStudioCatalog(c *gin.Context) {
 			if schema, ok := item.BillingUsageSchema["resolution"]; ok && len(schema.Enum) > 0 {
 				resolutions = schema.Enum
 			}
+			lowerModel := strings.ToLower(item.ModelName)
+			supportsRefImage := true
+			supportsRefVideo := false
+			supportsRefAudio := false
+			maxRefImages := 1
+			modes := []string{"omni_reference", "text_to_video"}
+
+			switch {
+			case strings.Contains(lowerModel, "seedance-2") || strings.Contains(lowerModel, "seedance_2") || strings.Contains(lowerModel, "seedance-2.5"):
+				supportsRefVideo = true
+				supportsRefAudio = true
+				maxRefImages = 9
+				modes = []string{"omni_reference", "first_last_frame", "text_to_video"}
+			case lowerModel == "grok-imagine-video":
+				supportsRefVideo = true
+				maxRefImages = 1
+				modes = []string{"omni_reference", "text_to_video"}
+			case strings.Contains(lowerModel, "seedance") || strings.HasPrefix(lowerModel, "kling") || strings.HasPrefix(lowerModel, "vidu") || strings.Contains(lowerModel, "hailuo") || strings.HasPrefix(lowerModel, "wan"):
+				maxRefImages = 2
+				if strings.HasPrefix(lowerModel, "vidu") {
+					maxRefImages = 7
+				}
+				modes = []string{"omni_reference", "first_last_frame", "text_to_video"}
+			}
+
 			videoModels = append(videoModels, StudioCatalogModel{
-				ModelName:    item.ModelName,
-				Kind:         model.StudioKindVideo,
-				Series:       series,
-				VendorName:   vendor.Name,
-				VendorIcon:   vendor.Icon,
-				Icon:         item.Icon,
-				Description:  item.Description,
-				EnableGroups: groups,
-				Modes:        []string{"omni_reference", "first_last_frame", "text_to_video"},
-				Durations:    durations,
-				AspectRatios: ratios,
-				Resolutions:  resolutions,
-				UsageSchema:  item.BillingUsageSchema,
+				ModelName:              item.ModelName,
+				Kind:                   model.StudioKindVideo,
+				Series:                 series,
+				VendorName:             vendor.Name,
+				VendorIcon:             vendor.Icon,
+				Icon:                   item.Icon,
+				Description:            item.Description,
+				EnableGroups:           groups,
+				Modes:                  modes,
+				Durations:              durations,
+				AspectRatios:           ratios,
+				Resolutions:            resolutions,
+				SupportsReferenceImage: supportsRefImage,
+				SupportsReferenceVideo: supportsRefVideo,
+				SupportsReferenceAudio: supportsRefAudio,
+				MaxReferenceImages:     maxRefImages,
+				UsageSchema:            item.BillingUsageSchema,
 			})
 		}
 
@@ -603,19 +636,21 @@ func GetStudioCatalog(c *gin.Context) {
 				sizes = schema.Enum
 			}
 			imageModels = append(imageModels, StudioCatalogModel{
-				ModelName:    item.ModelName,
-				Kind:         model.StudioKindImage,
-				Series:       series,
-				VendorName:   vendor.Name,
-				VendorIcon:   vendor.Icon,
-				Icon:         item.Icon,
-				Description:  item.Description,
-				EnableGroups: groups,
-				Modes:        []string{"text_to_image", "image_to_image"},
-				Sizes:        sizes,
-				Qualities:    []string{"auto", "standard", "hd"},
-				MaxCount:     4,
-				UsageSchema:  item.BillingUsageSchema,
+				ModelName:              item.ModelName,
+				Kind:                   model.StudioKindImage,
+				Series:                 series,
+				VendorName:             vendor.Name,
+				VendorIcon:             vendor.Icon,
+				Icon:                   item.Icon,
+				Description:            item.Description,
+				EnableGroups:           groups,
+				Modes:                  []string{"text_to_image", "image_to_image"},
+				Sizes:                  sizes,
+				Qualities:              []string{"auto", "standard", "hd"},
+				MaxCount:               4,
+				SupportsReferenceImage: true,
+				MaxReferenceImages:     9,
+				UsageSchema:            item.BillingUsageSchema,
 			})
 		}
 	}

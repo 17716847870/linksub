@@ -7988,7 +7988,9 @@
     "Unshare from Video Plaza": "Убрать из видеогалереи",
     "Video Plaza": "Видеогалерея",
     "Video generation submitted and queued for Video Plaza": "Генерация видео отправлена и будет опубликована в видеогалерее после завершения",
-    "Wait for the video to finish generating before sharing": "Дождитесь завершения генерации видео перед публикацией"
+    "Wait for the video to finish generating before sharing": "Дождитесь завершения генерации видео перед публикацией",
+    "Image to video": "Из изображения в видео",
+    "This model supports up to {{count}} reference image (PNG, JPEG, WEBP, GIF, max {{max}}MB). Video and audio references are not supported by this model.": "Эта модель поддерживает до {{count}} референсного изображения (PNG, JPEG, WEBP, GIF, до {{max}} МБ). Видео- и аудиореференсы не поддерживаются."
   },
   "Using built-in plugin default pricing": "Используется встроенный тариф плагина по умолчанию"
 }

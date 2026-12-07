@@ -130,6 +130,10 @@ export type StudioCatalogModel = {
   sizes?: string[]
   qualities?: string[]
   max_count?: number
+  supports_reference_image?: boolean
+  supports_reference_video?: boolean
+  supports_reference_audio?: boolean
+  max_reference_images?: number
   usage_schema?: BillingUsageSchema
 }
 

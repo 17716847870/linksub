@@ -7988,7 +7988,9 @@
     "Unshare from Video Plaza": "Retirer de la Place Vidéo",
     "Video Plaza": "Place Vidéo",
     "Video generation submitted and queued for Video Plaza": "Génération vidéo envoyée et programmée pour la Place Vidéo",
-    "Wait for the video to finish generating before sharing": "Veuillez attendre la fin de la génération vidéo avant de partager"
+    "Wait for the video to finish generating before sharing": "Veuillez attendre la fin de la génération vidéo avant de partager",
+    "Image to video": "Image vers vidéo",
+    "This model supports up to {{count}} reference image (PNG, JPEG, WEBP, GIF, max {{max}}MB). Video and audio references are not supported by this model.": "Ce modèle prend en charge jusqu’à {{count}} image de référence (PNG, JPEG, WEBP, GIF, max {{max}} Mo). Les références vidéo et audio ne sont pas prises en charge."
   },
   "Using built-in plugin default pricing": "Utilisation de la tarification par défaut intégrée au plugin"
 }
