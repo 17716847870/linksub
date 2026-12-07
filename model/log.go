@@ -817,8 +817,29 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 		return total, nil
 	}
 
-	result := LOG_DB.WithContext(ctx).Where("created_at < ?", targetTimestamp).Limit(limit).Delete(&Log{})
-	if nil != result.Error {
+	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		result := LOG_DB.WithContext(ctx).
+			Where("created_at < ?", targetTimestamp).
+			Order("created_at ASC, id ASC").
+			Limit(limit).
+			Delete(&Log{})
+		if result.Error != nil {
+			return 0, result.Error
+		}
+		return result.RowsAffected, nil
+	}
+
+	// PostgreSQL and SQLite do not include LIMIT in GORM's default DELETE clauses,
+	// so Limit() would be silently dropped and delete every matching row in one
+	// transaction. Bound each batch via a PK subquery backed by idx_created_at_id.
+	subQuery := LOG_DB.WithContext(ctx).
+		Model(&Log{}).
+		Select("id").
+		Where("created_at < ?", targetTimestamp).
+		Order("created_at ASC, id ASC").
+		Limit(limit)
+	result := LOG_DB.WithContext(ctx).Where("id IN (?)", subQuery).Delete(&Log{})
+	if result.Error != nil {
 		return 0, result.Error
 	}
 	return result.RowsAffected, nil

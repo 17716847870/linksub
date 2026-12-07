@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -136,6 +137,105 @@ ORDER BY index_column.ordinal_position
 					assert.Error(t, db.Create(&AuditLog{EventId: "event-a"}).Error, "event IDs must remain unique")
 				})
 			}
+		})
+	}
+}
+
+func TestDeleteOldLogBatchDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "log_batch_test_"}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+
+			previousType := common.LogDatabaseType()
+			common.SetLogDatabaseType(common.DatabaseType(dialect))
+			t.Cleanup(func() {
+				common.SetLogDatabaseType(previousType)
+				assert.NoError(t, sqlDB.Close())
+			})
+
+			versionSQL := "SELECT version()"
+			if dialect == "sqlite" {
+				versionSQL = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+
+			if dialect == "postgres" {
+				db = db.Begin()
+				require.NoError(t, db.Error)
+				t.Cleanup(func() { assert.NoError(t, db.Rollback().Error) })
+				schemaName := fmt.Sprintf("log_batch_test_%d", time.Now().UnixNano())
+				require.NoError(t, db.Exec("CREATE SCHEMA ?", clause.Table{Name: schemaName}).Error)
+				require.NoError(t, db.Exec("SET LOCAL search_path TO ?", clause.Table{Name: schemaName}).Error)
+			} else {
+				t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&Log{})) })
+			}
+
+			previousLogDB := LOG_DB
+			LOG_DB = db
+			t.Cleanup(func() { LOG_DB = previousLogDB })
+
+			require.NoError(t, db.AutoMigrate(&Log{}))
+
+			entries := []Log{
+				{UserId: 1, CreatedAt: 100, Type: LogTypeConsume, Content: "old-1"},
+				{UserId: 1, CreatedAt: 200, Type: LogTypeConsume, Content: "old-2"},
+				{UserId: 1, CreatedAt: 300, Type: LogTypeConsume, Content: "old-3"},
+				{UserId: 1, CreatedAt: 400, Type: LogTypeConsume, Content: "old-4"},
+				{UserId: 1, CreatedAt: 500, Type: LogTypeConsume, Content: "old-5"},
+				{UserId: 1, CreatedAt: 600, Type: LogTypeConsume, Content: "keep-boundary"},
+				{UserId: 1, CreatedAt: 700, Type: LogTypeConsume, Content: "keep-newer"},
+			}
+			require.NoError(t, db.Create(&entries).Error)
+
+			ctx := context.Background()
+			deleted, err := DeleteOldLogBatch(ctx, 600, 2)
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), deleted)
+
+			var remaining []Log
+			require.NoError(t, db.Order("created_at ASC, id ASC").Find(&remaining).Error)
+			require.Len(t, remaining, 5)
+			assert.Equal(t, int64(300), remaining[0].CreatedAt)
+
+			deleted, err = DeleteOldLogBatch(ctx, 600, 2)
+			require.NoError(t, err)
+			assert.Equal(t, int64(2), deleted)
+
+			deleted, err = DeleteOldLogBatch(ctx, 600, 2)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), deleted)
+
+			deleted, err = DeleteOldLogBatch(ctx, 600, 2)
+			require.NoError(t, err)
+			assert.Equal(t, int64(0), deleted)
+
+			require.NoError(t, db.Order("created_at ASC, id ASC").Find(&remaining).Error)
+			require.Len(t, remaining, 2)
+			assert.Equal(t, []int64{600, 700}, []int64{remaining[0].CreatedAt, remaining[1].CreatedAt})
 		})
 	}
 }
