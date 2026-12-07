@@ -131,12 +131,16 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		if err := SetupContextForSelectedChannel(c, channel, modelRequest.Model); err != nil {
-			service.AbandonChannelCircuit(c)
-			abortWithOpenAiMessage(c, err.StatusCode, err.Error(), err.GetErrorCode())
-			return
+		if pinned || shouldSelectChannel {
+			if err := SetupContextForSelectedChannel(c, channel, modelRequest.Model); err != nil {
+				service.AbandonChannelCircuit(c)
+				abortWithOpenAiMessage(c, err.StatusCode, err.Error(), err.GetErrorCode())
+				return
+			}
+			defer service.AbandonChannelCircuit(c)
+		} else {
+			c.Set("original_model", modelRequest.Model)
 		}
-		defer service.AbandonChannelCircuit(c)
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)

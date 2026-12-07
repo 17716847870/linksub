@@ -33,6 +33,7 @@ var defaultVendorRules = map[string]string{
 	"mistral":  "Mistral",
 	"grok":     "xAI",
 	"llama":    "Meta",
+	"muse-":    "Meta",
 	"doubao":   "字节跳动",
 	"kling":    "快手",
 	"jimeng":   "即梦",

@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "muse", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
 
 func TestBuiltInVendorPluginsDeclareNativeRoutesAndLegacyChannelTypes(t *testing.T) {
 	generation := jsplugin.DefaultRegistry.Generation()
@@ -294,6 +294,17 @@ func TestBuiltInPluginsAddressNewAPIUpstreamOnNativeRoutes(t *testing.T) {
 			gatewaySubmit:    "/suno/submit/MUSIC",
 			vendorQuery:      "/suno/fetch",
 			gatewayQuery:     "/suno/fetch",
+		},
+		{
+			key:              "muse",
+			driver:           map[string]any{"action": "text_to_video", "model": "muse-video", "upstreamModel": "muse-video", "requestBody": map[string]any{"prompt": "a cat"}},
+			vendorKey:        "vendor-key",
+			vendorAuthPrefix: "Bearer vendor-key",
+			vendorSubmit:     "/v1/videos",
+			gatewaySubmit:    "/v1/videos",
+			vendorQuery:      "/v1/videos/tid",
+			gatewayQuery:     "/v1/videos/tid",
+			content:          "/v1/videos/tid/content",
 		},
 		{
 			key:              "sora",
