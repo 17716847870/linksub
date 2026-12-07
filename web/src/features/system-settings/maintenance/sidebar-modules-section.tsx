@@ -96,6 +96,10 @@ export function SidebarModulesSection({
         title: t('Studio'),
         description: t('Generate and manage AI images and videos.'),
       },
+      video_plaza: {
+        title: t('Video Plaza'),
+        description: t('Browse videos shared from Studio.'),
+      },
       chat: {
         title: t('Chat'),
         description: t('Access previous conversations and start new ones.'),

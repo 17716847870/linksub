@@ -36,25 +36,27 @@ func (StudioGroup) TableName() string {
 }
 
 type StudioItem struct {
-	ID         int64  `json:"id" gorm:"primaryKey"`
-	UserId     int    `json:"user_id" gorm:"index:idx_studio_items_user_created;index:idx_studio_items_user_group;not null"`
-	GroupId    int64  `json:"group_id" gorm:"index:idx_studio_items_user_group;not null"`
-	Kind       string `json:"kind" gorm:"type:varchar(16);index;not null"`
-	Mode       string `json:"mode" gorm:"type:varchar(32);not null"`
-	Model      string `json:"model" gorm:"type:varchar(191);index;not null"`
-	Vendor     string `json:"vendor" gorm:"type:varchar(100)"`
-	TokenId    int    `json:"token_id" gorm:"not null"`
-	TokenName  string `json:"token_name" gorm:"type:varchar(191)"`
-	Prompt     string `json:"prompt" gorm:"type:text;not null"`
-	ParamsJSON string `json:"-" gorm:"column:params_json;type:text"`
-	TaskID     string `json:"task_id" gorm:"type:varchar(191);index"`
-	Status     string `json:"status" gorm:"type:varchar(24);index;not null"`
-	Progress   string `json:"progress" gorm:"type:varchar(20)"`
-	FailReason string `json:"fail_reason" gorm:"type:text"`
-	MediaJSON  string `json:"-" gorm:"column:media_json;type:text"`
-	Favorite   bool   `json:"favorite" gorm:"index;not null"`
-	CreatedAt  int64  `json:"created_at" gorm:"index:idx_studio_items_user_created;index:idx_studio_items_created_at;not null"`
-	UpdatedAt  int64  `json:"updated_at" gorm:"not null"`
+	ID            int64  `json:"id" gorm:"primaryKey"`
+	UserId        int    `json:"user_id" gorm:"index:idx_studio_items_user_created;index:idx_studio_items_user_group;not null"`
+	GroupId       int64  `json:"group_id" gorm:"index:idx_studio_items_user_group;not null"`
+	Kind          string `json:"kind" gorm:"type:varchar(16);index;not null"`
+	Mode          string `json:"mode" gorm:"type:varchar(32);not null"`
+	Model         string `json:"model" gorm:"type:varchar(191);index;not null"`
+	Vendor        string `json:"vendor" gorm:"type:varchar(100)"`
+	TokenId       int    `json:"token_id" gorm:"not null"`
+	TokenName     string `json:"token_name" gorm:"type:varchar(191)"`
+	Prompt        string `json:"prompt" gorm:"type:text;not null"`
+	ParamsJSON    string `json:"-" gorm:"column:params_json;type:text"`
+	TaskID        string `json:"task_id" gorm:"type:varchar(191);index"`
+	Status        string `json:"status" gorm:"type:varchar(24);index;not null"`
+	Progress      string `json:"progress" gorm:"type:varchar(20)"`
+	FailReason    string `json:"fail_reason" gorm:"type:text"`
+	MediaJSON     string `json:"-" gorm:"column:media_json;type:text"`
+	Favorite      bool   `json:"favorite" gorm:"index;not null"`
+	SharedToPlaza bool   `json:"shared_to_plaza" gorm:"index:idx_studio_items_plaza_shared"`
+	SharedAt      int64  `json:"shared_at" gorm:"index:idx_studio_items_plaza_shared"`
+	CreatedAt     int64  `json:"created_at" gorm:"index:idx_studio_items_user_created;index:idx_studio_items_created_at;not null"`
+	UpdatedAt     int64  `json:"updated_at" gorm:"not null"`
 }
 
 func (StudioItem) TableName() string {
@@ -80,6 +82,20 @@ type StudioItemListResult struct {
 	Items         []*StudioItem
 	Total         int64
 	FavoriteTotal int64
+}
+
+type StudioPlazaQuery struct {
+	OwnerUserId int
+	Model       string
+	Keyword     string
+	Page        int
+	PageSize    int
+}
+
+type StudioPlazaListResult struct {
+	Items           []*StudioItem
+	Total           int64
+	AvailableModels []string
 }
 
 func StudioRetentionCutoff(now int64) int64 {
@@ -311,4 +327,135 @@ func DeleteExpiredStudioItems(cutoff int64, batchSize int) ([]*StudioItem, error
 		return nil, err
 	}
 	return expired, nil
+}
+
+func activeSharedStudioVideoBase(cutoff int64) *gorm.DB {
+	return DB.Model(&StudioItem{}).
+		Where("studio_items.shared_to_plaza = ? AND studio_items.kind = ? AND studio_items.task_id <> ? AND studio_items.created_at > ?", true, StudioKindVideo, "", cutoff).
+		Where("EXISTS (SELECT 1 FROM tasks WHERE tasks.task_id = studio_items.task_id AND tasks.user_id = studio_items.user_id AND tasks.status = ?)", TaskStatusSuccess)
+}
+
+func ListSharedStudioVideos(query StudioPlazaQuery) (*StudioPlazaListResult, error) {
+	page := max(query.Page, 1)
+	pageSize := query.PageSize
+	if pageSize <= 0 {
+		pageSize = 24
+	}
+	pageSize = min(pageSize, 100)
+
+	cutoff := StudioRetentionCutoff(common.GetTimestamp())
+	allActive := activeSharedStudioVideoBase(cutoff)
+
+	var availableModels []string
+	if err := allActive.Session(&gorm.Session{}).
+		Distinct("studio_items.model").
+		Order("studio_items.model asc").
+		Pluck("studio_items.model", &availableModels).Error; err != nil {
+		return nil, err
+	}
+
+	filtered := allActive.Session(&gorm.Session{})
+	if query.OwnerUserId > 0 {
+		filtered = filtered.Where("studio_items.user_id = ?", query.OwnerUserId)
+	}
+	if modelName := strings.TrimSpace(query.Model); modelName != "" {
+		filtered = filtered.Where("studio_items.model = ?", modelName)
+	}
+	if keyword := strings.TrimSpace(strings.ToLower(query.Keyword)); keyword != "" {
+		pattern := "%" + keyword + "%"
+		filtered = filtered.Where("LOWER(studio_items.prompt) LIKE ? OR LOWER(studio_items.model) LIKE ? OR LOWER(studio_items.vendor) LIKE ?", pattern, pattern, pattern)
+	}
+
+	var total int64
+	if err := filtered.Count(&total).Error; err != nil {
+		return nil, err
+	}
+
+	var items []*StudioItem
+	if err := filtered.
+		Order("studio_items.shared_at desc, studio_items.created_at desc, studio_items.id desc").
+		Limit(pageSize).
+		Offset((page - 1) * pageSize).
+		Find(&items).Error; err != nil {
+		return nil, err
+	}
+
+	return &StudioPlazaListResult{
+		Items:           items,
+		Total:           total,
+		AvailableModels: availableModels,
+	}, nil
+}
+
+func GetSharedStudioVideoById(itemId int64) (*StudioItem, error) {
+	cutoff := StudioRetentionCutoff(common.GetTimestamp())
+	var item StudioItem
+	err := activeSharedStudioVideoBase(cutoff).
+		Where("studio_items.id = ?", itemId).
+		First(&item).Error
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func UnshareStudioVideo(itemId int64, actorUserId int, isAdmin bool) error {
+	var item StudioItem
+	query := DB.Where("id = ?", itemId)
+	if !isAdmin {
+		query = query.Where("user_id = ?", actorUserId)
+	}
+	if err := query.First(&item).Error; err != nil {
+		return err
+	}
+	return DB.Model(&item).Updates(map[string]any{
+		"shared_to_plaza": false,
+		"shared_at":       int64(0),
+		"updated_at":      common.GetTimestamp(),
+	}).Error
+}
+
+func GetStudioAuthorNames(userIds []int) (map[int]string, error) {
+	result := make(map[int]string, len(userIds))
+	if len(userIds) == 0 {
+		return result, nil
+	}
+	unique := make([]int, 0, len(userIds))
+	seen := make(map[int]struct{}, len(userIds))
+	for _, id := range userIds {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	type authorRow struct {
+		Id          int
+		Username    string
+		DisplayName string
+	}
+	var rows []authorRow
+	if err := DB.Model(&User{}).
+		Select("id, username, display_name").
+		Where("id IN ?", unique).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		name := strings.TrimSpace(row.DisplayName)
+		if name == "" {
+			name = strings.TrimSpace(row.Username)
+		}
+		if name != "" {
+			result[row.Id] = name
+		}
+	}
+	return result, nil
 }

@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   AtSign,
   Film,
+  Globe,
   Image as ImageIcon,
   ImagePlus,
   Images,
@@ -99,6 +100,7 @@ type StudioComposerProps = {
   onImageSizeChange: (size: string) => void
   onImageQualityChange: (quality: string) => void
   onImageCountChange: (count: number) => void
+  onShareToPlazaChange: (share: boolean) => void
   onAddReferences: (assets: StudioReferenceAsset[]) => void
   onRemoveReference: (id: string) => void
   onRandomInspiration: () => void
@@ -767,7 +769,29 @@ export function StudioComposer(props: StudioComposerProps) {
               )}
 
               <div className='text-muted-foreground flex flex-wrap items-center justify-between gap-2 text-xs'>
-                <span className='hidden sm:inline'>Ctrl / ⌘ + Enter</span>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <span className='hidden sm:inline'>Ctrl / ⌘ + Enter</span>
+                  {state.kind === 'video' && (
+                    <Button
+                      type='button'
+                      size='xs'
+                      variant={state.shareToPlaza ? 'secondary' : 'ghost'}
+                      aria-pressed={state.shareToPlaza}
+                      onClick={() =>
+                        props.onShareToPlazaChange(!state.shareToPlaza)
+                      }
+                    >
+                      <Globe
+                        className={cn(
+                          'size-3',
+                          state.shareToPlaza && 'text-primary'
+                        )}
+                        aria-hidden='true'
+                      />
+                      <span>{t('Share to Video Plaza')}</span>
+                    </Button>
+                  )}
+                </div>
                 <div className='ml-auto flex flex-wrap items-center gap-2'>
                   <Button
                     type='button'

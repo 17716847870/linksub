@@ -325,7 +325,10 @@ func TaskArtifactContent(c *gin.Context) {
 		writeTaskArtifactError(c, http.StatusNotFound, "artifact_not_found", "Task or artifact not found")
 		return
 	}
-	artifactKey := strings.TrimSpace(c.Param("artifact_key"))
+	serveTaskArtifactContent(c, task, strings.TrimSpace(c.Param("artifact_key")))
+}
+
+func serveTaskArtifactContent(c *gin.Context, task *model.Task, artifactKey string) {
 	if !taskArtifactKeyPattern.MatchString(artifactKey) || !task.ResultRetrievable() {
 		writeTaskArtifactError(c, http.StatusNotFound, "artifact_not_found", "Task or artifact not found")
 		return

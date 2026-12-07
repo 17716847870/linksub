@@ -20,9 +20,31 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { Main } from '@/components/layout'
 import { Studio } from '@/features/studio'
+import type { StudioKind } from '@/features/studio/types'
 import { isSidebarModuleEnabled } from '@/lib/nav-modules'
 
+type StudioSearchParams = {
+  prompt?: string
+  model?: string
+  kind?: StudioKind
+}
+
 export const Route = createFileRoute('/_authenticated/studio/')({
+  validateSearch: (search: Record<string, unknown>): StudioSearchParams => {
+    const prompt =
+      typeof search.prompt === 'string' && search.prompt.trim()
+        ? search.prompt
+        : undefined
+    const model =
+      typeof search.model === 'string' && search.model.trim()
+        ? search.model
+        : undefined
+    const kind: StudioKind | undefined =
+      search.kind === 'video' || search.kind === 'image'
+        ? search.kind
+        : undefined
+    return { prompt, model, kind }
+  },
   beforeLoad: () => {
     if (!isSidebarModuleEnabled('chat', 'studio')) {
       throw redirect({ to: '/dashboard' })
@@ -32,9 +54,14 @@ export const Route = createFileRoute('/_authenticated/studio/')({
 })
 
 function StudioPage() {
+  const search = Route.useSearch()
   return (
     <Main className='p-0'>
-      <Studio />
+      <Studio
+        initialKind={search.kind}
+        initialModel={search.model}
+        initialPrompt={search.prompt}
+      />
     </Main>
   )
 }

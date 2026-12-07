@@ -23,6 +23,7 @@ import {
   Box,
   Clapperboard,
   ClipboardList,
+  Compass,
   CreditCard,
   FileText,
   Gift,
@@ -75,6 +76,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Studio'),
             url: '/studio',
             icon: Clapperboard,
+          },
+          {
+            title: t('Video Plaza'),
+            url: '/video-plaza',
+            icon: Compass,
           },
           {
             title: t('Chat'),

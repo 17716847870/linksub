@@ -76,6 +76,11 @@ export function SidebarModulesCard() {
           description: t('Image and video generation workspace'),
         },
         {
+          key: 'video_plaza',
+          title: t('Video Plaza'),
+          description: t('Community showcase for Studio videos'),
+        },
+        {
           key: 'chat',
           title: t('Chat'),
           description: t('Chat session management'),

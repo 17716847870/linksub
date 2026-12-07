@@ -919,6 +919,8 @@ export const STATIC_I18N_KEYS = [
   'Prompt is too long',
   'Invalid item ID',
   'Item not found',
+  'Only Studio-generated videos can be shared to the Video Plaza',
+  'Wait for the video to finish generating before sharing',
   'Ink Cloud Sea · White Cranes',
   'Chinese ink wash painting come alive, a flock of white cranes gliding gracefully across a vast sea of drifting mist and mountain peaks at dawn, cinematic slow aerial camera push, soft golden light breaking through clouds',
   'Sakura Train · Twilight Coast',

@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Download, ImagePlus, RotateCcw, Star } from 'lucide-react'
+import { Download, Globe, ImagePlus, RotateCcw, Star } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -34,6 +34,7 @@ type StudioPreviewDialogProps = {
   item: StudioItem | null
   onOpenChange: (open: boolean) => void
   onToggleFavorite: (item: StudioItem) => void
+  onToggleShareToPlaza: (item: StudioItem) => void
   onReusePrompt: (item: StudioItem) => void
   onUseAsReference: (url: string, label: string) => void
 }
@@ -90,6 +91,30 @@ export function StudioPreviewDialog(props: StudioPreviewDialogProps) {
                 />
                 <span>{item.favorite ? t('Favorited') : t('Favorite')}</span>
               </Button>
+              {item.kind === 'video' &&
+                item.status === 'succeeded' &&
+                Boolean(item.task_id) && (
+                  <Button
+                    type='button'
+                    variant={item.shared_to_plaza ? 'secondary' : 'outline'}
+                    size='sm'
+                    aria-pressed={Boolean(item.shared_to_plaza)}
+                    onClick={() => props.onToggleShareToPlaza(item)}
+                  >
+                    <Globe
+                      className={cn(
+                        'size-4',
+                        item.shared_to_plaza && 'text-primary'
+                      )}
+                      aria-hidden='true'
+                    />
+                    <span>
+                      {item.shared_to_plaza
+                        ? t('Unshare from Video Plaza')
+                        : t('Share to Video Plaza')}
+                    </span>
+                  </Button>
+                )}
               <Button
                 type='button'
                 variant='outline'

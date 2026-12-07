@@ -27,6 +27,7 @@ import type {
   StudioItemsResponse,
   StudioKind,
   StudioMediaAsset,
+  StudioPlazaResponse,
   StudioReferenceAsset,
 } from './types'
 
@@ -127,6 +128,7 @@ export async function createStudioItem(data: {
   progress?: string
   fail_reason?: string
   media?: StudioMediaAsset[]
+  shared_to_plaza?: boolean
 }): Promise<StudioItem> {
   const res = await api.post<ServerResponse<StudioItem>>(
     '/api/studio/items',
@@ -140,6 +142,7 @@ export async function updateStudioItem(
   data: {
     group_id?: number
     favorite?: boolean
+    shared_to_plaza?: boolean
     task_id?: string
     status?: string
     progress?: string
@@ -164,6 +167,43 @@ export async function syncStudioItem(id: number): Promise<StudioItem> {
 export async function deleteStudioItem(id: number): Promise<void> {
   const res = await api.delete<ServerResponse<unknown>>(
     `/api/studio/items/${id}`
+  )
+  requireServerSuccess(res.data)
+}
+
+export async function getStudioPlazaVideos(params: {
+  mine?: boolean
+  model?: string
+  keyword?: string
+  page?: number
+  pageSize?: number
+}): Promise<StudioPlazaResponse> {
+  const query = new URLSearchParams()
+  if (params.mine) {
+    query.set('mine', 'true')
+  }
+  if (params.model?.trim()) {
+    query.set('model', params.model.trim())
+  }
+  if (params.keyword?.trim()) {
+    query.set('keyword', params.keyword.trim())
+  }
+  if (params.page && params.page > 1) {
+    query.set('p', String(params.page))
+  }
+  if (params.pageSize) {
+    query.set('page_size', String(params.pageSize))
+  }
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  const res = await api.get<ServerResponse<StudioPlazaResponse>>(
+    `/api/studio/plaza${suffix}`
+  )
+  return requireServerSuccess(res.data).data
+}
+
+export async function unshareStudioPlazaVideo(id: number): Promise<void> {
+  const res = await api.post<ServerResponse<unknown>>(
+    `/api/studio/plaza/${id}/unshare`
   )
   requireServerSuccess(res.data)
 }

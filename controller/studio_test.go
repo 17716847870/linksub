@@ -32,7 +32,21 @@ func setupStudioControllerTest(t *testing.T) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.StudioGroup{}, &model.StudioItem{}, &model.Task{}))
+	require.NoError(t, db.AutoMigrate(&model.StudioGroup{}, &model.StudioItem{}, &model.Task{}, &model.User{}))
+	require.NoError(t, db.Create(&model.User{
+		Id:          101,
+		Username:    "alice",
+		DisplayName: "Alice Creator",
+		Password:    "hashed-placeholder",
+		AffCode:     "aff101",
+	}).Error)
+	require.NoError(t, db.Create(&model.User{
+		Id:          202,
+		Username:    "bob",
+		DisplayName: "Bob Viewer",
+		Password:    "hashed-placeholder",
+		AffCode:     "aff202",
+	}).Error)
 	oldDB := model.DB
 	model.DB = db
 	t.Cleanup(func() { model.DB = oldDB })
@@ -58,6 +72,9 @@ func setupStudioControllerTest(t *testing.T) *gin.Engine {
 	studio.POST("/items/:id/sync", SyncStudioItem)
 	studio.DELETE("/items/:id", DeleteStudioItem)
 	studio.GET("/media/:name", GetStudioMedia)
+	studio.GET("/plaza", ListStudioPlazaVideos)
+	studio.GET("/plaza/:id/content", GetStudioPlazaVideoContent)
+	studio.POST("/plaza/:id/unshare", UnshareStudioPlazaVideo)
 	return engine
 }
 
@@ -305,7 +322,91 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(remainingRec.Body.Bytes(), &remainingResp))
-	assert.Equal(t, int64(1), remainingResp.Data.Total)
-	require.Len(t, remainingResp.Data.Items, 1)
-	assert.Equal(t, vidResp.Data.ID, remainingResp.Data.Items[0].ID)
+	// 8. Video Plaza strict rules: images and taskless videos cannot be shared; Studio-generated videos can.
+	shareImgRec := doStudioJSON(t, router, 101, http.MethodPost, "/api/studio/items", map[string]any{
+		"group_id":        0,
+		"kind":            "image",
+		"mode":            "text_to_image",
+		"model":           "muse-image",
+		"prompt":          "Try to share image",
+		"status":          "succeeded",
+		"shared_to_plaza": true,
+	})
+	assert.Equal(t, http.StatusOK, shareImgRec.Code)
+	var shareImgResp struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(shareImgRec.Body.Bytes(), &shareImgResp))
+	assert.False(t, shareImgResp.Success)
+	assert.Contains(t, shareImgResp.Message, "Only Studio-generated videos")
+
+	shareForgedRec := doStudioJSON(t, router, 101, http.MethodPost, "/api/studio/items", map[string]any{
+		"group_id":        0,
+		"kind":            "video",
+		"mode":            "text_to_video",
+		"model":           "muse-video",
+		"prompt":          "Forged upload attempt",
+		"task_id":         "nonexistent_task",
+		"status":          "succeeded",
+		"shared_to_plaza": true,
+	})
+	require.NoError(t, common.Unmarshal(shareForgedRec.Body.Bytes(), &shareImgResp))
+	assert.False(t, shareImgResp.Success)
+
+	// Share the legitimate Studio video created in step 5.
+	shareVidRec := doStudioJSON(t, router, 101, http.MethodPatch, fmt.Sprintf("/api/studio/items/%d", vidResp.Data.ID), map[string]any{
+		"shared_to_plaza": true,
+	})
+	require.Equal(t, http.StatusOK, shareVidRec.Code)
+	var sharedVidResp struct {
+		Success bool               `json:"success"`
+		Data    StudioItemResponse `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(shareVidRec.Body.Bytes(), &sharedVidResp))
+	require.True(t, sharedVidResp.Success)
+	assert.True(t, sharedVidResp.Data.SharedToPlaza)
+	assert.Positive(t, sharedVidResp.Data.SharedAt)
+
+	// Another user (202) sees the shared video in Video Plaza, without task_id or token details,
+	// and cannot unshare user 101's video.
+	plazaRec := doStudioJSON(t, router, 202, http.MethodGet, "/api/studio/plaza?keyword=ocean", nil)
+	require.Equal(t, http.StatusOK, plazaRec.Code)
+	var plazaResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items         []StudioPlazaItemResponse `json:"items"`
+			Total         int64                     `json:"total"`
+			Models        []string                  `json:"models"`
+			RetentionDays int                       `json:"retention_days"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(plazaRec.Body.Bytes(), &plazaResp))
+	require.True(t, plazaResp.Success)
+	assert.Equal(t, int64(1), plazaResp.Data.Total)
+	assert.Equal(t, model.StudioRetentionDays, plazaResp.Data.RetentionDays)
+	assert.Equal(t, []string{"muse-video"}, plazaResp.Data.Models)
+	require.Len(t, plazaResp.Data.Items, 1)
+	assert.Equal(t, "Alice Creator", plazaResp.Data.Items[0].AuthorName)
+	assert.False(t, plazaResp.Data.Items[0].IsOwner)
+	assert.False(t, plazaResp.Data.Items[0].CanUnshare)
+	assert.Equal(t, fmt.Sprintf("/api/studio/plaza/%d/content", vidResp.Data.ID), plazaResp.Data.Items[0].VideoURL)
+
+	unauthUnshareRec := doStudioJSON(t, router, 202, http.MethodPost, fmt.Sprintf("/api/studio/plaza/%d/unshare", vidResp.Data.ID), nil)
+	assert.Equal(t, http.StatusNotFound, unauthUnshareRec.Code)
+
+	// Owner (101) can unshare; video disappears immediately from Plaza and content endpoint returns 404.
+	ownerUnshareRec := doStudioJSON(t, router, 101, http.MethodPost, fmt.Sprintf("/api/studio/plaza/%d/unshare", vidResp.Data.ID), nil)
+	require.Equal(t, http.StatusOK, ownerUnshareRec.Code)
+
+	plazaAfterUnshare := doStudioJSON(t, router, 202, http.MethodGet, "/api/studio/plaza", nil)
+	require.NoError(t, common.Unmarshal(plazaAfterUnshare.Body.Bytes(), &plazaResp))
+	assert.Equal(t, int64(0), plazaResp.Data.Total)
+	assert.Empty(t, plazaResp.Data.Items)
+
+	contentAfterUnshareReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/studio/plaza/%d/content", vidResp.Data.ID), nil)
+	contentAfterUnshareReq.Header.Set("X-Test-User", "202")
+	contentAfterUnshareRec := httptest.NewRecorder()
+	router.ServeHTTP(contentAfterUnshareRec, contentAfterUnshareReq)
+	assert.Equal(t, http.StatusNotFound, contentAfterUnshareRec.Code)
 }

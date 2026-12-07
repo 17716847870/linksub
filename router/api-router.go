@@ -418,6 +418,8 @@ func SetApiRouter(router *gin.Engine) {
 			studioRoute.POST("/items/:id/sync", middleware.DisableCache(), controller.SyncStudioItem)
 			studioRoute.DELETE("/items/:id", middleware.DisableCache(), controller.DeleteStudioItem)
 			studioRoute.GET("/media/:name", controller.GetStudioMedia)
+			studioRoute.GET("/plaza", middleware.DisableCache(), controller.ListStudioPlazaVideos)
+			studioRoute.POST("/plaza/:id/unshare", middleware.DisableCache(), controller.UnshareStudioPlazaVideo)
 		}
 
 		vendorRoute := apiRouter.Group("/vendors")
@@ -473,5 +475,17 @@ func SetApiRouter(router *gin.Engine) {
 			deploymentsRoute.POST("/:id/extend", controller.ExtendDeployment)
 			deploymentsRoute.DELETE("/:id", controller.DeleteDeployment)
 		}
+	}
+
+	// Video Plaza media streaming sits outside gzip middleware so HTTP Range video seeking stays intact.
+	studioPlazaContentRoute := router.Group("/api/studio/plaza")
+	studioPlazaContentRoute.Use(
+		middleware.RouteTag("api"),
+		middleware.GlobalAPIRateLimit(),
+		middleware.UserAuth(),
+	)
+	{
+		studioPlazaContentRoute.GET("/:id/content", controller.GetStudioPlazaVideoContent)
+		studioPlazaContentRoute.HEAD("/:id/content", controller.GetStudioPlazaVideoContent)
 	}
 }

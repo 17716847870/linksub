@@ -77,9 +77,34 @@ export type StudioItem = {
   fail_reason?: string
   media: StudioMediaAsset[]
   favorite: boolean
+  shared_to_plaza?: boolean
+  shared_at?: number
   created_at: number
   updated_at: number
   expires_at?: number
+}
+
+export type StudioPlazaItem = {
+  id: number
+  mode: string
+  model: string
+  vendor: string
+  prompt: string
+  params: Record<string, unknown>
+  video_url: string
+  author_name: string
+  is_owner: boolean
+  can_unshare: boolean
+  shared_at: number
+  created_at: number
+  expires_at: number
+}
+
+export type StudioPlazaResponse = {
+  items: StudioPlazaItem[]
+  total: number
+  models: string[]
+  retention_days?: number
 }
 
 export type StudioItemsResponse = {
@@ -145,6 +170,7 @@ export type StudioComposerState = {
   imageSize: string
   imageQuality: string
   imageCount: number
+  shareToPlaza: boolean
   references: StudioReferenceAsset[]
 }
 

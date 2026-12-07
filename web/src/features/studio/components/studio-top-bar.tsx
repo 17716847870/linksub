@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { Clock, FolderEdit, KeyRound, Plus } from 'lucide-react'
+import { Clock, Compass, FolderEdit, KeyRound, Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
@@ -192,6 +192,16 @@ export function StudioTopBar(props: StudioTopBarProps) {
             </span>
           </Button>
         )}
+
+        <Button
+          variant='ghost'
+          size='sm'
+          nativeButton={false}
+          render={<Link to='/video-plaza' />}
+        >
+          <Compass className='size-3.5' aria-hidden='true' />
+          <span>{t('Video Plaza')}</span>
+        </Button>
 
         <Badge
           variant='outline'

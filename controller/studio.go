@@ -61,25 +61,43 @@ type StudioMediaAsset struct {
 }
 
 type StudioItemResponse struct {
-	ID         int64              `json:"id"`
-	GroupId    int64              `json:"group_id"`
-	Kind       string             `json:"kind"`
-	Mode       string             `json:"mode"`
-	Model      string             `json:"model"`
-	Vendor     string             `json:"vendor"`
-	TokenId    int                `json:"token_id"`
-	TokenName  string             `json:"token_name"`
-	Prompt     string             `json:"prompt"`
-	Params     map[string]any     `json:"params"`
-	TaskID     string             `json:"task_id,omitempty"`
-	Status     string             `json:"status"`
-	Progress   string             `json:"progress,omitempty"`
-	FailReason string             `json:"fail_reason,omitempty"`
-	Media      []StudioMediaAsset `json:"media"`
-	Favorite   bool               `json:"favorite"`
-	CreatedAt  int64              `json:"created_at"`
-	UpdatedAt  int64              `json:"updated_at"`
-	ExpiresAt  int64              `json:"expires_at"`
+	ID            int64              `json:"id"`
+	GroupId       int64              `json:"group_id"`
+	Kind          string             `json:"kind"`
+	Mode          string             `json:"mode"`
+	Model         string             `json:"model"`
+	Vendor        string             `json:"vendor"`
+	TokenId       int                `json:"token_id"`
+	TokenName     string             `json:"token_name"`
+	Prompt        string             `json:"prompt"`
+	Params        map[string]any     `json:"params"`
+	TaskID        string             `json:"task_id,omitempty"`
+	Status        string             `json:"status"`
+	Progress      string             `json:"progress,omitempty"`
+	FailReason    string             `json:"fail_reason,omitempty"`
+	Media         []StudioMediaAsset `json:"media"`
+	Favorite      bool               `json:"favorite"`
+	SharedToPlaza bool               `json:"shared_to_plaza"`
+	SharedAt      int64              `json:"shared_at,omitempty"`
+	CreatedAt     int64              `json:"created_at"`
+	UpdatedAt     int64              `json:"updated_at"`
+	ExpiresAt     int64              `json:"expires_at"`
+}
+
+type StudioPlazaItemResponse struct {
+	ID         int64          `json:"id"`
+	Mode       string         `json:"mode"`
+	Model      string         `json:"model"`
+	Vendor     string         `json:"vendor"`
+	Prompt     string         `json:"prompt"`
+	Params     map[string]any `json:"params"`
+	VideoURL   string         `json:"video_url"`
+	AuthorName string         `json:"author_name"`
+	IsOwner    bool           `json:"is_owner"`
+	CanUnshare bool           `json:"can_unshare"`
+	SharedAt   int64          `json:"shared_at"`
+	CreatedAt  int64          `json:"created_at"`
+	ExpiresAt  int64          `json:"expires_at"`
 }
 
 type StudioCatalogModel struct {
@@ -107,30 +125,32 @@ type studioGroupRequest struct {
 }
 
 type studioCreateItemRequest struct {
-	GroupId    int64              `json:"group_id"`
-	Kind       string             `json:"kind"`
-	Mode       string             `json:"mode"`
-	Model      string             `json:"model"`
-	Vendor     string             `json:"vendor"`
-	TokenId    int                `json:"token_id"`
-	TokenName  string             `json:"token_name"`
-	Prompt     string             `json:"prompt"`
-	Params     map[string]any     `json:"params"`
-	TaskID     string             `json:"task_id"`
-	Status     string             `json:"status"`
-	Progress   string             `json:"progress"`
-	FailReason string             `json:"fail_reason"`
-	Media      []StudioMediaAsset `json:"media"`
+	GroupId       int64              `json:"group_id"`
+	Kind          string             `json:"kind"`
+	Mode          string             `json:"mode"`
+	Model         string             `json:"model"`
+	Vendor        string             `json:"vendor"`
+	TokenId       int                `json:"token_id"`
+	TokenName     string             `json:"token_name"`
+	Prompt        string             `json:"prompt"`
+	Params        map[string]any     `json:"params"`
+	TaskID        string             `json:"task_id"`
+	Status        string             `json:"status"`
+	Progress      string             `json:"progress"`
+	FailReason    string             `json:"fail_reason"`
+	Media         []StudioMediaAsset `json:"media"`
+	SharedToPlaza bool               `json:"shared_to_plaza"`
 }
 
 type studioUpdateItemRequest struct {
-	GroupId    *int64              `json:"group_id"`
-	Favorite   *bool               `json:"favorite"`
-	TaskID     *string             `json:"task_id"`
-	Status     *string             `json:"status"`
-	Progress   *string             `json:"progress"`
-	FailReason *string             `json:"fail_reason"`
-	Media      *[]StudioMediaAsset `json:"media"`
+	GroupId       *int64              `json:"group_id"`
+	Favorite      *bool               `json:"favorite"`
+	SharedToPlaza *bool               `json:"shared_to_plaza"`
+	TaskID        *string             `json:"task_id"`
+	Status        *string             `json:"status"`
+	Progress      *string             `json:"progress"`
+	FailReason    *string             `json:"fail_reason"`
+	Media         *[]StudioMediaAsset `json:"media"`
 }
 
 func studioMediaDir() string {
@@ -353,26 +373,63 @@ func hydrateStudioItem(userId int, item *model.StudioItem) StudioItemResponse {
 	}
 
 	return StudioItemResponse{
-		ID:         item.ID,
-		GroupId:    item.GroupId,
-		Kind:       item.Kind,
-		Mode:       item.Mode,
-		Model:      item.Model,
-		Vendor:     item.Vendor,
-		TokenId:    item.TokenId,
-		TokenName:  item.TokenName,
-		Prompt:     item.Prompt,
-		Params:     params,
-		TaskID:     item.TaskID,
-		Status:     status,
-		Progress:   progress,
-		FailReason: failReason,
-		Media:      media,
-		Favorite:   item.Favorite,
-		CreatedAt:  item.CreatedAt,
-		UpdatedAt:  item.UpdatedAt,
-		ExpiresAt:  item.CreatedAt + model.StudioRetentionSeconds,
+		ID:            item.ID,
+		GroupId:       item.GroupId,
+		Kind:          item.Kind,
+		Mode:          item.Mode,
+		Model:         item.Model,
+		Vendor:        item.Vendor,
+		TokenId:       item.TokenId,
+		TokenName:     item.TokenName,
+		Prompt:        item.Prompt,
+		Params:        params,
+		TaskID:        item.TaskID,
+		Status:        status,
+		Progress:      progress,
+		FailReason:    failReason,
+		Media:         media,
+		Favorite:      item.Favorite,
+		SharedToPlaza: item.SharedToPlaza,
+		SharedAt:      item.SharedAt,
+		CreatedAt:     item.CreatedAt,
+		UpdatedAt:     item.UpdatedAt,
+		ExpiresAt:     item.CreatedAt + model.StudioRetentionSeconds,
 	}
+}
+
+func resolveTaskVideoArtifactKey(task *model.Task) string {
+	if task == nil || task.Status != model.TaskStatusSuccess || !task.ResultRetrievable() {
+		return ""
+	}
+	if artifacts, err := projectTaskArtifacts(task); err == nil {
+		for _, artifact := range artifacts {
+			if artifact.Type == model.StudioKindVideo && strings.TrimSpace(artifact.Key) != "" {
+				return artifact.Key
+			}
+		}
+	}
+	if legacyVideoAvailable(task) {
+		return "video"
+	}
+	return ""
+}
+
+func validateStudioVideoForPlaza(userId int, kind, taskID string, requireCompleted bool) string {
+	if kind != model.StudioKindVideo {
+		return "Only Studio-generated videos can be shared to the Video Plaza"
+	}
+	trimmedTaskID := strings.TrimSpace(taskID)
+	if trimmedTaskID == "" {
+		return "Only Studio-generated videos can be shared to the Video Plaza"
+	}
+	task, exists, err := model.GetByTaskId(userId, trimmedTaskID)
+	if err != nil || !exists || task == nil {
+		return "Only Studio-generated videos can be shared to the Video Plaza"
+	}
+	if requireCompleted && resolveTaskVideoArtifactKey(task) == "" {
+		return "Wait for the video to finish generating before sharing"
+	}
+	return ""
 }
 
 func buildTaskStudioMedia(task *model.Task) []StudioMediaAsset {
@@ -754,6 +811,15 @@ func CreateStudioItem(c *gin.Context) {
 			return
 		}
 	}
+	trimmedTaskID := strings.TrimSpace(req.TaskID)
+	var sharedAt int64
+	if req.SharedToPlaza {
+		if errMsg := validateStudioVideoForPlaza(userId, kind, trimmedTaskID, false); errMsg != "" {
+			common.ApiErrorT(c, errMsg)
+			return
+		}
+		sharedAt = common.GetTimestamp()
+	}
 
 	persistedMedia, err := persistStudioMediaAssets(userId, req.Media)
 	if err != nil {
@@ -772,22 +838,24 @@ func CreateStudioItem(c *gin.Context) {
 	}
 
 	item := &model.StudioItem{
-		UserId:     userId,
-		GroupId:    req.GroupId,
-		Kind:       kind,
-		Mode:       strings.TrimSpace(req.Mode),
-		Model:      modelName,
-		Vendor:     strings.TrimSpace(req.Vendor),
-		TokenId:    max(req.TokenId, 0),
-		TokenName:  strings.TrimSpace(req.TokenName),
-		Prompt:     prompt,
-		ParamsJSON: string(paramsBytes),
-		TaskID:     strings.TrimSpace(req.TaskID),
-		Status:     studioAllowedStatus(req.Status),
-		Progress:   strings.TrimSpace(req.Progress),
-		FailReason: strings.TrimSpace(req.FailReason),
-		MediaJSON:  string(mediaBytes),
-		Favorite:   false,
+		UserId:        userId,
+		GroupId:       req.GroupId,
+		Kind:          kind,
+		Mode:          strings.TrimSpace(req.Mode),
+		Model:         modelName,
+		Vendor:        strings.TrimSpace(req.Vendor),
+		TokenId:       max(req.TokenId, 0),
+		TokenName:     strings.TrimSpace(req.TokenName),
+		Prompt:        prompt,
+		ParamsJSON:    string(paramsBytes),
+		TaskID:        trimmedTaskID,
+		Status:        studioAllowedStatus(req.Status),
+		Progress:      strings.TrimSpace(req.Progress),
+		FailReason:    strings.TrimSpace(req.FailReason),
+		MediaJSON:     string(mediaBytes),
+		Favorite:      false,
+		SharedToPlaza: req.SharedToPlaza,
+		SharedAt:      sharedAt,
 	}
 	if err := model.CreateStudioItem(item); err != nil {
 		common.ApiError(c, err)
@@ -828,6 +896,34 @@ func UpdateStudioItem(c *gin.Context) {
 	}
 	if req.Favorite != nil {
 		updates["favorite"] = *req.Favorite
+	}
+	if req.SharedToPlaza != nil {
+		if *req.SharedToPlaza {
+			existing, getErr := model.GetStudioItemById(userId, itemId)
+			if getErr != nil {
+				if errors.Is(getErr, gorm.ErrRecordNotFound) {
+					common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Item not found"))
+					return
+				}
+				common.ApiError(c, getErr)
+				return
+			}
+			taskID := existing.TaskID
+			if req.TaskID != nil && strings.TrimSpace(*req.TaskID) != "" {
+				taskID = strings.TrimSpace(*req.TaskID)
+			}
+			if errMsg := validateStudioVideoForPlaza(userId, existing.Kind, taskID, true); errMsg != "" {
+				common.ApiErrorT(c, errMsg)
+				return
+			}
+			updates["shared_to_plaza"] = true
+			if existing.SharedAt == 0 {
+				updates["shared_at"] = common.GetTimestamp()
+			}
+		} else {
+			updates["shared_to_plaza"] = false
+			updates["shared_at"] = int64(0)
+		}
 	}
 	if req.TaskID != nil {
 		updates["task_id"] = strings.TrimSpace(*req.TaskID)
@@ -1051,4 +1147,128 @@ func cleanupExpiredStudioMediaFiles(cutoff time.Time) {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
+}
+
+func ListStudioPlazaVideos(c *gin.Context) {
+	viewerUserId := c.GetInt("id")
+	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+
+	query := model.StudioPlazaQuery{
+		Model:   strings.TrimSpace(c.Query("model")),
+		Keyword: c.Query("keyword"),
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Query("mine")), "true") || c.Query("mine") == "1" {
+		query.OwnerUserId = viewerUserId
+	}
+	if p, err := strconv.Atoi(c.Query("p")); err == nil && p > 0 {
+		query.Page = p
+	}
+	if pageSize, err := strconv.Atoi(c.Query("page_size")); err == nil && pageSize > 0 {
+		query.PageSize = pageSize
+	}
+
+	result, err := model.ListSharedStudioVideos(query)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	userIds := make([]int, 0, len(result.Items))
+	for _, item := range result.Items {
+		userIds = append(userIds, item.UserId)
+	}
+	authorNames, _ := model.GetStudioAuthorNames(userIds)
+
+	items := make([]StudioPlazaItemResponse, 0, len(result.Items))
+	for _, item := range result.Items {
+		params := map[string]any{}
+		if strings.TrimSpace(item.ParamsJSON) != "" {
+			_ = common.UnmarshalJsonStr(item.ParamsJSON, &params)
+		}
+		authorName := authorNames[item.UserId]
+		if authorName == "" {
+			authorName = fmt.Sprintf("User #%d", item.UserId)
+		}
+		sharedAt := item.SharedAt
+		if sharedAt == 0 {
+			sharedAt = item.CreatedAt
+		}
+		isOwner := item.UserId == viewerUserId
+		items = append(items, StudioPlazaItemResponse{
+			ID:         item.ID,
+			Mode:       item.Mode,
+			Model:      item.Model,
+			Vendor:     item.Vendor,
+			Prompt:     item.Prompt,
+			Params:     params,
+			VideoURL:   fmt.Sprintf("/api/studio/plaza/%d/content", item.ID),
+			AuthorName: authorName,
+			IsOwner:    isOwner,
+			CanUnshare: isOwner || isAdmin,
+			SharedAt:   sharedAt,
+			CreatedAt:  item.CreatedAt,
+			ExpiresAt:  item.CreatedAt + model.StudioRetentionSeconds,
+		})
+	}
+
+	models := result.AvailableModels
+	if models == nil {
+		models = []string{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"items":          items,
+			"total":          result.Total,
+			"models":         models,
+			"retention_days": model.StudioRetentionDays,
+		},
+	})
+}
+
+func GetStudioPlazaVideoContent(c *gin.Context) {
+	itemId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemId <= 0 {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	item, err := model.GetSharedStudioVideoById(itemId)
+	if err != nil || item == nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	task, exists, err := model.GetByTaskId(item.UserId, item.TaskID)
+	if err != nil || !exists || task == nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	artifactKey := resolveTaskVideoArtifactKey(task)
+	if artifactKey == "" {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	serveTaskArtifactContent(c, task, artifactKey)
+}
+
+func UnshareStudioPlazaVideo(c *gin.Context) {
+	viewerUserId := c.GetInt("id")
+	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+	itemId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemId <= 0 {
+		common.ApiErrorT(c, "Invalid item ID")
+		return
+	}
+	if err := model.UnshareStudioVideo(itemId, viewerUserId, isAdmin); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Item not found"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
 }

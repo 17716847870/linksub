@@ -184,11 +184,17 @@ describe('Studio', () => {
 
     const creationGroup = screen.getByRole('group', { name: 'Creation type' })
     const imageSwitch = creationGroup.querySelectorAll('button')[1]
+    expect(
+      screen.getByRole('button', { name: 'Share to Video Plaza' })
+    ).toBeInTheDocument()
     await user.click(imageSwitch)
 
     expect(
       await screen.findByRole('button', { name: 'Text to image' })
     ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Share to Video Plaza' })
+    ).not.toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'Image to image' })
     ).toBeInTheDocument()
@@ -308,6 +314,14 @@ describe('Studio', () => {
     renderStudio()
 
     await screen.findByText('Sunlit glass conservatory')
+    // Image records must not expose a Video Plaza share action.
+    expect(
+      screen.queryByRole('button', { name: 'Unshare from Video Plaza' })
+    ).not.toBeInTheDocument()
+    // Only the video composer's share toggle exists (no share button on the image card).
+    expect(
+      screen.getAllByRole('button', { name: 'Share to Video Plaza' })
+    ).toHaveLength(1)
 
     await user.click(screen.getByRole('button', { name: 'Favorite' }))
     await waitFor(() =>
@@ -325,6 +339,60 @@ describe('Studio', () => {
       expect(studioApiMocks.createStudioGroup).toHaveBeenCalledWith({
         name: 'Campaign Shots',
         description: 'Autumn release',
+      })
+    )
+  })
+
+  test('allows sharing a completed Studio video to Video Plaza', async () => {
+    const user = userEvent.setup()
+    const videoItem: StudioItem = {
+      id: 42,
+      group_id: 0,
+      kind: 'video',
+      mode: 'text_to_video',
+      model: 'muse-video',
+      vendor: 'Muse',
+      token_id: 11,
+      token_name: 'Studio Default Key',
+      prompt: 'White cranes flying across misty peaks',
+      params: { duration: '4s' },
+      task_id: 'task_share_42',
+      status: 'succeeded',
+      media: [
+        {
+          kind: 'video',
+          url: '/v1/tasks/task_share_42/artifacts/video/content',
+          mime_type: 'video/mp4',
+        },
+      ],
+      favorite: false,
+      shared_to_plaza: false,
+      created_at: 1700000400,
+      updated_at: 1700000400,
+    }
+    studioApiMocks.getStudioItems.mockResolvedValue({
+      items: [videoItem],
+      total: 1,
+      favorite_total: 0,
+    })
+    studioApiMocks.updateStudioItem.mockResolvedValue({
+      ...videoItem,
+      shared_to_plaza: true,
+    })
+
+    renderStudio()
+
+    await screen.findByText('White cranes flying across misty peaks')
+    const shareButtons = screen.getAllByRole('button', {
+      name: 'Share to Video Plaza',
+    })
+    // First is on the video card, second is in the video composer.
+    expect(shareButtons).toHaveLength(2)
+    await user.click(shareButtons[0])
+
+    await waitFor(() =>
+      expect(studioApiMocks.updateStudioItem).toHaveBeenCalledWith(42, {
+        shared_to_plaza: true,
       })
     )
   })

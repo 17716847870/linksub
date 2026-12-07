@@ -23,6 +23,7 @@ import {
   Expand,
   Film,
   FolderInput,
+  Globe,
   Grid2x2,
   Image as ImageIcon,
   ImagePlus,
@@ -96,6 +97,7 @@ type StudioGalleryProps = {
   onApplyInspiration: (prompt: string) => void
   onPreview: (item: StudioItem) => void
   onToggleFavorite: (item: StudioItem) => void
+  onToggleShareToPlaza: (item: StudioItem) => void
   onReusePrompt: (item: StudioItem) => void
   onUseAsReference: (url: string, label: string) => void
   onMoveToGroup: (item: StudioItem, groupId: number) => void
@@ -254,6 +256,10 @@ export function StudioGallery(props: StudioGalleryProps) {
               minute: '2-digit',
             })
             const retentionInfo = formatRemainingRetention(item, t)
+            const canShareVideo =
+              item.kind === 'video' &&
+              item.status === 'succeeded' &&
+              Boolean(item.task_id)
 
             return (
               <article
@@ -379,6 +385,15 @@ export function StudioGallery(props: StudioGalleryProps) {
                         +{item.media.length - 1}
                       </Badge>
                     )}
+                    {item.kind === 'video' && item.shared_to_plaza && (
+                      <Badge
+                        variant='secondary'
+                        className='bg-primary/90 text-primary-foreground gap-1 backdrop-blur'
+                      >
+                        <Globe className='size-3 shrink-0' aria-hidden='true' />
+                        <span>{t('Shared')}</span>
+                      </Badge>
+                    )}
                   </div>
 
                   <div className='absolute top-2 right-2 flex items-center gap-1'>
@@ -439,6 +454,34 @@ export function StudioGallery(props: StudioGalleryProps) {
                     </div>
 
                     <div className='flex shrink-0 items-center gap-0.5'>
+                      {canShareVideo && (
+                        <Button
+                          type='button'
+                          size='icon-xs'
+                          variant={item.shared_to_plaza ? 'secondary' : 'ghost'}
+                          aria-label={
+                            item.shared_to_plaza
+                              ? t('Unshare from Video Plaza')
+                              : t('Share to Video Plaza')
+                          }
+                          aria-pressed={Boolean(item.shared_to_plaza)}
+                          title={
+                            item.shared_to_plaza
+                              ? t('Unshare from Video Plaza')
+                              : t('Share to Video Plaza')
+                          }
+                          onClick={() => props.onToggleShareToPlaza(item)}
+                        >
+                          <Globe
+                            className={cn(
+                              'size-3',
+                              item.shared_to_plaza && 'text-primary'
+                            )}
+                            aria-hidden='true'
+                          />
+                        </Button>
+                      )}
+
                       <Button
                         type='button'
                         size='icon-xs'
@@ -532,6 +575,18 @@ export function StudioGallery(props: StudioGalleryProps) {
                                 aria-hidden='true'
                               />
                               <span>{t('Sync status')}</span>
+                            </DropdownMenuItem>
+                          )}
+                          {canShareVideo && (
+                            <DropdownMenuItem
+                              onClick={() => props.onToggleShareToPlaza(item)}
+                            >
+                              <Globe className='size-3.5' aria-hidden='true' />
+                              <span>
+                                {item.shared_to_plaza
+                                  ? t('Unshare from Video Plaza')
+                                  : t('Share to Video Plaza')}
+                              </span>
                             </DropdownMenuItem>
                           )}
                           <DropdownMenuSeparator />

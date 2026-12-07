@@ -147,7 +147,13 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   })
 }
 
-export function Studio() {
+export type StudioProps = {
+  initialPrompt?: string
+  initialModel?: string
+  initialKind?: StudioKind
+}
+
+export function Studio(props: StudioProps = {}) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
 
@@ -169,20 +175,33 @@ export function Studio() {
   const [inspirationIndex, setInspirationIndex] = useState(0)
 
   const [composer, setComposer] = useState<StudioComposerState>({
-    kind: 'video',
+    kind: props.initialKind ?? 'video',
     videoMode: 'omni_reference',
     imageMode: 'text_to_image',
     series: '',
-    model: '',
-    prompt: '',
+    model: props.initialModel ?? '',
+    prompt: props.initialPrompt ?? '',
     duration: DEFAULT_VIDEO_DURATIONS[0],
     aspectRatio: DEFAULT_VIDEO_RATIOS[0],
     resolution: DEFAULT_VIDEO_RESOLUTIONS[0],
     imageSize: DEFAULT_IMAGE_SIZES[0],
     imageQuality: DEFAULT_IMAGE_QUALITIES[0],
     imageCount: 1,
+    shareToPlaza: false,
     references: [],
   })
+
+  useEffect(() => {
+    if (!props.initialPrompt && !props.initialModel && !props.initialKind) {
+      return
+    }
+    setComposer((prev) => ({
+      ...prev,
+      kind: props.initialKind ?? prev.kind,
+      prompt: props.initialPrompt ?? prev.prompt,
+      model: props.initialModel ?? prev.model,
+    }))
+  }, [props.initialKind, props.initialModel, props.initialPrompt])
 
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null)
   const tokenKeyCacheRef = useRef<Map<number, string>>(new Map())
@@ -287,8 +306,14 @@ export function Studio() {
     if (composer.series && seriesList.includes(composer.series)) {
       return composer.series
     }
+    if (composer.model) {
+      const matched = activeModels.find(
+        (item) => item.model_name === composer.model
+      )
+      if (matched) return matched.series
+    }
     return seriesList[0] ?? ''
-  }, [composer.series, seriesList])
+  }, [activeModels, composer.model, composer.series, seriesList])
 
   const modelsInSeries = useMemo(
     () => activeModels.filter((item) => item.series === effectiveSeries),
@@ -486,11 +511,17 @@ export function Studio() {
           task_id: result.taskId,
           status: result.status,
           progress: result.progress,
+          shared_to_plaza: state.shareToPlaza,
         })
 
         setPage(1)
         await invalidateStudioData()
-        toast.success(t('Video generation task submitted'))
+        await queryClient.invalidateQueries({ queryKey: ['studio-plaza'] })
+        toast.success(
+          state.shareToPlaza
+            ? t('Video generation submitted and queued for Video Plaza')
+            : t('Video generation task submitted')
+        )
       } else {
         const imageReferences =
           state.imageMode === 'image_to_image' ? state.references : []
@@ -614,6 +645,27 @@ export function Studio() {
       await queryClient.invalidateQueries({ queryKey: ['studio-items'] })
     } catch (error) {
       handleServerError(error, t('Failed to update favorite status'))
+    }
+  }
+
+  const handleToggleShareToPlaza = async (item: StudioItem) => {
+    const nextShared = !item.shared_to_plaza
+    try {
+      const updated = await updateStudioItem(item.id, {
+        shared_to_plaza: nextShared,
+      })
+      if (previewItem?.id === item.id) {
+        setPreviewItem(updated)
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['studio-items'] }),
+        queryClient.invalidateQueries({ queryKey: ['studio-plaza'] }),
+      ])
+      toast.success(
+        nextShared ? t('Shared to Video Plaza') : t('Removed from Video Plaza')
+      )
+    } catch (error) {
+      handleServerError(error, t('Failed to update Video Plaza sharing'))
     }
   }
 
@@ -891,6 +943,7 @@ export function Studio() {
         onApplyInspiration={handleApplyInspiration}
         onPreview={setPreviewItem}
         onToggleFavorite={(item) => void handleToggleFavorite(item)}
+        onToggleShareToPlaza={(item) => void handleToggleShareToPlaza(item)}
         onReusePrompt={handleReusePrompt}
         onUseAsReference={(url, label) => void handleUseAsReference(url, label)}
         onMoveToGroup={(item, groupId) => void handleMoveToGroup(item, groupId)}
@@ -913,6 +966,7 @@ export function Studio() {
             kind,
             series: '',
             model: '',
+            shareToPlaza: kind === 'video' ? prev.shareToPlaza : false,
           }))
         }
         onVideoModeChange={(videoMode) =>
@@ -946,6 +1000,9 @@ export function Studio() {
         onImageCountChange={(imageCount) =>
           setComposer((prev) => ({ ...prev, imageCount }))
         }
+        onShareToPlazaChange={(shareToPlaza) =>
+          setComposer((prev) => ({ ...prev, shareToPlaza }))
+        }
         onAddReferences={handleAddReferences}
         onRemoveReference={handleRemoveReference}
         onRandomInspiration={handleRandomInspiration}
@@ -975,6 +1032,7 @@ export function Studio() {
           if (!open) setPreviewItem(null)
         }}
         onToggleFavorite={(item) => void handleToggleFavorite(item)}
+        onToggleShareToPlaza={(item) => void handleToggleShareToPlaza(item)}
         onReusePrompt={handleReusePrompt}
         onUseAsReference={(url, label) => void handleUseAsReference(url, label)}
       />
