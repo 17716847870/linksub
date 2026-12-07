@@ -334,6 +334,14 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 	return errors.New(message)
 }
 
+type fetchModelsStatusError struct {
+	StatusCode int
+}
+
+func (e *fetchModelsStatusError) Error() string {
+	return fmt.Sprintf("status code: %d", e.StatusCode)
+}
+
 func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
 	request, err := http.NewRequest(method, requestURL, nil)
 	if err != nil {
@@ -358,18 +366,53 @@ func getFetchModelsResponseBody(method string, requestURL string, channel *model
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("status code: %d", response.StatusCode)
+		return nil, &fetchModelsStatusError{StatusCode: response.StatusCode}
 	}
 	return io.ReadAll(response.Body)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
-		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
+		pluginKey := strings.TrimSpace(channel.GetSetting().TaskPluginKey)
+		plugin, ok := jsplugin.DefaultRegistry.Get(pluginKey)
 		if !ok {
-			return nil, fmt.Errorf("task plugin %q is not registered", channel.GetSetting().TaskPluginKey)
+			return nil, fmt.Errorf("task plugin %q is not registered", pluginKey)
 		}
-		return normalizeModelNames(plugin.Meta.Models), nil
+		pluginModels := normalizeModelNames(plugin.Meta.Models)
+		baseURL := strings.TrimRight(strings.TrimSpace(channel.GetBaseURL()), "/")
+		if baseURL == "" {
+			baseURL = strings.TrimRight(strings.TrimSpace(plugin.Meta.BaseURL), "/")
+		}
+		key, _, apiErr := channel.GetNextEnabledKey()
+		if apiErr == nil {
+			key = strings.TrimSpace(key)
+		}
+		if baseURL == "" || key == "" {
+			return pluginModels, nil
+		}
+		url := fmt.Sprintf("%s/v1/models", baseURL)
+		headers, err := buildFetchModelsHeaders(channel, key)
+		if err != nil {
+			return nil, sanitizeFetchModelsError(err, key)
+		}
+		body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+		if err != nil {
+			var statusErr *fetchModelsStatusError
+			if errors.As(err, &statusErr) &&
+				(statusErr.StatusCode == http.StatusNotFound || statusErr.StatusCode == http.StatusMethodNotAllowed || statusErr.StatusCode == http.StatusNotImplemented) &&
+				len(pluginModels) > 0 {
+				return pluginModels, nil
+			}
+			return nil, sanitizeAdvancedCustomRequestError(err, key, url)
+		}
+		ids, err := parseOpenAIModelIDs(body)
+		if err != nil {
+			if len(pluginModels) > 0 {
+				return pluginModels, nil
+			}
+			return nil, err
+		}
+		return ids, nil
 	}
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {

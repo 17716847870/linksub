@@ -196,7 +196,16 @@ func GetPluginBillingExprCopy() map[string]string {
 }
 
 func GetPluginBillingExpr(pluginKey, model string) (string, bool) {
-	expression, ok := billingSetting.PluginBillingExpr[PluginBillingExprKey(pluginKey, model)]
+	key := PluginBillingExprKey(pluginKey, model)
+	if expression, ok := billingSetting.PluginBillingExpr[key]; ok {
+		return expression, true
+	}
+	expression, ok := builtinPluginBillingExpr[key]
+	return expression, ok
+}
+
+func GetBuiltinPluginBillingExpr(pluginKey, model string) (string, bool) {
+	expression, ok := builtinPluginBillingExpr[PluginBillingExprKey(pluginKey, model)]
 	return expression, ok
 }
 

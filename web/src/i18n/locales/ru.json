@@ -1,4 +1,8 @@
 {
+  "Billing method": "Способ тарификации",
+  "Combined": "Комбинированный",
+  "Per {{unit}}": "За {{unit}}",
+  "Per second": "Посекундно",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -7830,5 +7834,6 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
     "Zoom": "Zoom"
-  }
+  },
+  "Using built-in plugin default pricing": "Используется встроенный тариф плагина по умолчанию"
 }

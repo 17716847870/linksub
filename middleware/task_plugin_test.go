@@ -2672,3 +2672,67 @@ func TestNativeRouteCredentialRewritesOnlyTheVendorsOwnForm(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareTaskPluginEndpointAcceptsChannelBoundCustomModel(t *testing.T) {
+	setupTaskPluginRouteDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+
+	source := `export const meta = {
+		apiVersion: 1,
+		key: "channel-bound-video",
+		name: "Channel Bound Video",
+		version: "1.0.0",
+		author: { name: "Test" },
+		models: ["declared-video"],
+		fetchMode: "per_task",
+		usageSchema: { video_count: { type: "number", unit: "count", description: { en: "Video unit price" } } },
+		protocols: ["openai_video"],
+	};
+	export function buildSubmitRequest() { return { url: "https://example.test/v1/videos", method: "POST" }; }
+	export function parseSubmitResponse() { return { taskId: "t1" }; }
+	export function buildQueryRequest() { return { url: "https://example.test/v1/videos/t1", method: "GET" }; }
+	export function parseTaskResult() { return { status: "SUCCESS" }; }
+	export function listArtifacts() { return [{ key: "video", type: "video", mimeType: "video/mp4" }]; }
+	export function buildContentRequest() { return { url: "https://example.test/v1/videos/t1/content", method: "GET" }; }
+	export const protocols = {
+		openai_video: {
+			decodeRequest: (ctx) => ({ kind: "submit", model: ctx.model, action: "text_to_video", requestBody: { model: ctx.model, prompt: ctx.body.value.prompt } }),
+			render: () => ({ object: "video" }),
+		},
+	};`
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("channel-bound-video") })
+
+	settingJSON := `{"task_plugin_key":"channel-bound-video"}`
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Type:    constant.ChannelTypeTaskPlugin,
+		Status:  common.ChannelStatusEnabled,
+		Key:     "key",
+		Models:  "declared-video,custom-video-x",
+		Setting: &settingJSON,
+	}).Error)
+	model.InitChannelCache()
+	t.Cleanup(model.InitChannelCache)
+
+	router := gin.New()
+	var gotModel, gotPlugin string
+	var gotMapped string
+	router.POST("/v1/videos", PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
+		pinned := c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint)
+		gotModel = pinned.Model
+		gotMapped = pinned.MappedModel
+		gotPlugin = pinned.Plugin.Meta.Key
+		c.Status(http.StatusAccepted)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/videos", bytes.NewBufferString(`{"model":"CUSTOM-VIDEO-X","prompt":"sunset"}`))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusAccepted, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "custom-video-x", gotModel)
+	assert.Empty(t, gotMapped)
+	assert.Equal(t, "channel-bound-video", gotPlugin)
+}

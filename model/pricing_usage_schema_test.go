@@ -458,3 +458,72 @@ func TestModelPricingSnapshotListsUsedBuiltinPrices(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelBoundTaskPluginModelsExposeUsageSchemaAndValidatePricing(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+
+	source := `export const meta = {
+		apiVersion: 1,
+		key: "generic-video-probe",
+		name: "Generic Video Probe",
+		version: "1.0.0",
+		author: { name: "Test" },
+		models: ["seed-video"],
+		fetchMode: "per_task",
+		usageSchema: {
+			seconds: { type: "number", unit: "second", description: { en: "Video duration unit price" } },
+			video_count: { type: "number", unit: "count", description: { en: "Video generation unit price" } },
+		},
+		protocols: ["openai_video"],
+	};
+	export function buildSubmitRequest() { return { url: "https://example.test/v1/videos", method: "POST" }; }
+	export function parseSubmitResponse() { return { taskId: "t1" }; }
+	export function buildQueryRequest() { return { url: "https://example.test/v1/videos/t1", method: "GET" }; }
+	export function parseTaskResult() { return { status: "SUCCESS" }; }
+	export function listArtifacts() { return [{ key: "video", type: "video", mimeType: "video/mp4" }]; }
+	export function buildContentRequest() { return { url: "https://example.test/v1/videos/t1/content", method: "GET" }; }
+	export function extractUsage() { return { seconds: 6, video_count: 1 }; }
+	export const protocols = {
+		openai_video: {
+			decodeRequest: (ctx) => ({ kind: "submit", model: ctx.model, action: "text_to_video", requestBody: { model: ctx.model, prompt: "hi" } }),
+			render: () => ({ object: "video" }),
+		},
+	};`
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("generic-video-probe") })
+
+	settingJSON := `{"task_plugin_key":"generic-video-probe"}`
+	require.NoError(t, DB.Create(&Channel{
+		Id: 960, Type: constant.ChannelTypeTaskPlugin, Key: "key-960", Status: common.ChannelStatusEnabled,
+		Name: "channel-960", Models: "seed-video,custom-video-x", Setting: &settingJSON,
+	}).Error)
+	insertPricingEndpointAbility(t, 960, "custom-video-x")
+	InitChannelCache()
+	t.Cleanup(InitChannelCache)
+
+	generation := jsplugin.DefaultRegistry.Generation()
+	canonical, bound := ResolveTaskChannelPlugins(generation, "CUSTOM-VIDEO-X")
+	assert.Equal(t, "custom-video-x", canonical)
+	require.Len(t, bound, 1)
+	assert.Equal(t, "generic-video-probe", bound[0].Meta.Key)
+
+	snapshot, err := GetModelPricingSnapshot([]string{"custom-video-x"})
+	require.NoError(t, err)
+	require.Len(t, snapshot.Entries, 1)
+	entry := snapshot.Entries[0]
+	assert.Contains(t, entry.UsageSchema, "video_count")
+	assert.Contains(t, entry.UsageSchema, "seconds")
+	require.Len(t, entry.PluginVariants, 1)
+	assert.Equal(t, "generic-video-probe", entry.PluginVariants[0].PluginKey)
+	assert.False(t, entry.PluginVariants[0].Stale)
+
+	require.NoError(t, ValidateModelPricing("custom-video-x", PricingValues{
+		"billing_setting.billing_mode": billing_setting.BillingModeTieredExpr,
+		"billing_setting.billing_expr": `tier("base", u("video_count") * 0.1)`,
+		billing_setting.PluginBillingExprOption: map[string]any{
+			"generic-video-probe": `tier("base", u("seconds") * 0.05)`,
+		},
+	}))
+}

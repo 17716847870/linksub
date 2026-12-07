@@ -50,6 +50,7 @@ type ModelPricingPluginVariant struct {
 	Configured    string                               `json:"configured"`
 	Effective     string                               `json:"effective"`
 	Compatible    bool                                 `json:"compatible"`
+	Builtin       bool                                 `json:"builtin,omitempty"`
 	Stale         bool                                 `json:"stale,omitempty"`
 }
 
@@ -336,14 +337,16 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 			ModelPricingDescription: ModelPricingDescription{Effective: effectiveModelPricing(values, name)}}
 		entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
 		entry.BillingDetails = ResolveLegacyBillingDetails(name, entry.Effective, configured)
+		plugins := TaskPluginsForModel(generation, name)
 		if plugin, ok := generation.GetByModel(name); ok {
 			entry.UsageSchema, _ = plugin.Meta.UsageForModel(name)
+		} else if len(plugins) > 0 {
+			entry.UsageSchema, _ = plugins[0].Meta.UsageForModel(name)
 		} else if target, ok := ResolveTaskModelAlias(generation, name); ok {
 			if plugin, ok := generation.Get(target.PluginKey); ok {
 				entry.UsageSchema, _ = plugin.Meta.UsageForModel(target.Declared)
 			}
 		}
-		plugins := generation.PluginsByModel(name)
 		configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
 		if len(plugins) > 0 || len(configuredVariants) > 0 {
 			keys := make(map[string]bool, len(plugins)+len(configuredVariants))
@@ -357,7 +360,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				configuredValue, overridden := configuredVariants[key]
 				configuredExpr, _ := configuredValue.(string)
 				plugin, exists := generation.Get(key)
-				if !exists || !slices.Contains(plugin.Meta.Models, name) {
+				if !exists || !slices.Contains(plugins, plugin) {
 					variant := ModelPricingPluginVariant{
 						PluginKey: key, PluginName: key, Configured: configuredExpr,
 						UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
@@ -373,13 +376,19 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 					schema = map[string]jsplugin.UsageFieldSchema{}
 				}
 				expression := configuredExpr
-				if !overridden && entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
-					expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
+				builtinDefault := false
+				if !overridden {
+					if builtinExpr, ok := billing_setting.GetBuiltinPluginBillingExpr(plugin.Meta.Key, name); ok {
+						expression = builtinExpr
+						builtinDefault = true
+					} else if entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
+						expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
+					}
 				}
 				entry.PluginVariants = append(entry.PluginVariants, ModelPricingPluginVariant{
 					PluginKey: plugin.Meta.Key, PluginName: plugin.Meta.Name, Icon: plugin.Meta.Icon,
 					UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
-					Compatible: billing_setting.TaskExprCompatible(expression, schema),
+					Compatible: billing_setting.TaskExprCompatible(expression, schema), Builtin: builtinDefault,
 				})
 			}
 		}
@@ -436,14 +445,24 @@ type ModelPricingIssue struct {
 func GetModelPricingIssues(pluginKey string) ([]ModelPricingIssue, error) {
 	generation := jsplugin.DefaultRegistry.Generation()
 	served := make(map[string]bool)
+	names := make(map[string]bool)
 	for _, name := range GetEnabledModels() {
 		if declared, ok := generation.CanonicalModel(name); ok {
 			served[declared] = true
 		} else if target, ok := ResolveTaskModelAlias(generation, name); ok && target.Declared != "" {
 			served[target.Declared] = true
 		}
+		if canonical, bound := ResolveTaskChannelPlugins(generation, name); len(bound) > 0 {
+			modelName := name
+			if canonical != "" {
+				modelName = canonical
+			}
+			served[modelName] = true
+			if pluginKey == "" || slices.ContainsFunc(bound, func(plugin *jsplugin.LoadedPlugin) bool { return plugin.Meta.Key == pluginKey }) {
+				names[modelName] = true
+			}
+		}
 	}
-	names := make(map[string]bool)
 	for _, plugin := range generation.Plugins() {
 		if pluginKey == "" || plugin.Meta.Key == pluginKey {
 			for _, name := range plugin.Meta.Models {
@@ -555,6 +574,7 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 		return errors.New("model name is required")
 	}
 	generation := jsplugin.DefaultRegistry.Generation()
+	pluginsForModel := TaskPluginsForModel(generation, name)
 	previousVariants, _ := previous[billing_setting.PluginBillingExprOption].(map[string]any)
 	variants := map[string]any{}
 	if value, exists := values[billing_setting.PluginBillingExprOption]; exists {
@@ -569,12 +589,12 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 				return fmt.Errorf("model %s: plugin %s: billing expression is required", name, key)
 			}
 			plugin, exists := generation.Get(key)
-			declared := exists && slices.Contains(plugin.Meta.Models, name)
+			declared := exists && slices.Contains(pluginsForModel, plugin)
 			// An unchanged override stays saveable after its plugin disappears or
 			// stops declaring the model. A sole provider also keeps it after
 			// narrowing its usage profile; relay checks shared models against
 			// each profile, so their prices must follow it.
-			if previousVariants[key] == expression && (!declared || !generation.SharedModel(name)) {
+			if previousVariants[key] == expression && (!declared || len(pluginsForModel) < 2) {
 				continue
 			}
 			if !declared {
@@ -632,11 +652,11 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 			// shared models against each profile, so their prices must follow it.
 			unchanged := previous[key] == expression
 			var err error
-			if plugins := generation.PluginsByModel(name); len(plugins) > 0 {
-				for _, plugin := range plugins {
+			if len(pluginsForModel) > 0 {
+				for _, plugin := range pluginsForModel {
 					_, overridden := variants[plugin.Meta.Key]
 					_, wasOverridden := previousVariants[plugin.Meta.Key]
-					if overridden || (unchanged && !wasOverridden && len(plugins) == 1) {
+					if overridden || (unchanged && !wasOverridden && len(pluginsForModel) == 1) {
 						continue
 					}
 					schema, _ := plugin.Meta.UsageForModel(name)

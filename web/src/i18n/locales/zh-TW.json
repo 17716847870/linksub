@@ -1,4 +1,8 @@
 {
+  "Billing method": "計費方式",
+  "Combined": "組合計費",
+  "Per {{unit}}": "按{{unit}}計費",
+  "Per second": "按秒計費",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -7830,5 +7834,6 @@
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
     "Zoom": "縮放"
-  }
+  },
+  "Using built-in plugin default pricing": "使用外掛內建預設定價"
 }

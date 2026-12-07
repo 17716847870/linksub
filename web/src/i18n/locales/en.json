@@ -1,4 +1,8 @@
 {
+  "Billing method": "Billing method",
+  "Combined": "Combined",
+  "Per {{unit}}": "Per {{unit}}",
+  "Per second": "Per second",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -7830,5 +7834,6 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
     "Zoom": "Zoom"
-  }
+  },
+  "Using built-in plugin default pricing": "Using built-in plugin default pricing"
 }

@@ -561,3 +561,78 @@ it.each([
     })
   }
 )
+
+it('displays built-in plugin default pricing and lets administrators switch between per-video and per-second visually', async () => {
+  const builtinExpr = 'tier("base", u("video_count") * 0.1)'
+  const usageSchema = {
+    seconds: {
+      type: 'number' as const,
+      unit: 'second' as const,
+      description: { en: 'Video duration unit price' },
+    },
+    video_count: {
+      type: 'number' as const,
+      unit: 'count' as const,
+      unitLabel: { en: 'video' },
+      description: { en: 'Video generation unit price' },
+    },
+  }
+  const { ref } = renderEditor(
+    {
+      name: 'muse-video',
+      billingMode: 'per-request',
+      price: '0.25',
+    },
+    [
+      {
+        plugin_key: 'openai-video',
+        plugin_name: 'OpenAI Video',
+        usage_schema: usageSchema,
+        configured: '',
+        effective: builtinExpr,
+        compatible: true,
+        builtin: true,
+      },
+    ]
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('tab', { name: 'OpenAI Video' }))
+  const panel = screen.getByRole('tabpanel', { name: 'OpenAI Video' })
+  expect(
+    within(panel).getByText('Using built-in plugin default pricing')
+  ).toBeVisible()
+  expect(
+    within(panel).getByText('Video generation unit price: $0.1/video')
+  ).toBeVisible()
+
+  await user.click(
+    within(panel).getByRole('switch', {
+      name: 'Set separately for this provider',
+    })
+  )
+  expect(within(panel).getByRole('tab', { name: 'Per video' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  expect(
+    within(panel).getByRole('textbox', { name: 'video_count' })
+  ).toHaveValue('0.1')
+  expect(
+    within(panel).queryByRole('textbox', { name: 'seconds' })
+  ).not.toBeInTheDocument()
+
+  await user.click(within(panel).getByRole('tab', { name: 'Per second' }))
+  const secondsInput = within(panel).getByRole('textbox', { name: 'seconds' })
+  expect(
+    within(panel).queryByRole('textbox', { name: 'video_count' })
+  ).not.toBeInTheDocument()
+  await user.clear(secondsInput)
+  await user.type(secondsInput, '0.05')
+
+  expect(await ref.current?.commitDraft()).toMatchObject({
+    pluginBillingExpr: {
+      'openai-video':
+        'tier("base", u("seconds") * 0.05 + u("video_count") * 0)',
+    },
+  })
+})

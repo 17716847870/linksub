@@ -1,4 +1,8 @@
 {
+  "Billing method": "Phương thức tính phí",
+  "Combined": "Kết hợp",
+  "Per {{unit}}": "Theo {{unit}}",
+  "Per second": "Theo giây",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -7830,5 +7834,6 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
     "Zoom": "Zoom"
-  }
+  },
+  "Using built-in plugin default pricing": "Đang dùng giá mặc định tích hợp sẵn của plugin"
 }

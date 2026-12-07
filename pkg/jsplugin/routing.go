@@ -235,10 +235,11 @@ type SkippedRoute struct {
 }
 
 type ProtocolBinding struct {
-	Plugin    *LoadedPlugin
-	Protocol  string
-	Operation HostProtocolOperation
-	Model     string
+	Plugin       *LoadedPlugin
+	Protocol     string
+	Operation    HostProtocolOperation
+	Model        string
+	ChannelBound bool
 }
 
 const (
@@ -601,6 +602,47 @@ func (g *RoutingGeneration) LookupEndpointCandidates(method, path, model string)
 	}
 	bindings := g.protocolIndex[endpointIndexKey(normalizedMethod, path, model)]
 	return append([]ProtocolBinding(nil), bindings...)
+}
+
+// LookupPluginEndpoint returns the host protocol binding for pluginKey on
+// (method, path) when that plugin claims the protocol without restricting it to
+// a subset of models. Used for models bound directly to a Task Plugin channel.
+func (g *RoutingGeneration) LookupPluginEndpoint(method, path, pluginKey, modelName string) (ProtocolBinding, bool) {
+	if g == nil || pluginKey == "" {
+		return ProtocolBinding{}, false
+	}
+	plugin, ok := g.byKey[pluginKey]
+	if !ok || plugin == nil {
+		return ProtocolBinding{}, false
+	}
+	normalizedMethod, err := normalizeRouteMethod(method)
+	if err != nil {
+		return ProtocolBinding{}, false
+	}
+	for _, claim := range plugin.Meta.Protocols {
+		if len(claim.Models) > 0 {
+			continue
+		}
+		definition, known := HostProtocol(claim.Name)
+		if !known {
+			continue
+		}
+		for _, operation := range definition.Operations {
+			if operation.ModelField == "" || operation.Path != path {
+				continue
+			}
+			if slices.Contains(operation.Methods, normalizedMethod) {
+				return ProtocolBinding{
+					Plugin:       plugin,
+					Protocol:     claim.Name,
+					Operation:    operation,
+					Model:        modelName,
+					ChannelBound: true,
+				}, true
+			}
+		}
+	}
+	return ProtocolBinding{}, false
 }
 
 func (g *RoutingGeneration) Plugins() []*LoadedPlugin {

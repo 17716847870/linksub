@@ -29,16 +29,27 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { ModelPricingPluginVariant } from '@/features/model-pricing/api'
-import type { PricingCurrency } from '@/features/model-pricing/currency'
+import {
+  formatPricingAmount,
+  type PricingCurrency,
+} from '@/features/model-pricing/currency'
 import {
   combineBillingExpr,
   splitBillingExprAndRequestRules,
 } from '@/features/pricing/lib/billing-expr'
+import { getTaskUsagePriceUnitLabelKey } from '@/features/pricing/lib/dynamic-price'
 import { taskExpressionCompatible } from '@/features/pricing/lib/plugin-pricing'
 import {
   createDefaultTaskVisualConfig,
   generateTaskExprFromConfig,
+  getTaskEnumFields,
+  getTaskNumberFields,
+  tryParseTaskMatrixConfig,
 } from '@/features/pricing/lib/task-expr'
+import {
+  taskPriceLabel,
+  taskUsageUnitLabel,
+} from '@/features/pricing/lib/task-price-display'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 
 import { SettingsSwitchField } from '../components/settings-form-layout'
@@ -57,7 +68,7 @@ type TaskPluginPricingEditorProps = {
 }
 
 export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const id = useId()
   const [selected, setSelected] = useState('__model__')
   const usesExpression = props.modelBillingMode !== 'ratio'
@@ -65,7 +76,8 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
     if (
       variant.stale ||
       !usesExpression ||
-      Object.hasOwn(props.expressions, variant.plugin_key)
+      Object.hasOwn(props.expressions, variant.plugin_key) ||
+      (variant.builtin && Boolean(variant.effective) && variant.compatible)
     ) {
       return false
     }
@@ -204,16 +216,24 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
             </TabsContent>
           )
         }
-        const expression = separate
-          ? props.expressions[key]
-          : props.modelExpression
+        const hasBuiltinDefault = Boolean(variant.builtin && variant.effective)
+        let expression = props.modelExpression
+        if (separate) {
+          expression = props.expressions[key]
+        } else if (hasBuiltinDefault) {
+          expression = variant.effective
+        }
         const split = splitBillingExprAndRequestRules(expression)
         let compatible = taskExpressionCompatible(
           expression,
           variant.usage_schema
         )
-        if (!separate && !usesExpression) compatible = true
-        else if (compatible === undefined && expression === variant.effective) {
+        if (!separate && !usesExpression && !hasBuiltinDefault) {
+          compatible = true
+        } else if (
+          compatible === undefined &&
+          expression === variant.effective
+        ) {
           compatible = variant.compatible
         }
         let modelCompatible = taskExpressionCompatible(
@@ -226,13 +246,64 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
         ) {
           modelCompatible = variant.compatible
         }
-        let inheritDescription = t('Use model-level expression')
-        if (!usesExpression) inheritDescription = t('Use model-level pricing')
-        let description = !separate ? inheritDescription : undefined
-        if (props.ordinaryPricing && usesExpression) {
+        let description: string | undefined
+        if (!separate) {
+          if (hasBuiltinDefault) {
+            description = t('Using built-in plugin default pricing')
+          } else if (usesExpression) {
+            description = t('Use model-level expression')
+          } else {
+            description = t('Use model-level pricing')
+          }
+        }
+        if (
+          props.ordinaryPricing &&
+          usesExpression &&
+          (!hasBuiltinDefault || separate)
+        ) {
           description = t(
             'Plugin expressions are independent from ordinary OpenAI pricing.'
           )
+        }
+        let summaryParts: string[] = []
+        if (
+          !separate &&
+          (usesExpression || hasBuiltinDefault) &&
+          getTaskEnumFields(variant.usage_schema).length === 0
+        ) {
+          const parsedMatrix = tryParseTaskMatrixConfig(
+            split.billingExpr,
+            variant.usage_schema
+          )
+          const firstRow = parsedMatrix?.rows[0]
+          if (firstRow) {
+            const parts: string[] = []
+            for (const [field, definition] of getTaskNumberFields(
+              variant.usage_schema
+            )) {
+              const unitPrice = firstRow.unitPrices[field] ?? 0
+              if (unitPrice <= 0) continue
+              const label = taskPriceLabel(
+                definition.description,
+                field,
+                i18n.language
+              )
+              const unit = taskUsageUnitLabel(
+                definition,
+                i18n.language,
+                t(getTaskUsagePriceUnitLabelKey(definition.unit))
+              )
+              parts.push(
+                `${label}: ${formatPricingAmount(unitPrice, props.currency)}/${unit}`
+              )
+            }
+            if (firstRow.constant > 0) {
+              parts.push(
+                `${t('Additional charge')}: ${formatPricingAmount(firstRow.constant, props.currency)}/${t('request')}`
+              )
+            }
+            summaryParts = parts
+          }
         }
         return (
           <TabsContent key={key} value={key} keepMounted className='space-y-3'>
@@ -251,13 +322,16 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
                     delete next[key]
                     return next
                   }
-                  next[key] =
-                    usesExpression && modelCompatible
-                      ? props.modelExpression
-                      : generateTaskExprFromConfig(
-                          createDefaultTaskVisualConfig(variant.usage_schema),
-                          variant.usage_schema
-                        )
+                  if (hasBuiltinDefault) {
+                    next[key] = variant.effective
+                  } else if (usesExpression && modelCompatible) {
+                    next[key] = props.modelExpression
+                  } else {
+                    next[key] = generateTaskExprFromConfig(
+                      createDefaultTaskVisualConfig(variant.usage_schema),
+                      variant.usage_schema
+                    )
+                  }
                   return next
                 })
               }
@@ -305,10 +379,19 @@ export function TaskPluginPricingEditor(props: TaskPluginPricingEditorProps) {
                 }
               />
             ) : (
-              usesExpression && (
-                <code className='bg-muted/30 block max-h-40 overflow-auto rounded-md border p-3 text-xs break-all whitespace-pre-wrap'>
-                  {expression}
-                </code>
+              (usesExpression || hasBuiltinDefault) && (
+                <div className='bg-muted/30 space-y-2 rounded-md border p-3'>
+                  {summaryParts.length > 0 && (
+                    <div className='flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium'>
+                      {summaryParts.map((part) => (
+                        <span key={part}>{part}</span>
+                      ))}
+                    </div>
+                  )}
+                  <code className='text-muted-foreground block max-h-40 overflow-auto text-xs break-all whitespace-pre-wrap'>
+                    {expression}
+                  </code>
+                </div>
               )
             )}
           </TabsContent>

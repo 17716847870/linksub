@@ -63,6 +63,7 @@ export type ModelPricingPluginVariant = {
   configured: string
   effective: string
   compatible: boolean
+  builtin?: boolean
   stale?: boolean
 }
 

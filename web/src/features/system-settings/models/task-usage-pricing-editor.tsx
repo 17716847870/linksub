@@ -35,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import {
   formatPricingAmount,
@@ -89,6 +90,25 @@ type TaskUsagePricingEditorProps = {
 }
 
 type EditorMode = 'visual' | 'raw'
+type SimpleBillingBasis = 'count' | 'second' | 'combined'
+
+function detectSimpleBillingBasis(
+  row: TaskMatrixRow | undefined,
+  countField: string,
+  secondField: string
+): SimpleBillingBasis {
+  if (!row) return 'count'
+  const countPrice = row.unitPrices[countField] ?? 0
+  const secondPrice = row.unitPrices[secondField] ?? 0
+  const constantPrice = row.constant ?? 0
+  if (secondPrice > 0 && countPrice === 0 && constantPrice === 0) {
+    return 'second'
+  }
+  if (secondPrice === 0 && constantPrice === 0) {
+    return 'count'
+  }
+  return 'combined'
+}
 
 type TaskBillingPreviewProps = {
   currency?: PricingCurrency
@@ -314,6 +334,25 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
   })
   const enumFields = getTaskEnumFields(props.usageSchema)
   const numberFields = getTaskNumberFields(props.usageSchema)
+  const countFieldEntry =
+    enumFields.length === 0 && numberFields.length === 2
+      ? numberFields.find(([, definition]) => definition.unit === 'count')
+      : undefined
+  const secondFieldEntry =
+    enumFields.length === 0 && numberFields.length === 2
+      ? numberFields.find(([, definition]) => definition.unit === 'second')
+      : undefined
+  const supportsBillingBasisSwitch = Boolean(
+    countFieldEntry && secondFieldEntry
+  )
+  const [billingBasis, setBillingBasis] = useState<SimpleBillingBasis>(() => {
+    if (!countFieldEntry || !secondFieldEntry) return 'combined'
+    return detectSimpleBillingBasis(
+      matrixRows[0],
+      countFieldEntry[0],
+      secondFieldEntry[0]
+    )
+  })
   const combinations = getTaskEnumCombinations(props.usageSchema)
   const visualTiers = taskMatrixToTiers({ rows: matrixRows }, props.usageSchema)
 
@@ -400,6 +439,15 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
       rawMatrix ?? createDefaultTaskMatrixConfig(props.usageSchema)
     ).rows
     setMatrixRows(nextRows)
+    if (countFieldEntry && secondFieldEntry) {
+      setBillingBasis(
+        detectSimpleBillingBasis(
+          nextRows[0],
+          countFieldEntry[0],
+          secondFieldEntry[0]
+        )
+      )
+    }
     props.onBillingExprChange(
       generateTaskExprFromConfig(
         { tiers: taskMatrixToTiers({ rows: nextRows }, props.usageSchema) },
@@ -409,6 +457,48 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
     props.onRequestRuleExprChange(rawMatrix ? rawSplit.requestRuleExpr : '')
     setConfirmVisualSwitch(false)
     setEditorMode('visual')
+  }
+
+  const handleBillingBasisChange = (nextBasis: SimpleBillingBasis) => {
+    if (!countFieldEntry || !secondFieldEntry || nextBasis === billingBasis) {
+      return
+    }
+    const countField = countFieldEntry[0]
+    const secondField = secondFieldEntry[0]
+    setBillingBasis(nextBasis)
+    if (nextBasis === 'count') {
+      handleRowChange(0, {
+        ...matrixRows[0],
+        constant: 0,
+        unitPrices: {
+          ...matrixRows[0].unitPrices,
+          [secondField]: 0,
+        },
+      })
+      return
+    }
+    if (nextBasis === 'second') {
+      handleRowChange(0, {
+        ...matrixRows[0],
+        constant: 0,
+        unitPrices: {
+          ...matrixRows[0].unitPrices,
+          [countField]: 0,
+        },
+      })
+    }
+  }
+
+  let visibleNumberFields = numberFields
+  let showAdditionalCharge = true
+  if (supportsBillingBasisSwitch && countFieldEntry && secondFieldEntry) {
+    if (billingBasis === 'count') {
+      visibleNumberFields = [countFieldEntry]
+      showAdditionalCharge = false
+    } else if (billingBasis === 'second') {
+      visibleNumberFields = [secondFieldEntry]
+      showAdditionalCharge = false
+    }
   }
 
   const handlePreviewSampleChange = (field: string, value: number | string) => {
@@ -511,12 +601,45 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
                   </Alert>
                 ) : null}
                 <div className='flex flex-col gap-4'>
+                  {supportsBillingBasisSwitch && countFieldEntry && (
+                    <Field className='gap-1.5'>
+                      <FieldLabel>{t('Billing method')}</FieldLabel>
+                      <Tabs
+                        value={billingBasis}
+                        onValueChange={(value) =>
+                          handleBillingBasisChange(value as SimpleBillingBasis)
+                        }
+                      >
+                        <TabsList aria-label={t('Billing method')}>
+                          <TabsTrigger value='count'>
+                            {t('Per {{unit}}', {
+                              unit: taskUsageUnitLabel(
+                                countFieldEntry[1],
+                                i18n.language,
+                                t(
+                                  getTaskUsagePriceUnitLabelKey(
+                                    countFieldEntry[1].unit
+                                  )
+                                )
+                              ),
+                            })}
+                          </TabsTrigger>
+                          <TabsTrigger value='second'>
+                            {t('Per second')}
+                          </TabsTrigger>
+                          <TabsTrigger value='combined'>
+                            {t('Combined')}
+                          </TabsTrigger>
+                        </TabsList>
+                      </Tabs>
+                    </Field>
+                  )}
                   <div className='flex flex-col gap-2'>
                     <Label className='text-xs font-medium'>
                       {t('Usage prices')}
                     </Label>
                     <div className='grid gap-3 sm:grid-cols-2'>
-                      {numberFields.map(([field, definition]) => {
+                      {visibleNumberFields.map(([field, definition]) => {
                         const description = taskPriceLabel(
                           definition.description,
                           field,
@@ -572,38 +695,40 @@ export const TaskUsagePricingEditor = memo(function TaskUsagePricingEditor(
                           </Field>
                         )
                       })}
-                      <Field className='gap-1.5'>
-                        <FieldLabel>{t('Additional charge')}</FieldLabel>
-                        <div className='flex items-center gap-2'>
-                          <PricingAmountInput
-                            currency={props.currency}
-                            aria-label={t('Additional charge')}
-                            min={0}
-                            step={0.000001}
-                            value={matrixRows[0].constant}
-                            onFocus={(event) => {
-                              if (Number(event.currentTarget.value) === 0) {
-                                event.currentTarget.select()
-                              }
-                            }}
-                            onChange={(usd) => {
-                              const value = Number(usd)
-                              handleRowChange(0, {
-                                ...matrixRows[0],
-                                constant:
-                                  Number.isFinite(value) && value >= 0
-                                    ? value
-                                    : 0,
-                              })
-                            }}
-                            className='font-mono'
-                          />
-                          <span className='text-muted-foreground shrink-0 text-xs'>
-                            {(props.currency ?? USD_PRICING_CURRENCY).symbol}/
-                            {t('request')}
-                          </span>
-                        </div>
-                      </Field>
+                      {showAdditionalCharge && (
+                        <Field className='gap-1.5'>
+                          <FieldLabel>{t('Additional charge')}</FieldLabel>
+                          <div className='flex items-center gap-2'>
+                            <PricingAmountInput
+                              currency={props.currency}
+                              aria-label={t('Additional charge')}
+                              min={0}
+                              step={0.000001}
+                              value={matrixRows[0].constant}
+                              onFocus={(event) => {
+                                if (Number(event.currentTarget.value) === 0) {
+                                  event.currentTarget.select()
+                                }
+                              }}
+                              onChange={(usd) => {
+                                const value = Number(usd)
+                                handleRowChange(0, {
+                                  ...matrixRows[0],
+                                  constant:
+                                    Number.isFinite(value) && value >= 0
+                                      ? value
+                                      : 0,
+                                })
+                              }}
+                              className='font-mono'
+                            />
+                            <span className='text-muted-foreground shrink-0 text-xs'>
+                              {(props.currency ?? USD_PRICING_CURRENCY).symbol}/
+                              {t('request')}
+                            </span>
+                          </div>
+                        </Field>
+                      )}
                     </div>
                   </div>
                 </div>

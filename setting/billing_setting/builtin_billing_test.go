@@ -210,3 +210,39 @@ func TestDeepSeekBuiltinBilling(t *testing.T) {
 		assert.Equal(t, 375, result.ActualQuotaAfterGroup, model)
 	}
 }
+
+func TestBuiltinPluginBillingPricesAndOverrides(t *testing.T) {
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+
+	*settings = billing_setting.BillingSetting{
+		BillingMode:       map[string]string{},
+		BillingExpr:       map[string]string{},
+		PluginBillingExpr: map[string]string{},
+	}
+
+	builtin, ok := billing_setting.GetBuiltinPluginBillingExpr("openai-video", "muse-video")
+	require.True(t, ok)
+	assert.Equal(t, `tier("base", u("video_count") * 0.1)`, builtin)
+
+	resolved, ok := billing_setting.ResolveTaskBillingExpr("openai-video", "muse-video", "muse-video")
+	require.True(t, ok)
+	assert.Equal(t, builtin, resolved)
+	assert.Empty(t, billing_setting.GetPluginBillingExprCopy(), "built-in defaults must not be persisted")
+
+	// Ordinary relay pricing on the same model stays untouched.
+	_, hasModelExpr := billing_setting.GetBillingExpr("muse-video")
+	assert.False(t, hasModelExpr)
+
+	// Custom models on the same plugin do not inherit muse-video's built-in price.
+	_, hasCustomExpr := billing_setting.ResolveTaskBillingExpr("openai-video", "custom-video-x", "custom-video-x")
+	assert.False(t, hasCustomExpr)
+
+	// Explicit administrator override takes precedence over the built-in default.
+	override := `tier("base", u("seconds") * 0.05)`
+	settings.PluginBillingExpr["openai-video::muse-video"] = override
+	resolved, ok = billing_setting.ResolveTaskBillingExpr("openai-video", "muse-video", "muse-video")
+	require.True(t, ok)
+	assert.Equal(t, override, resolved)
+}

@@ -1,4 +1,8 @@
 {
+  "Billing method": "課金方式",
+  "Combined": "組み合わせ課金",
+  "Per {{unit}}": "{{unit}}単位で課金",
+  "Per second": "秒単位で課金",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -7830,5 +7834,6 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
     "Zoom": "ズーム"
-  }
+  },
+  "Using built-in plugin default pricing": "プラグイン組み込みのデフォルト価格を使用中"
 }

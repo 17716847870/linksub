@@ -1,6 +1,5 @@
-const ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"];
-const RESOLUTIONS = ["480p", "720p", "1080p"];
-const DEFAULT_ASPECT_RATIO = "16:9";
+const ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"];
+const RESOLUTIONS = ["480p", "720p", "1080p", "2k", "4k"];
 const DEFAULT_DURATION = 6;
 const MIN_DURATION = 1;
 const MAX_DURATION = 60;
@@ -8,12 +7,12 @@ const MAX_REFERENCE_IMAGES = 9;
 
 export const meta = {
   apiVersion: 1,
-  key: "muse",
-  name: "Muse Video",
-  icon: "Meta.Color",
+  key: "openai-video",
+  name: "OpenAI Video",
+  icon: "OpenAI.Color",
   description: {
-    en: "Meta Muse video generation (text-to-video and image-to-video)",
-    zh: "Meta Muse 视频生成（文生视频、图生视频）",
+    en: "OpenAI-compatible video generation (text-to-video and image-to-video)",
+    zh: "OpenAI 兼容视频生成（文生视频、图生视频）",
   },
   version: "1.0.0",
   author: { name: "QuantumNous" },
@@ -26,7 +25,7 @@ export const meta = {
     seconds: {
       type: "number",
       unit: "second",
-      description: { en: "Video generation unit price", zh: "视频生成单价" },
+      description: { en: "Video duration unit price", zh: "视频时长单价" },
     },
     // Number of generated videos per request.
     video_count: {
@@ -35,25 +34,11 @@ export const meta = {
       unitLabel: { en: "video", zh: "个", "zh-TW": "個" },
       description: { en: "Video generation unit price", zh: "视频生成单价" },
     },
-    // Requested output video aspect ratio.
-    aspect_ratio: {
-      enum: ASPECT_RATIOS,
-      enumLabels: {
-        "16:9": { en: "16:9", zh: "16:9" },
-        "9:16": { en: "9:16", zh: "9:16" },
-        "1:1": { en: "1:1", zh: "1:1" },
-        "4:3": { en: "4:3", zh: "4:3" },
-        "3:4": { en: "3:4", zh: "3:4" },
-        "3:2": { en: "3:2", zh: "3:2" },
-        "2:3": { en: "2:3", zh: "2:3" },
-      },
-      description: { en: "Output video aspect ratio", zh: "输出视频宽高比" },
-    },
   },
   usageExamples: [
-    { label: "6s · 16:9", facts: { seconds: 6, video_count: 1, aspect_ratio: "16:9" } },
-    { label: "5s · 9:16", facts: { seconds: 5, video_count: 1, aspect_ratio: "9:16" } },
-    { label: "10s · 16:9", facts: { seconds: 10, video_count: 1, aspect_ratio: "16:9" } },
+    { label: "5s", facts: { seconds: 5, video_count: 1 } },
+    { label: "6s", facts: { seconds: 6, video_count: 1 } },
+    { label: "10s", facts: { seconds: 10, video_count: 1 } },
   ],
   protocols: [{ name: "openai_responses", supports: ["stream", "sync", "background"] }, "openai_video"],
 };
@@ -155,14 +140,11 @@ function videoRequest(req) {
   if (hasDuration || hasSeconds) body.duration = duration;
 
   const fromSize = source.size !== undefined && source.size !== null && source.size !== "" ? sizeOptions(source.size) : {};
-  let aspectRatio = DEFAULT_ASPECT_RATIO;
   if (source.aspect_ratio !== undefined && source.aspect_ratio !== null && source.aspect_ratio !== "") {
     const ratio = trimmed(source.aspect_ratio);
     if (!ASPECT_RATIOS.includes(ratio)) throw new Error("aspect_ratio must be one of " + ASPECT_RATIOS.join(", "));
-    aspectRatio = ratio;
     body.aspect_ratio = ratio;
   } else if (fromSize.aspect_ratio) {
-    aspectRatio = fromSize.aspect_ratio;
     body.aspect_ratio = fromSize.aspect_ratio;
   }
 
@@ -206,7 +188,6 @@ function videoRequest(req) {
   return {
     action: hasImage ? "image_to_video" : "text_to_video",
     duration: duration,
-    aspectRatio: aspectRatio,
     body: body,
   };
 }
@@ -297,26 +278,24 @@ export function parseSubmitResponse(ctx, resp) {
 
 export function extractUsage(ctx) {
   // Legacy per-call fixed pricing charges once per video; tiered expressions
-  // can bill by seconds, video_count, or aspect_ratio.
+  // can bill per video (video_count), per second (seconds), or combined.
   if (ctx.usagePurpose === "billing_ratios") return null;
   const request = videoRequest(ctx.requestBody || {});
   return {
     seconds: request.duration,
     video_count: 1,
-    aspect_ratio: request.aspectRatio,
   };
 }
 
 export function extractUsageOnComplete(_task, _taskResult, body) {
   const data = plainObject(body);
   if (!data) return null;
-  const facts = {};
   const video = plainObject(data.video) || {};
   const seconds = Number(data.seconds || data.duration || video.duration || 0);
-  if (Number.isFinite(seconds) && seconds > 0) facts.seconds = Math.min(seconds, MAX_DURATION);
-  const ratio = trimmed(data.aspect_ratio || video.aspect_ratio);
-  if (ASPECT_RATIOS.includes(ratio)) facts.aspect_ratio = ratio;
-  return Object.keys(facts).length ? facts : null;
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return { seconds: Math.min(seconds, MAX_DURATION) };
+  }
+  return null;
 }
 
 export function buildQueryRequest(ctx) {
@@ -368,8 +347,9 @@ export function buildContentRequest(ctx) {
   if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
   const root = baseRoot(ctx);
   const rawUrl = extractVideoURL(ctx.data);
-  // Some Muse gateways return 404 for HEAD /v1/videos/:id/content; the host
-  // VideoProxy uses GET response headers for client HEAD requests cleanly.
+  // Some OpenAI-compatible video gateways return 404 for HEAD
+  // /v1/videos/:id/content; the host VideoProxy uses GET response headers for
+  // client HEAD requests cleanly.
   if (rawUrl && /^\/(?!\/)/.test(rawUrl)) {
     return {
       url: root + rawUrl,
@@ -460,7 +440,7 @@ export const protocols = {
             content: [{ type: "output_text", text: responsesVideoText(ctx), annotations: [], logprobs: [] }],
           },
         ],
-        metadata: { vendor: "muse" },
+        metadata: { vendor: "openai-video" },
       };
     },
   },

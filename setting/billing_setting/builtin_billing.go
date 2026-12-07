@@ -37,3 +37,9 @@ var builtinBillingExpr = map[string]string{
 	constant.DeepSeekSearchModel: `tier("request", fixed(0.00075))`,
 	constant.DeepSeekFetchModel:  `tier("request", fixed(0.00075))`,
 }
+
+// Built-in task plugin prices use actual USD per declared usage unit and stay
+// scoped to the plugin so ordinary relay pricing on the same model is untouched.
+var builtinPluginBillingExpr = map[string]string{
+	"openai-video::muse-video": `tier("base", u("video_count") * 0.1)`,
+}

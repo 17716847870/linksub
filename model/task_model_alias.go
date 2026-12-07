@@ -1,12 +1,15 @@
 package model
 
 import (
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 )
 
@@ -19,10 +22,16 @@ type TaskAliasTarget struct {
 	PluginKey string
 }
 
+type taskChannelPluginBinding struct {
+	model      string
+	pluginKeys []string
+}
+
 type taskAliasView struct {
-	generation uint64
-	expiresAt  time.Time
-	byFold     map[string]TaskAliasTarget
+	generation           uint64
+	expiresAt            time.Time
+	byFold               map[string]TaskAliasTarget
+	channelPluginsByFold map[string]taskChannelPluginBinding
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -45,6 +54,63 @@ func ResolveTaskModelAlias(g *jsplugin.RoutingGeneration, name string) (TaskAlia
 	}
 	target, ok := view.byFold[jsplugin.ASCIIFold(name)]
 	return target, ok
+}
+
+// ResolveTaskChannelPlugins returns the canonical channel model spelling and
+// registered plugins bound to name via enabled Task Plugin channels (excluding
+// plugins that already statically declare name).
+func ResolveTaskChannelPlugins(g *jsplugin.RoutingGeneration, name string) (string, []*jsplugin.LoadedPlugin) {
+	if g == nil || name == "" {
+		return "", nil
+	}
+	view := loadFreshTaskAliasView(g)
+	if view == nil {
+		return "", nil
+	}
+	binding, ok := view.channelPluginsByFold[jsplugin.ASCIIFold(name)]
+	if !ok {
+		return "", nil
+	}
+	plugins := make([]*jsplugin.LoadedPlugin, 0, len(binding.pluginKeys))
+	for _, key := range binding.pluginKeys {
+		if plugin, exists := g.Get(key); exists && plugin != nil {
+			plugins = append(plugins, plugin)
+		}
+	}
+	if len(plugins) == 0 {
+		return "", nil
+	}
+	return binding.model, plugins
+}
+
+// TaskPluginsForModel returns every plugin that serves name — statically
+// declared plugins plus plugins bound via enabled Task Plugin channels — in
+// ascending key order without duplicates.
+func TaskPluginsForModel(g *jsplugin.RoutingGeneration, name string) []*jsplugin.LoadedPlugin {
+	if g == nil || name == "" {
+		return nil
+	}
+	declared := g.PluginsByModel(name)
+	_, bound := ResolveTaskChannelPlugins(g, name)
+	if len(bound) == 0 {
+		return declared
+	}
+	if len(declared) == 0 {
+		return bound
+	}
+	seen := make(map[string]*jsplugin.LoadedPlugin, len(declared)+len(bound))
+	for _, plugin := range declared {
+		seen[plugin.Meta.Key] = plugin
+	}
+	for _, plugin := range bound {
+		seen[plugin.Meta.Key] = plugin
+	}
+	keys := slices.Sorted(maps.Keys(seen))
+	merged := make([]*jsplugin.LoadedPlugin, 0, len(keys))
+	for _, key := range keys {
+		merged = append(merged, seen[key])
+	}
+	return merged
 }
 
 // ResolveTaskPluginModel matches a client model name against a plugin's
@@ -99,22 +165,28 @@ type taskAliasDraft struct {
 	byPlugin  map[string]map[string]struct{}
 }
 
+type taskChannelPluginDraft struct {
+	spellings []string
+	plugins   map[string]struct{}
+}
+
 func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	genNum := uint64(0)
 	if generation != nil {
 		genNum = generation.Number
 	}
 	view := &taskAliasView{
-		generation: genNum,
-		expiresAt:  time.Now().Add(taskAliasViewTTL),
-		byFold:     make(map[string]TaskAliasTarget),
+		generation:           genNum,
+		expiresAt:            time.Now().Add(taskAliasViewTTL),
+		byFold:               make(map[string]TaskAliasTarget),
+		channelPluginsByFold: make(map[string]taskChannelPluginBinding),
 	}
 	if DB == nil {
 		return view
 	}
 
 	var channels []Channel
-	err := DB.Select("id", "type", "models", "model_mapping").
+	err := DB.Select("id", "type", "models", "model_mapping", "setting").
 		Where("status = ?", common.ChannelStatusEnabled).
 		Find(&channels).Error
 	if err != nil {
@@ -123,57 +195,92 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	}
 
 	drafts := make(map[string]*taskAliasDraft)
+	channelBoundDrafts := make(map[string]*taskChannelPluginDraft)
 	for i := range channels {
 		channel := &channels[i]
+		channelModels := channel.GetModels()
+		mappedAliases := make(map[string]struct{})
 		mappingJSON := channel.GetModelMapping()
-		if mappingJSON == "" || mappingJSON == "{}" {
+		if mappingJSON != "" && mappingJSON != "{}" {
+			modelMap := make(map[string]string)
+			if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
+				common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
+			} else {
+				inModels := make(map[string]struct{}, len(channelModels))
+				for _, modelName := range channelModels {
+					inModels[modelName] = struct{}{}
+				}
+				for alias, mapped := range modelMap {
+					if mapped == "" {
+						continue
+					}
+					if _, exposed := inModels[alias]; !exposed {
+						continue
+					}
+					if _, declared := generation.CanonicalModel(alias); declared {
+						continue
+					}
+					tail, cyclic := followChannelModelMapping(modelMap, alias)
+					if cyclic {
+						common.SysError(common.LogText("task alias mapping cycle dropped: channel=%d key=%q", channel.Id, alias))
+						continue
+					}
+					declared, ok := generation.CanonicalModel(tail)
+					if !ok {
+						continue
+					}
+					plugin, ok := generation.GetByModel(declared)
+					if !ok {
+						continue
+					}
+					mappedAliases[alias] = struct{}{}
+					fold := jsplugin.ASCIIFold(alias)
+					draft := drafts[fold]
+					if draft == nil {
+						draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
+						drafts[fold] = draft
+					}
+					draft.spellings = append(draft.spellings, alias)
+					declareds := draft.byPlugin[plugin.Meta.Key]
+					if declareds == nil {
+						declareds = make(map[string]struct{})
+						draft.byPlugin[plugin.Meta.Key] = declareds
+					}
+					declareds[declared] = struct{}{}
+				}
+			}
+		}
+
+		if channel.Type != constant.ChannelTypeTaskPlugin || generation == nil {
 			continue
 		}
-		modelMap := make(map[string]string)
-		if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
-			common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
+		pluginKey := strings.TrimSpace(channel.GetSetting().TaskPluginKey)
+		plugin, exists := generation.Get(pluginKey)
+		if !exists || plugin == nil {
 			continue
 		}
-		inModels := make(map[string]struct{})
-		for _, modelName := range channel.GetModels() {
-			inModels[modelName] = struct{}{}
-		}
-		for alias, mapped := range modelMap {
-			if mapped == "" {
+		for _, rawModel := range channelModels {
+			modelName := strings.TrimSpace(rawModel)
+			if modelName == "" {
 				continue
 			}
-			if _, exposed := inModels[alias]; !exposed {
+			if _, aliased := mappedAliases[modelName]; aliased {
 				continue
 			}
-			if _, declared := generation.CanonicalModel(alias); declared {
+			if slices.Contains(plugin.Meta.Models, modelName) {
 				continue
 			}
-			tail, cyclic := followChannelModelMapping(modelMap, alias)
-			if cyclic {
-				common.SysError(common.LogText("task alias mapping cycle dropped: channel=%d key=%q", channel.Id, alias))
+			if declared, ok := generation.CanonicalModel(modelName); ok && slices.Contains(plugin.Meta.Models, declared) {
 				continue
 			}
-			declared, ok := generation.CanonicalModel(tail)
-			if !ok {
-				continue
-			}
-			plugin, ok := generation.GetByModel(declared)
-			if !ok {
-				continue
-			}
-			fold := jsplugin.ASCIIFold(alias)
-			draft := drafts[fold]
+			fold := jsplugin.ASCIIFold(modelName)
+			draft := channelBoundDrafts[fold]
 			if draft == nil {
-				draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
-				drafts[fold] = draft
+				draft = &taskChannelPluginDraft{plugins: make(map[string]struct{})}
+				channelBoundDrafts[fold] = draft
 			}
-			draft.spellings = append(draft.spellings, alias)
-			declareds := draft.byPlugin[plugin.Meta.Key]
-			if declareds == nil {
-				declareds = make(map[string]struct{})
-				draft.byPlugin[plugin.Meta.Key] = declareds
-			}
-			declareds[declared] = struct{}{}
+			draft.spellings = append(draft.spellings, modelName)
+			draft.plugins[plugin.Meta.Key] = struct{}{}
 		}
 	}
 
@@ -205,6 +312,19 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			Alias:     alias,
 			Declared:  declared,
 			PluginKey: pluginKey,
+		}
+	}
+
+	for fold, draft := range channelBoundDrafts {
+		modelName := draft.spellings[0]
+		for _, spelling := range draft.spellings[1:] {
+			if spelling < modelName {
+				modelName = spelling
+			}
+		}
+		view.channelPluginsByFold[fold] = taskChannelPluginBinding{
+			model:      modelName,
+			pluginKeys: slices.Sorted(maps.Keys(draft.plugins)),
 		}
 	}
 	return view

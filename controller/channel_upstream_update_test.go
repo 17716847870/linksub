@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -610,4 +611,82 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A model update task is already running or queued")
+}
+
+func TestFetchTaskPluginUpstreamModelsAndFallback(t *testing.T) {
+	source := `export const meta = {
+		apiVersion: 1,
+		key: "fetch-probe-video",
+		name: "Fetch Probe Video",
+		version: "1.0.0",
+		author: { name: "Test" },
+		models: ["fallback-video"],
+		fetchMode: "per_task",
+		usageSchema: { video_count: { type: "number", unit: "count", description: { en: "Video unit price" } } },
+	};
+	export function buildSubmitRequest() { return { url: "https://example.test/v1/videos", method: "POST" }; }
+	export function parseSubmitResponse() { return { taskId: "t1" }; }
+	export function buildQueryRequest() { return { url: "https://example.test/v1/videos/t1", method: "GET" }; }
+	export function parseTaskResult() { return { status: "SUCCESS" }; }`
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("fetch-probe-video") })
+
+	t.Run("fetches upstream /v1/models for saved and preview task plugin channels", func(t *testing.T) {
+		var gotAuth, gotCustomHeader string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/v1/models", r.URL.Path)
+			gotAuth = r.Header.Get("Authorization")
+			gotCustomHeader = r.Header.Get("X-Probe")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"muse-video"},{"id":"custom-video-2"}]}`))
+		}))
+		defer upstream.Close()
+
+		pluginKey := "fetch-probe-video"
+		headerOverride := `{"X-Probe":"yes"}`
+		reqBody, err := common.Marshal(fetchModelsRequest{
+			BaseURL:        &upstream.URL,
+			Type:           constant.ChannelTypeTaskPlugin,
+			Key:            "sk-live",
+			TaskPluginKey:  &pluginKey,
+			HeaderOverride: &headerOverride,
+		})
+		require.NoError(t, err)
+
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(reqBody))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		FetchModels(ctx)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var resp struct {
+			Success bool     `json:"success"`
+			Data    []string `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+		assert.True(t, resp.Success)
+		assert.Equal(t, []string{"muse-video", "custom-video-2"}, resp.Data)
+		assert.Equal(t, "Bearer sk-live", gotAuth)
+		assert.Equal(t, "yes", gotCustomHeader)
+	})
+
+	t.Run("falls back to plugin declared models when upstream lacks /v1/models", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer upstream.Close()
+
+		settingJSON := `{"task_plugin_key":"fetch-probe-video"}`
+		channel := &model.Channel{
+			Type:    constant.ChannelTypeTaskPlugin,
+			Key:     "sk-live",
+			BaseURL: &upstream.URL,
+			Setting: &settingJSON,
+		}
+		models, err := fetchChannelUpstreamModelIDs(channel)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"fallback-video"}, models)
+	})
 }

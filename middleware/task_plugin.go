@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -571,15 +572,48 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 
 func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, method, path, modelName string) (pluginruntime.PinnedEndpoint, bool) {
 	lookupModel, pinModel, mappedModel := modelName, modelName, ""
+	canonicalOrAliased := false
 	if declared, ok := generation.CanonicalModel(modelName); ok {
 		lookupModel, pinModel = declared, declared
+		canonicalOrAliased = true
 	} else if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok {
-		if target.Declared == "" {
-			return pluginruntime.PinnedEndpoint{}, false
+		if target.Declared != "" {
+			lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
+			canonicalOrAliased = true
 		}
-		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
 	}
-	candidates := generation.LookupEndpointCandidates(method, path, lookupModel)
+	var candidates []pluginruntime.ProtocolBinding
+	if canonicalOrAliased {
+		candidates = generation.LookupEndpointCandidates(method, path, lookupModel)
+	}
+	channelModel, channelPlugins := model.ResolveTaskChannelPlugins(generation, modelName)
+	if len(channelPlugins) > 0 {
+		if len(candidates) == 0 && channelModel != "" {
+			pinModel = channelModel
+		}
+		added := false
+		for _, plugin := range channelPlugins {
+			if slices.ContainsFunc(candidates, func(candidate pluginruntime.ProtocolBinding) bool {
+				return candidate.Plugin != nil && candidate.Plugin.Meta.Key == plugin.Meta.Key
+			}) {
+				continue
+			}
+			binding, ok := generation.LookupPluginEndpoint(method, path, plugin.Meta.Key, pinModel)
+			if !ok {
+				continue
+			}
+			if len(candidates) > 0 && binding.Protocol != candidates[0].Protocol {
+				continue
+			}
+			candidates = append(candidates, binding)
+			added = true
+		}
+		if added && len(candidates) > 1 {
+			slices.SortFunc(candidates, func(a, b pluginruntime.ProtocolBinding) int {
+				return cmp.Compare(a.Plugin.Meta.Key, b.Plugin.Meta.Key)
+			})
+		}
+	}
 	if len(candidates) == 0 {
 		return pluginruntime.PinnedEndpoint{}, false
 	}
@@ -895,7 +929,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			} else if model, _ := result["model"].(string); strings.TrimSpace(model) == "" {
 				reason = "invalid_model"
 				detail = "decoded request is missing a model"
-			} else if model != pinned.Model || (pinned.MappedModel == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
+			} else if model != pinned.Model || (pinned.MappedModel == "" && !candidate.ChannelBound && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
 				reason = "resolved_model_not_owned"
 				detail = fmt.Sprintf("model %q is not served by this plugin", model)
 			}

@@ -21,16 +21,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newMusePlugin(t *testing.T) *jsplugin.LoadedPlugin {
+func newOpenAIVideoPlugin(t *testing.T) *jsplugin.LoadedPlugin {
 	t.Helper()
-	source, err := builtinplugins.Source("muse")
+	source, err := builtinplugins.Source("openai-video")
 	require.NoError(t, err)
-	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "muse"})
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "openai-video"})
 	require.NoError(t, err)
 	return plugin
 }
 
-func callMuse(t *testing.T, plugin *jsplugin.LoadedPlugin, path []string, args ...any) (map[string]any, error) {
+func callOpenAIVideo(t *testing.T, plugin *jsplugin.LoadedPlugin, path []string, args ...any) (map[string]any, error) {
 	t.Helper()
 	var value any
 	var err error
@@ -49,9 +49,9 @@ func callMuse(t *testing.T, plugin *jsplugin.LoadedPlugin, path []string, args .
 	return object, nil
 }
 
-func TestMuseResponsesProtocol(t *testing.T) {
+func TestOpenAIVideoResponsesProtocol(t *testing.T) {
 	testVideoResponsesProtocol(t, videoResponsesTestCase{
-		pluginKey: "muse",
+		pluginKey: "openai-video",
 		model:     "muse-video",
 		requestBody: map[string]any{
 			"model":   "muse-video",
@@ -66,22 +66,23 @@ func TestMuseResponsesProtocol(t *testing.T) {
 			"duration":     float64(5),
 			"aspect_ratio": "9:16",
 		},
-		wantUsageKeys:  []string{"aspect_ratio", "seconds", "video_count"},
-		wantVendorName: "muse",
+		wantUsageKeys:  []string{"seconds", "video_count"},
+		wantVendorName: "openai-video",
 	})
 }
 
-func TestMuseVideoLifecycleAndContracts(t *testing.T) {
-	plugin := newMusePlugin(t)
+func TestOpenAIVideoLifecycleAndContracts(t *testing.T) {
+	plugin := newOpenAIVideoPlugin(t)
 	schema, _ := plugin.Meta.UsageForModel("muse-video")
-	require.NoError(t, billing_setting.SmokeTestTaskExpr(`tier("per_video", u("video_count") * 0.1)`, schema))
-	require.NoError(t, billing_setting.SmokeTestTaskExpr(`tier("per_second", u("seconds") * 0.02)`, schema))
+	require.NoError(t, billing_setting.SmokeTestTaskExpr(`tier("base", u("video_count") * 0.1)`, schema))
+	require.NoError(t, billing_setting.SmokeTestTaskExpr(`tier("base", u("seconds") * 0.02)`, schema))
+	require.NoError(t, billing_setting.SmokeTestTaskExpr(`tier("base", u("seconds") * 0.02 + u("video_count") * 0.05)`, schema))
 
-	t.Run("decodes JSON and multipart video submissions into whitelisted JSON requests", func(t *testing.T) {
-		jsonIntent, err := callMuse(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
-			"model": "muse-video",
+	t.Run("decodes JSON and multipart video submissions for declared and custom models", func(t *testing.T) {
+		jsonIntent, err := callOpenAIVideo(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
+			"model": "custom-video-x",
 			"body": map[string]any{"kind": "json", "value": map[string]any{
-				"model":        "muse-video",
+				"model":        "custom-video-x",
 				"prompt":       "a serene ocean wave",
 				"duration":     5,
 				"aspect_ratio": "9:16",
@@ -90,16 +91,16 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "submit", jsonIntent["kind"])
-		assert.Equal(t, "muse-video", jsonIntent["model"])
+		assert.Equal(t, "custom-video-x", jsonIntent["model"])
 		assert.Equal(t, "text_to_video", jsonIntent["action"])
 		assert.Equal(t, map[string]any{
-			"model":        "muse-video",
+			"model":        "custom-video-x",
 			"prompt":       "a serene ocean wave",
 			"duration":     float64(5),
 			"aspect_ratio": "9:16",
 		}, jsonIntent["requestBody"])
 
-		multipartIntent, err := callMuse(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
+		multipartIntent, err := callOpenAIVideo(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
 			"model": "muse-video",
 			"body": map[string]any{
 				"kind": "multipart",
@@ -117,7 +118,7 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "image_to_video", multipartIntent["action"])
 
-		descriptor, err := callMuse(t, plugin, []string{"buildSubmitRequest"}, map[string]any{
+		descriptor, err := callOpenAIVideo(t, plugin, []string{"buildSubmitRequest"}, map[string]any{
 			"baseUrl":       "https://upstream.example/",
 			"apiKey":        "sk-test",
 			"model":         "muse-video",
@@ -148,15 +149,15 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 			{"duration below min", map[string]any{"model": "muse-video", "prompt": "x", "duration": 0}, "duration must be an integer between 1 and 60"},
 			{"duration above max", map[string]any{"model": "muse-video", "prompt": "x", "duration": 61}, "duration must be an integer between 1 and 60"},
 			{"fractional duration", map[string]any{"model": "muse-video", "prompt": "x", "seconds": 5.5}, "seconds must be an integer between 1 and 60"},
-			{"invalid aspect ratio", map[string]any{"model": "muse-video", "prompt": "x", "aspect_ratio": "21:9"}, "aspect_ratio must be one of"},
+			{"invalid aspect ratio", map[string]any{"model": "muse-video", "prompt": "x", "aspect_ratio": "99:1"}, "aspect_ratio must be one of"},
 			{"invalid size", map[string]any{"model": "muse-video", "prompt": "x", "size": "huge"}, "size must be WIDTHxHEIGHT"},
-			{"invalid resolution", map[string]any{"model": "muse-video", "prompt": "x", "resolution": "4k"}, "resolution must be one of"},
+			{"invalid resolution", map[string]any{"model": "muse-video", "prompt": "x", "resolution": "8k"}, "resolution must be one of"},
 			{"batch n rejected", map[string]any{"model": "muse-video", "prompt": "x", "n": 2}, "n must be an integer between 1 and 1"},
 			{"file_id rejected", map[string]any{"model": "muse-video", "prompt": "x", "image": map[string]any{"file_id": "file-1"}}, "file_id is not supported"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := callMuse(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
+				_, err := callOpenAIVideo(t, plugin, []string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
 					"model": "muse-video",
 					"body":  map[string]any{"kind": "json", "value": tc.body},
 				})
@@ -166,15 +167,15 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 	})
 
 	t.Run("extracts usage facts for expressions and returns null for legacy per-call ratios", func(t *testing.T) {
-		facts, err := callMuse(t, plugin, []string{"extractUsage"}, map[string]any{
+		facts, err := callOpenAIVideo(t, plugin, []string{"extractUsage"}, map[string]any{
 			"model":         "muse-video",
 			"upstreamModel": "muse-video",
 			"requestBody":   map[string]any{"model": "muse-video", "prompt": "sunset"},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, map[string]any{"seconds": float64(6), "video_count": float64(1), "aspect_ratio": "16:9"}, facts)
+		assert.Equal(t, map[string]any{"seconds": float64(6), "video_count": float64(1)}, facts)
 
-		legacy, err := callMuse(t, plugin, []string{"extractUsage"}, map[string]any{
+		legacy, err := callOpenAIVideo(t, plugin, []string{"extractUsage"}, map[string]any{
 			"model":         "muse-video",
 			"upstreamModel": "muse-video",
 			"usagePurpose":  "billing_ratios",
@@ -183,22 +184,22 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, legacy)
 
-		completed, err := callMuse(t, plugin, []string{"extractUsageOnComplete"},
+		completed, err := callOpenAIVideo(t, plugin, []string{"extractUsageOnComplete"},
 			map[string]any{"model": "muse-video"},
 			map[string]any{"status": "SUCCESS"},
-			map[string]any{"status": "completed", "video": map[string]any{"url": "/v1/videos/muse-task_1/content", "duration": 5, "aspect_ratio": "9:16"}},
+			map[string]any{"status": "completed", "video": map[string]any{"url": "/v1/videos/video-task_1/content", "duration": 5}},
 		)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]any{"seconds": float64(5), "aspect_ratio": "9:16"}, completed)
+		assert.Equal(t, map[string]any{"seconds": float64(5)}, completed)
 	})
 
 	t.Run("parses submit response and polling statuses", func(t *testing.T) {
-		submitted, err := callMuse(t, plugin, []string{"parseSubmitResponse"}, map[string]any{}, map[string]any{
+		submitted, err := callOpenAIVideo(t, plugin, []string{"parseSubmitResponse"}, map[string]any{}, map[string]any{
 			"statusCode": 200,
-			"body":       map[string]any{"id": "muse-task_123", "progress": 10, "status": "queued"},
+			"body":       map[string]any{"id": "video-task_123", "progress": 10, "status": "queued"},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "muse-task_123", submitted["taskId"])
+		assert.Equal(t, "video-task_123", submitted["taskId"])
 
 		for _, tc := range []struct {
 			body         map[string]any
@@ -206,13 +207,13 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 			wantProgress any
 			wantReason   string
 		}{
-			{map[string]any{"id": "muse-task_123", "progress": 10, "status": "queued"}, "QUEUED", "10%", ""},
-			{map[string]any{"id": "muse-task_123", "progress": 40, "status": "processing"}, "IN_PROGRESS", "40%", ""},
-			{map[string]any{"id": "muse-task_123", "progress": 100, "status": "completed", "video": map[string]any{"url": "/v1/videos/muse-task_123/content"}}, "SUCCESS", "100%", ""},
-			{map[string]any{"id": "muse-task_123", "status": "failed", "error": map[string]any{"message": "content blocked"}}, "FAILURE", nil, "content blocked"},
-			{map[string]any{"id": "muse-task_123", "status": "mystery"}, "UNKNOWN", nil, "unrecognized status: mystery"},
+			{map[string]any{"id": "video-task_123", "progress": 10, "status": "queued"}, "QUEUED", "10%", ""},
+			{map[string]any{"id": "video-task_123", "progress": 40, "status": "processing"}, "IN_PROGRESS", "40%", ""},
+			{map[string]any{"id": "video-task_123", "progress": 100, "status": "completed", "video": map[string]any{"url": "/v1/videos/video-task_123/content"}}, "SUCCESS", "100%", ""},
+			{map[string]any{"id": "video-task_123", "status": "failed", "error": map[string]any{"message": "content blocked"}}, "FAILURE", nil, "content blocked"},
+			{map[string]any{"id": "video-task_123", "status": "mystery"}, "UNKNOWN", nil, "unrecognized status: mystery"},
 		} {
-			parsed, err := callMuse(t, plugin, []string{"parseTaskResult"}, map[string]any{}, tc.body, map[string]any{"status": 200})
+			parsed, err := callOpenAIVideo(t, plugin, []string{"parseTaskResult"}, map[string]any{}, tc.body, map[string]any{"status": 200})
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantStatus, parsed["status"])
 			assert.Equal(t, tc.wantProgress, parsed["progress"])
@@ -223,24 +224,24 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 	})
 
 	t.Run("builds content requests with GET method and safe auth boundaries", func(t *testing.T) {
-		relative, err := callMuse(t, plugin, []string{"buildContentRequest"}, map[string]any{
+		relative, err := callOpenAIVideo(t, plugin, []string{"buildContentRequest"}, map[string]any{
 			"baseUrl":        "https://upstream.example/",
 			"apiKey":         "sk-secret",
 			"artifactKey":    "video",
-			"upstreamTaskId": "muse-task_123",
-			"data":           map[string]any{"video": map[string]any{"url": "/v1/videos/muse-task_123/content"}},
+			"upstreamTaskId": "video-task_123",
+			"data":           map[string]any{"video": map[string]any{"url": "/v1/videos/video-task_123/content"}},
 			"clientRequest":  map[string]any{"method": "HEAD", "headers": map[string]any{}},
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "https://upstream.example/v1/videos/muse-task_123/content", relative["url"])
+		assert.Equal(t, "https://upstream.example/v1/videos/video-task_123/content", relative["url"])
 		assert.Equal(t, "GET", relative["method"])
 		assert.Equal(t, map[string]any{"Authorization": "Bearer sk-secret"}, relative["headers"])
 
-		external, err := callMuse(t, plugin, []string{"buildContentRequest"}, map[string]any{
+		external, err := callOpenAIVideo(t, plugin, []string{"buildContentRequest"}, map[string]any{
 			"baseUrl":        "https://upstream.example",
 			"apiKey":         "sk-secret",
 			"artifactKey":    "video",
-			"upstreamTaskId": "muse-task_123",
+			"upstreamTaskId": "video-task_123",
 			"data":           map[string]any{"video": map[string]any{"url": "https://cdn.other.example/video.mp4"}},
 			"clientRequest":  map[string]any{"method": "GET", "headers": map[string]any{}},
 		})
@@ -252,14 +253,14 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 	})
 
 	t.Run("rewrites rendered video url to public gateway task id", func(t *testing.T) {
-		rendered, err := callMuse(t, plugin, []string{"protocols", "openai_video", "render"}, map[string]any{}, map[string]any{
+		rendered, err := callOpenAIVideo(t, plugin, []string{"protocols", "openai_video", "render"}, map[string]any{}, map[string]any{
 			"task_id": "task_public_99",
 			"status":  "SUCCESS",
 			"data": map[string]any{
-				"id":       "muse-task_private_secret",
+				"id":       "video-task_private_secret",
 				"progress": 100,
 				"status":   "completed",
-				"video":    map[string]any{"url": "/v1/videos/muse-task_private_secret/content"},
+				"video":    map[string]any{"url": "/v1/videos/video-task_private_secret/content"},
 			},
 		})
 		require.NoError(t, err)
@@ -280,11 +281,11 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 				require.NoError(t, readErr)
 				require.NoError(t, common.Unmarshal(raw, &receivedSubmit))
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"muse-task_e2e","progress":10,"status":"queued"}`))
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/muse-task_e2e":
+				_, _ = w.Write([]byte(`{"id":"video-task_e2e","progress":10,"status":"queued"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/video-task_e2e":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"muse-task_e2e","progress":100,"status":"completed","video":{"url":"/v1/videos/muse-task_e2e/content"}}`))
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/muse-task_e2e/content":
+				_, _ = w.Write([]byte(`{"id":"video-task_e2e","progress":100,"status":"completed","video":{"url":"/v1/videos/video-task_e2e/content"}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/video-task_e2e/content":
 				w.Header().Set("Content-Type", "video/mp4")
 				_, _ = w.Write([]byte("mp4-bytes"))
 			default:
@@ -294,17 +295,17 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 		defer upstream.Close()
 
 		info := &relaycommon.RelayInfo{
-			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: upstream.URL, ApiKey: "sk-upstream", UpstreamModelName: "muse-video"},
-			OriginModelName: "muse-video",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: upstream.URL, ApiKey: "sk-upstream", UpstreamModelName: "custom-video-x"},
+			OriginModelName: "custom-video-x",
 			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_pub_e2e"},
 		}
 		adaptor := taskplugin.New(plugin)
 		adaptor.Init(info)
 
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", bytes.NewBufferString(`{"model":"muse-video","prompt":"waves","duration":5,"aspect_ratio":"9:16"}`))
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", bytes.NewBufferString(`{"model":"custom-video-x","prompt":"waves","duration":5,"aspect_ratio":"9:16"}`))
 		c.Request.Header.Set("Content-Type", "application/json")
-		c.Set("task_request", map[string]any{"model": "muse-video", "prompt": "waves", "duration": 5, "aspect_ratio": "9:16"})
+		c.Set("task_request", map[string]any{"model": "custom-video-x", "prompt": "waves", "duration": 5, "aspect_ratio": "9:16"})
 
 		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
 		body, err := adaptor.BuildRequestBody(c, info)
@@ -315,13 +316,13 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 
 		parsed, taskErr := adaptor.ParseResponse(c, resp, info)
 		require.Nil(t, taskErr)
-		assert.Equal(t, "muse-task_e2e", parsed.UpstreamTaskID)
-		assert.Equal(t, map[string]any{"model": "muse-video", "prompt": "waves", "duration": float64(5), "aspect_ratio": "9:16"}, receivedSubmit)
+		assert.Equal(t, "video-task_e2e", parsed.UpstreamTaskID)
+		assert.Equal(t, map[string]any{"model": "custom-video-x", "prompt": "waves", "duration": float64(5), "aspect_ratio": "9:16"}, receivedSubmit)
 
 		taskRow := &model.Task{
 			TaskID:      "task_pub_e2e",
 			Status:      model.TaskStatusSubmitted,
-			Properties:  model.Properties{OriginModelName: "muse-video", UpstreamModelName: "muse-video"},
+			Properties:  model.Properties{OriginModelName: "custom-video-x", UpstreamModelName: "custom-video-x"},
 			PrivateData: model.TaskPrivateData{UpstreamTaskID: parsed.UpstreamTaskID},
 		}
 		pollResp, err := adaptor.FetchTask(upstream.URL, "sk-upstream", taskRow, "")
@@ -344,7 +345,7 @@ func TestMuseVideoLifecycleAndContracts(t *testing.T) {
 
 		contentReq, err := adaptor.BuildContentRequest(t.Context(), taskRow, "video", channel.TaskArtifactClientRequest{Method: http.MethodHead})
 		require.NoError(t, err)
-		assert.Equal(t, upstream.URL+"/v1/videos/muse-task_e2e/content", contentReq.URL)
+		assert.Equal(t, upstream.URL+"/v1/videos/video-task_e2e/content", contentReq.URL)
 		assert.Equal(t, http.MethodGet, contentReq.Method)
 		assert.Equal(t, "Bearer sk-upstream", contentReq.Headers["Authorization"])
 	})
