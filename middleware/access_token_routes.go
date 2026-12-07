@@ -322,6 +322,19 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/deployments/:id/extend":                  accessTokenScopeRule("deployment:write"),
 	"DELETE /api/deployments/:id":                       accessTokenScopeRule("deployment:write"),
 
+	// router/api-router.go: /api/studio
+	"GET /api/studio/catalog":         accessTokenSessionRule,
+	"GET /api/studio/groups":          accessTokenSessionRule,
+	"POST /api/studio/groups":         accessTokenSessionRule,
+	"PUT /api/studio/groups/:id":      accessTokenSessionRule,
+	"DELETE /api/studio/groups/:id":   accessTokenSessionRule,
+	"GET /api/studio/items":           accessTokenSessionRule,
+	"POST /api/studio/items":          accessTokenSessionRule,
+	"PATCH /api/studio/items/:id":     accessTokenSessionRule,
+	"DELETE /api/studio/items/:id":    accessTokenSessionRule,
+	"POST /api/studio/items/:id/sync": accessTokenSessionRule,
+	"GET /api/studio/media/:name":     accessTokenSessionRule,
+
 	// router/relay-router.go
 	"POST /pg/chat/completions": accessTokenSessionRule,
 }

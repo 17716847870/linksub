@@ -404,6 +404,22 @@ func SetApiRouter(router *gin.Engine) {
 			taskRoute.GET("/:task_id/artifacts", middleware.UserAuth(), controller.GetDashboardTaskArtifacts)
 		}
 
+		studioRoute := apiRouter.Group("/studio")
+		studioRoute.Use(middleware.UserAuth())
+		{
+			studioRoute.GET("/catalog", controller.GetStudioCatalog)
+			studioRoute.GET("/groups", middleware.DisableCache(), controller.ListStudioGroups)
+			studioRoute.POST("/groups", middleware.DisableCache(), controller.CreateStudioGroup)
+			studioRoute.PUT("/groups/:id", middleware.DisableCache(), controller.UpdateStudioGroup)
+			studioRoute.DELETE("/groups/:id", middleware.DisableCache(), controller.DeleteStudioGroup)
+			studioRoute.GET("/items", middleware.DisableCache(), controller.ListStudioItems)
+			studioRoute.POST("/items", middleware.DisableCache(), controller.CreateStudioItem)
+			studioRoute.PATCH("/items/:id", middleware.DisableCache(), controller.UpdateStudioItem)
+			studioRoute.POST("/items/:id/sync", middleware.DisableCache(), controller.SyncStudioItem)
+			studioRoute.DELETE("/items/:id", middleware.DisableCache(), controller.DeleteStudioItem)
+			studioRoute.GET("/media/:name", controller.GetStudioMedia)
+		}
+
 		vendorRoute := apiRouter.Group("/vendors")
 		vendorRoute.Use(middleware.AdminAuth())
 		{

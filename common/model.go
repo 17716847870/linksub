@@ -29,6 +29,8 @@ var (
 		"prefix:imagen-",
 		"flux-",
 		"flux.1-",
+		"muse-image",
+		"seedream",
 	}
 )
 

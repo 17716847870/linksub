@@ -1,0 +1,1054 @@
+package controller
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+const (
+	studioMediaPrefix      = "/api/studio/media/"
+	studioMediaMaxBytes    = 25 << 20
+	studioMaxMediaPerItem  = 16
+	studioMaxPromptRunes   = 12000
+	studioMaxGroupNameLen  = 100
+	studioMaxGroupDescLen  = 500
+	studioDefaultMediaPath = "data/studio_media"
+	studioCleanupInterval  = 10 * time.Minute
+	studioCleanupBatchSize = 200
+)
+
+var (
+	studioCleanupOnce    sync.Once
+	studioCleanupRunning atomic.Bool
+)
+
+var studioMediaFilenamePattern = regexp.MustCompile(`^([0-9]+)_[0-9a-f]{16,32}\.(png|jpg|webp|gif)$`)
+
+type StudioMediaAsset struct {
+	Kind          string  `json:"kind"`
+	MimeType      string  `json:"mime_type,omitempty"`
+	URL           string  `json:"url,omitempty"`
+	B64JSON       string  `json:"b64_json,omitempty"`
+	FileName      string  `json:"file_name,omitempty"`
+	Width         int     `json:"width,omitempty"`
+	Height        int     `json:"height,omitempty"`
+	Duration      float64 `json:"duration,omitempty"`
+	RevisedPrompt string  `json:"revised_prompt,omitempty"`
+}
+
+type StudioItemResponse struct {
+	ID         int64              `json:"id"`
+	GroupId    int64              `json:"group_id"`
+	Kind       string             `json:"kind"`
+	Mode       string             `json:"mode"`
+	Model      string             `json:"model"`
+	Vendor     string             `json:"vendor"`
+	TokenId    int                `json:"token_id"`
+	TokenName  string             `json:"token_name"`
+	Prompt     string             `json:"prompt"`
+	Params     map[string]any     `json:"params"`
+	TaskID     string             `json:"task_id,omitempty"`
+	Status     string             `json:"status"`
+	Progress   string             `json:"progress,omitempty"`
+	FailReason string             `json:"fail_reason,omitempty"`
+	Media      []StudioMediaAsset `json:"media"`
+	Favorite   bool               `json:"favorite"`
+	CreatedAt  int64              `json:"created_at"`
+	UpdatedAt  int64              `json:"updated_at"`
+	ExpiresAt  int64              `json:"expires_at"`
+}
+
+type StudioCatalogModel struct {
+	ModelName    string                               `json:"model_name"`
+	Kind         string                               `json:"kind"`
+	Series       string                               `json:"series"`
+	VendorName   string                               `json:"vendor_name,omitempty"`
+	VendorIcon   string                               `json:"vendor_icon,omitempty"`
+	Icon         string                               `json:"icon,omitempty"`
+	Description  string                               `json:"description,omitempty"`
+	EnableGroups []string                             `json:"enable_groups"`
+	Modes        []string                             `json:"modes"`
+	Durations    []int                                `json:"durations,omitempty"`
+	AspectRatios []string                             `json:"aspect_ratios,omitempty"`
+	Resolutions  []string                             `json:"resolutions,omitempty"`
+	Sizes        []string                             `json:"sizes,omitempty"`
+	Qualities    []string                             `json:"qualities,omitempty"`
+	MaxCount     int                                  `json:"max_count,omitempty"`
+	UsageSchema  map[string]jsplugin.UsageFieldSchema `json:"usage_schema,omitempty"`
+}
+
+type studioGroupRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type studioCreateItemRequest struct {
+	GroupId    int64              `json:"group_id"`
+	Kind       string             `json:"kind"`
+	Mode       string             `json:"mode"`
+	Model      string             `json:"model"`
+	Vendor     string             `json:"vendor"`
+	TokenId    int                `json:"token_id"`
+	TokenName  string             `json:"token_name"`
+	Prompt     string             `json:"prompt"`
+	Params     map[string]any     `json:"params"`
+	TaskID     string             `json:"task_id"`
+	Status     string             `json:"status"`
+	Progress   string             `json:"progress"`
+	FailReason string             `json:"fail_reason"`
+	Media      []StudioMediaAsset `json:"media"`
+}
+
+type studioUpdateItemRequest struct {
+	GroupId    *int64              `json:"group_id"`
+	Favorite   *bool               `json:"favorite"`
+	TaskID     *string             `json:"task_id"`
+	Status     *string             `json:"status"`
+	Progress   *string             `json:"progress"`
+	FailReason *string             `json:"fail_reason"`
+	Media      *[]StudioMediaAsset `json:"media"`
+}
+
+func studioMediaDir() string {
+	if custom := strings.TrimSpace(os.Getenv("STUDIO_MEDIA_DIR")); custom != "" {
+		return custom
+	}
+	return studioDefaultMediaPath
+}
+
+func studioAllowedStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case model.StudioStatusQueued:
+		return model.StudioStatusQueued
+	case model.StudioStatusInProgress:
+		return model.StudioStatusInProgress
+	case model.StudioStatusSucceeded:
+		return model.StudioStatusSucceeded
+	case model.StudioStatusFailed:
+		return model.StudioStatusFailed
+	default:
+		return model.StudioStatusQueued
+	}
+}
+
+func studioTaskStatusToItemStatus(status model.TaskStatus) string {
+	switch status {
+	case model.TaskStatusNotStart, model.TaskStatusSubmitted, model.TaskStatusQueued:
+		return model.StudioStatusQueued
+	case model.TaskStatusInProgress:
+		return model.StudioStatusInProgress
+	case model.TaskStatusSuccess:
+		return model.StudioStatusSucceeded
+	case model.TaskStatusFailure:
+		return model.StudioStatusFailed
+	default:
+		return model.StudioStatusInProgress
+	}
+}
+
+func persistStudioMediaAssets(userId int, rawAssets []StudioMediaAsset) ([]StudioMediaAsset, error) {
+	if len(rawAssets) == 0 {
+		return []StudioMediaAsset{}, nil
+	}
+	if len(rawAssets) > studioMaxMediaPerItem {
+		return nil, fmt.Errorf("too many media items (max %d)", studioMaxMediaPerItem)
+	}
+	result := make([]StudioMediaAsset, 0, len(rawAssets))
+	for _, asset := range rawAssets {
+		kind := strings.ToLower(strings.TrimSpace(asset.Kind))
+		if kind != model.StudioKindVideo && kind != model.StudioKindImage {
+			kind = model.StudioKindImage
+		}
+		cleaned := StudioMediaAsset{
+			Kind:          kind,
+			MimeType:      strings.TrimSpace(asset.MimeType),
+			FileName:      strings.TrimSpace(asset.FileName),
+			Width:         max(asset.Width, 0),
+			Height:        max(asset.Height, 0),
+			Duration:      asset.Duration,
+			RevisedPrompt: strings.TrimSpace(asset.RevisedPrompt),
+		}
+		if cleaned.Duration < 0 {
+			cleaned.Duration = 0
+		}
+
+		rawB64 := strings.TrimSpace(asset.B64JSON)
+		if rawB64 == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(asset.URL)), "data:image/") {
+			if _, payload, ok := strings.Cut(strings.TrimSpace(asset.URL), ","); ok {
+				rawB64 = payload
+			}
+		}
+
+		if rawB64 != "" {
+			savedURL, detectedMime, err := saveStudioBase64Image(userId, rawB64)
+			if err != nil {
+				return nil, err
+			}
+			cleaned.URL = savedURL
+			cleaned.MimeType = detectedMime
+			result = append(result, cleaned)
+			continue
+		}
+
+		rawURL := strings.TrimSpace(asset.URL)
+		if rawURL != "" {
+			if !isSafeStudioMediaURL(userId, rawURL) {
+				return nil, errors.New("unsupported media URL scheme")
+			}
+			cleaned.URL = rawURL
+		}
+		result = append(result, cleaned)
+	}
+	return result, nil
+}
+
+func isSafeStudioMediaURL(userId int, rawURL string) bool {
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+		return true
+	}
+	if name, ok := strings.CutPrefix(rawURL, studioMediaPrefix); ok {
+		matches := studioMediaFilenamePattern.FindStringSubmatch(name)
+		return len(matches) == 3 && matches[1] == strconv.Itoa(userId)
+	}
+	return false
+}
+
+func saveStudioBase64Image(userId int, encoded string) (string, string, error) {
+	if _, after, ok := strings.Cut(encoded, ","); ok {
+		encoded = after
+	}
+	encoded = strings.TrimSpace(encoded)
+	if len(encoded) == 0 {
+		return "", "", errors.New("empty image payload")
+	}
+	if base64.StdEncoding.DecodedLen(len(encoded)) > studioMediaMaxBytes {
+		return "", "", errors.New("image exceeds maximum allowed size")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+		if err != nil {
+			return "", "", errors.New("invalid base64 image payload")
+		}
+	}
+	if len(decoded) == 0 || len(decoded) > studioMediaMaxBytes {
+		return "", "", errors.New("image exceeds maximum allowed size")
+	}
+
+	mimeType := http.DetectContentType(decoded)
+	var ext string
+	switch mimeType {
+	case "image/png":
+		ext = "png"
+	case "image/jpeg":
+		ext = "jpg"
+	case "image/webp":
+		ext = "webp"
+	case "image/gif":
+		ext = "gif"
+	default:
+		return "", "", fmt.Errorf("unsupported image content type: %s", mimeType)
+	}
+
+	var token [12]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", "", err
+	}
+	fileName := fmt.Sprintf("%d_%s.%s", userId, hex.EncodeToString(token[:]), ext)
+	dir := studioMediaDir()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", "", err
+	}
+	fullPath := filepath.Join(dir, fileName)
+	if err := os.WriteFile(fullPath, decoded, 0o640); err != nil {
+		return "", "", err
+	}
+	return studioMediaPrefix + fileName, mimeType, nil
+}
+
+func removeOwnedStudioMediaFiles(userId int, mediaJSON string) {
+	if strings.TrimSpace(mediaJSON) == "" {
+		return
+	}
+	var assets []StudioMediaAsset
+	if err := common.UnmarshalJsonStr(mediaJSON, &assets); err != nil {
+		return
+	}
+	ownerPrefix := strconv.Itoa(userId)
+	dir := studioMediaDir()
+	for _, asset := range assets {
+		name, ok := strings.CutPrefix(strings.TrimSpace(asset.URL), studioMediaPrefix)
+		if !ok {
+			continue
+		}
+		matches := studioMediaFilenamePattern.FindStringSubmatch(name)
+		if len(matches) != 3 || matches[1] != ownerPrefix {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, filepath.Base(name)))
+	}
+}
+
+func hydrateStudioItem(userId int, item *model.StudioItem) StudioItemResponse {
+	params := map[string]any{}
+	if strings.TrimSpace(item.ParamsJSON) != "" {
+		_ = common.UnmarshalJsonStr(item.ParamsJSON, &params)
+	}
+	media := []StudioMediaAsset{}
+	if strings.TrimSpace(item.MediaJSON) != "" {
+		_ = common.UnmarshalJsonStr(item.MediaJSON, &media)
+	}
+
+	status := item.Status
+	progress := item.Progress
+	failReason := item.FailReason
+
+	if item.TaskID != "" {
+		task, exists, err := model.GetByTaskId(userId, item.TaskID)
+		if err == nil && exists && task != nil {
+			nextStatus := studioTaskStatusToItemStatus(task.Status)
+			nextProgress := task.Progress
+			nextFailReason := task.FailReason
+			if nextStatus != status || nextProgress != progress || nextFailReason != failReason {
+				status = nextStatus
+				progress = nextProgress
+				failReason = nextFailReason
+				_, _ = model.UpdateStudioItemFields(userId, item.ID, map[string]any{
+					"status":      status,
+					"progress":    progress,
+					"fail_reason": failReason,
+				})
+			}
+			if task.Status == model.TaskStatusSuccess {
+				if hydrated := buildTaskStudioMedia(task); len(hydrated) > 0 {
+					media = hydrated
+				}
+			}
+		}
+	}
+
+	return StudioItemResponse{
+		ID:         item.ID,
+		GroupId:    item.GroupId,
+		Kind:       item.Kind,
+		Mode:       item.Mode,
+		Model:      item.Model,
+		Vendor:     item.Vendor,
+		TokenId:    item.TokenId,
+		TokenName:  item.TokenName,
+		Prompt:     item.Prompt,
+		Params:     params,
+		TaskID:     item.TaskID,
+		Status:     status,
+		Progress:   progress,
+		FailReason: failReason,
+		Media:      media,
+		Favorite:   item.Favorite,
+		CreatedAt:  item.CreatedAt,
+		UpdatedAt:  item.UpdatedAt,
+		ExpiresAt:  item.CreatedAt + model.StudioRetentionSeconds,
+	}
+}
+
+func buildTaskStudioMedia(task *model.Task) []StudioMediaAsset {
+	assets := make([]StudioMediaAsset, 0, 2)
+	if artifacts, err := projectTaskArtifacts(task); err == nil && len(artifacts) > 0 {
+		for _, artifact := range artifacts {
+			if artifact.Type != "video" && artifact.Type != "image" {
+				continue
+			}
+			contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, artifact.Key)
+			if buildErr != nil {
+				continue
+			}
+			assets = append(assets, StudioMediaAsset{
+				Kind:     artifact.Type,
+				MimeType: artifact.MimeType,
+				URL:      contentURL,
+			})
+		}
+	}
+	if len(assets) == 0 && legacyVideoAvailable(task) {
+		if contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, "video"); buildErr == nil {
+			assets = append(assets, StudioMediaAsset{
+				Kind:     model.StudioKindVideo,
+				MimeType: "video/mp4",
+				URL:      contentURL,
+			})
+		}
+	}
+	return assets
+}
+
+func pluginSupportsProtocolForModel(plugin *jsplugin.LoadedPlugin, protocolName, modelName string) bool {
+	if plugin == nil {
+		return false
+	}
+	for _, claim := range plugin.Meta.Protocols {
+		if claim.Name != protocolName {
+			continue
+		}
+		if len(claim.Models) == 0 || slices.Contains(claim.Models, modelName) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferStudioSeries(modelName, vendorName string) string {
+	lower := strings.ToLower(modelName)
+	switch {
+	case strings.Contains(lower, "seedance"):
+		return "Seedance"
+	case strings.Contains(lower, "seedream"):
+		return "Seedream"
+	case strings.HasPrefix(lower, "muse-"):
+		return "Muse"
+	case strings.HasPrefix(lower, "sora"):
+		return "Sora"
+	case strings.HasPrefix(lower, "veo"):
+		return "Veo"
+	case strings.HasPrefix(lower, "kling"):
+		return "Kling"
+	case strings.HasPrefix(lower, "vidu"):
+		return "Vidu"
+	case strings.Contains(lower, "hailuo") || strings.HasPrefix(lower, "minimax-"):
+		return "Hailuo"
+	case strings.HasPrefix(lower, "wan") || strings.HasPrefix(lower, "qwen-image"):
+		return "Wan / Qwen"
+	case strings.Contains(lower, "grok-imagine"):
+		return "Grok"
+	case strings.HasPrefix(lower, "gpt-image") || strings.HasPrefix(lower, "dall-e"):
+		return "OpenAI"
+	case strings.HasPrefix(lower, "imagen"):
+		return "Imagen"
+	case strings.HasPrefix(lower, "flux"):
+		return "FLUX"
+	}
+	if strings.TrimSpace(vendorName) != "" {
+		return strings.TrimSpace(vendorName)
+	}
+	return "Other"
+}
+
+func isLikelyVideoModel(modelName string, endpoints []constant.EndpointType, plugins []*jsplugin.LoadedPlugin) bool {
+	for _, plugin := range plugins {
+		if pluginSupportsProtocolForModel(plugin, "openai_video", modelName) {
+			return true
+		}
+	}
+	if slices.Contains(endpoints, constant.EndpointTypeOpenAIVideo) {
+		return true
+	}
+	lower := strings.ToLower(modelName)
+	for _, token := range []string{"muse-video", "sora", "seedance", "veo-", "kling", "vidu", "hailuo", "grok-imagine-video", "-t2v", "-i2v", "jimeng_vgfm"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLikelyImageModel(modelName string, endpoints []constant.EndpointType, plugins []*jsplugin.LoadedPlugin) bool {
+	for _, plugin := range plugins {
+		if pluginSupportsProtocolForModel(plugin, "openai_image", modelName) {
+			return true
+		}
+	}
+	if slices.Contains(endpoints, constant.EndpointTypeImageGeneration) || common.IsImageGenerationModel(modelName) {
+		return true
+	}
+	lower := strings.ToLower(modelName)
+	for _, token := range []string{"muse-image", "seedream", "gpt-image", "dall-e", "flux", "ideogram", "imagen"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func GetStudioCatalog(c *gin.Context) {
+	pricingList := model.GetPricing()
+	vendors := model.GetVendors()
+	vendorByID := make(map[int]model.PricingVendor, len(vendors))
+	for _, vendor := range vendors {
+		vendorByID[vendor.ID] = vendor
+	}
+	generation := jsplugin.DefaultRegistry.Generation()
+
+	videoModels := make([]StudioCatalogModel, 0)
+	imageModels := make([]StudioCatalogModel, 0)
+
+	for _, item := range pricingList {
+		plugins := model.TaskPluginsForModel(generation, item.ModelName)
+		vendor := vendorByID[item.VendorID]
+		series := inferStudioSeries(item.ModelName, vendor.Name)
+		groups := item.EnableGroup
+		if groups == nil {
+			groups = []string{}
+		}
+
+		if isLikelyVideoModel(item.ModelName, item.SupportedEndpointTypes, plugins) {
+			ratios := []string{"16:9", "9:16", "1:1", "4:3", "3:4", "21:9"}
+			resolutions := []string{"480p", "720p", "1080p"}
+			durations := []int{4, 5, 6, 8, 10}
+			if schema, ok := item.BillingUsageSchema["aspect_ratio"]; ok && len(schema.Enum) > 0 {
+				ratios = schema.Enum
+			}
+			if schema, ok := item.BillingUsageSchema["resolution"]; ok && len(schema.Enum) > 0 {
+				resolutions = schema.Enum
+			}
+			videoModels = append(videoModels, StudioCatalogModel{
+				ModelName:    item.ModelName,
+				Kind:         model.StudioKindVideo,
+				Series:       series,
+				VendorName:   vendor.Name,
+				VendorIcon:   vendor.Icon,
+				Icon:         item.Icon,
+				Description:  item.Description,
+				EnableGroups: groups,
+				Modes:        []string{"omni_reference", "first_last_frame", "text_to_video"},
+				Durations:    durations,
+				AspectRatios: ratios,
+				Resolutions:  resolutions,
+				UsageSchema:  item.BillingUsageSchema,
+			})
+		}
+
+		if isLikelyImageModel(item.ModelName, item.SupportedEndpointTypes, plugins) {
+			sizes := []string{"1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792"}
+			if schema, ok := item.BillingUsageSchema["size"]; ok && len(schema.Enum) > 0 {
+				sizes = schema.Enum
+			}
+			imageModels = append(imageModels, StudioCatalogModel{
+				ModelName:    item.ModelName,
+				Kind:         model.StudioKindImage,
+				Series:       series,
+				VendorName:   vendor.Name,
+				VendorIcon:   vendor.Icon,
+				Icon:         item.Icon,
+				Description:  item.Description,
+				EnableGroups: groups,
+				Modes:        []string{"text_to_image", "image_to_image"},
+				Sizes:        sizes,
+				Qualities:    []string{"auto", "standard", "hd"},
+				MaxCount:     4,
+				UsageSchema:  item.BillingUsageSchema,
+			})
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"video_models":   videoModels,
+			"image_models":   imageModels,
+			"retention_days": model.StudioRetentionDays,
+		},
+	})
+}
+
+func ListStudioGroups(c *gin.Context) {
+	userId := c.GetInt("id")
+	groups, defaultCount, totalCount, err := model.ListStudioGroupsWithCounts(userId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"groups":        groups,
+			"default_count": defaultCount,
+			"total_count":   totalCount,
+		},
+	})
+}
+
+func CreateStudioGroup(c *gin.Context) {
+	userId := c.GetInt("id")
+	var req studioGroupRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len([]rune(name)) > studioMaxGroupNameLen {
+		common.ApiErrorT(c, "Group name must be between 1 and 100 characters")
+		return
+	}
+	if len([]rune(strings.TrimSpace(req.Description))) > studioMaxGroupDescLen {
+		common.ApiErrorT(c, "Group description is too long")
+		return
+	}
+	group, err := model.CreateStudioGroup(userId, name, req.Description)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    group,
+	})
+}
+
+func UpdateStudioGroup(c *gin.Context) {
+	userId := c.GetInt("id")
+	groupId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || groupId <= 0 {
+		common.ApiErrorT(c, "Invalid group ID")
+		return
+	}
+	var req studioGroupRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len([]rune(name)) > studioMaxGroupNameLen {
+		common.ApiErrorT(c, "Group name must be between 1 and 100 characters")
+		return
+	}
+	if len([]rune(strings.TrimSpace(req.Description))) > studioMaxGroupDescLen {
+		common.ApiErrorT(c, "Group description is too long")
+		return
+	}
+	group, err := model.UpdateStudioGroup(userId, groupId, name, req.Description)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Group not found"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    group,
+	})
+}
+
+func DeleteStudioGroup(c *gin.Context) {
+	userId := c.GetInt("id")
+	groupId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || groupId <= 0 {
+		common.ApiErrorT(c, "Invalid group ID")
+		return
+	}
+	if err := model.DeleteStudioGroup(userId, groupId); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Group not found"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+}
+
+func ListStudioItems(c *gin.Context) {
+	userId := c.GetInt("id")
+	query := model.StudioItemQuery{
+		UserId:       userId,
+		Kind:         strings.ToLower(strings.TrimSpace(c.Query("kind"))),
+		FavoriteOnly: strings.EqualFold(strings.TrimSpace(c.Query("favorite")), "true") || c.Query("favorite") == "1",
+		Keyword:      c.Query("keyword"),
+	}
+	if rawGroup := strings.TrimSpace(c.Query("group_id")); rawGroup != "" && rawGroup != "all" {
+		parsed, err := strconv.ParseInt(rawGroup, 10, 64)
+		if err != nil || parsed < 0 {
+			common.ApiErrorT(c, "Invalid group ID")
+			return
+		}
+		query.GroupId = &parsed
+	}
+	if p, err := strconv.Atoi(c.Query("p")); err == nil && p > 0 {
+		query.Page = p
+	}
+	if pageSize, err := strconv.Atoi(c.Query("page_size")); err == nil && pageSize > 0 {
+		query.PageSize = pageSize
+	}
+
+	result, err := model.ListStudioItems(query)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]StudioItemResponse, 0, len(result.Items))
+	for _, item := range result.Items {
+		items = append(items, hydrateStudioItem(userId, item))
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"items":          items,
+			"total":          result.Total,
+			"favorite_total": result.FavoriteTotal,
+			"retention_days": model.StudioRetentionDays,
+		},
+	})
+}
+
+func CreateStudioItem(c *gin.Context) {
+	userId := c.GetInt("id")
+	var req studioCreateItemRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind != model.StudioKindVideo && kind != model.StudioKindImage {
+		common.ApiErrorT(c, "Invalid studio item kind")
+		return
+	}
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		common.ApiErrorT(c, "Model is required")
+		return
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if len([]rune(prompt)) > studioMaxPromptRunes {
+		common.ApiErrorT(c, "Prompt is too long")
+		return
+	}
+	if req.GroupId < 0 {
+		common.ApiErrorT(c, "Invalid group ID")
+		return
+	}
+	if req.GroupId > 0 {
+		if _, err := model.GetStudioGroupById(userId, req.GroupId); err != nil {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Group not found"))
+			return
+		}
+	}
+
+	persistedMedia, err := persistStudioMediaAssets(userId, req.Media)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	paramsBytes, err := common.Marshal(req.Params)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	mediaBytes, err := common.Marshal(persistedMedia)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	item := &model.StudioItem{
+		UserId:     userId,
+		GroupId:    req.GroupId,
+		Kind:       kind,
+		Mode:       strings.TrimSpace(req.Mode),
+		Model:      modelName,
+		Vendor:     strings.TrimSpace(req.Vendor),
+		TokenId:    max(req.TokenId, 0),
+		TokenName:  strings.TrimSpace(req.TokenName),
+		Prompt:     prompt,
+		ParamsJSON: string(paramsBytes),
+		TaskID:     strings.TrimSpace(req.TaskID),
+		Status:     studioAllowedStatus(req.Status),
+		Progress:   strings.TrimSpace(req.Progress),
+		FailReason: strings.TrimSpace(req.FailReason),
+		MediaJSON:  string(mediaBytes),
+		Favorite:   false,
+	}
+	if err := model.CreateStudioItem(item); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    hydrateStudioItem(userId, item),
+	})
+}
+
+func UpdateStudioItem(c *gin.Context) {
+	userId := c.GetInt("id")
+	itemId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemId <= 0 {
+		common.ApiErrorT(c, "Invalid item ID")
+		return
+	}
+	var req studioUpdateItemRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	updates := map[string]any{}
+	if req.GroupId != nil {
+		if *req.GroupId < 0 {
+			common.ApiErrorT(c, "Invalid group ID")
+			return
+		}
+		if *req.GroupId > 0 {
+			if _, err := model.GetStudioGroupById(userId, *req.GroupId); err != nil {
+				common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Group not found"))
+				return
+			}
+		}
+		updates["group_id"] = *req.GroupId
+	}
+	if req.Favorite != nil {
+		updates["favorite"] = *req.Favorite
+	}
+	if req.TaskID != nil {
+		updates["task_id"] = strings.TrimSpace(*req.TaskID)
+	}
+	if req.Status != nil {
+		updates["status"] = studioAllowedStatus(*req.Status)
+	}
+	if req.Progress != nil {
+		updates["progress"] = strings.TrimSpace(*req.Progress)
+	}
+	if req.FailReason != nil {
+		updates["fail_reason"] = strings.TrimSpace(*req.FailReason)
+	}
+	if req.Media != nil {
+		persistedMedia, mediaErr := persistStudioMediaAssets(userId, *req.Media)
+		if mediaErr != nil {
+			common.ApiError(c, mediaErr)
+			return
+		}
+		mediaBytes, marshalErr := common.Marshal(persistedMedia)
+		if marshalErr != nil {
+			common.ApiError(c, marshalErr)
+			return
+		}
+		updates["media_json"] = string(mediaBytes)
+	}
+	if len(updates) == 0 {
+		existing, getErr := model.GetStudioItemById(userId, itemId)
+		if getErr != nil {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Item not found"))
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": hydrateStudioItem(userId, existing)})
+		return
+	}
+
+	updated, err := model.UpdateStudioItemFields(userId, itemId, updates)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Item not found"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    hydrateStudioItem(userId, updated),
+	})
+}
+
+func SyncStudioItem(c *gin.Context) {
+	userId := c.GetInt("id")
+	itemId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemId <= 0 {
+		common.ApiErrorT(c, "Invalid item ID")
+		return
+	}
+	item, err := model.GetStudioItemById(userId, itemId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Item not found"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    hydrateStudioItem(userId, item),
+	})
+}
+
+func DeleteStudioItem(c *gin.Context) {
+	userId := c.GetInt("id")
+	itemId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemId <= 0 {
+		common.ApiErrorT(c, "Invalid item ID")
+		return
+	}
+	deleted, err := model.DeleteStudioItem(userId, itemId)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Item not found"))
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	removeOwnedStudioMediaFiles(userId, deleted.MediaJSON)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+}
+
+func GetStudioMedia(c *gin.Context) {
+	userId := c.GetInt("id")
+	fileName := strings.TrimSpace(c.Param("name"))
+	matches := studioMediaFilenamePattern.FindStringSubmatch(fileName)
+	if len(matches) != 3 || matches[1] != strconv.Itoa(userId) {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	var contentType string
+	switch matches[2] {
+	case "png":
+		contentType = "image/png"
+	case "jpg":
+		contentType = "image/jpeg"
+	case "webp":
+		contentType = "image/webp"
+	case "gif":
+		contentType = "image/gif"
+	default:
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	fullPath := filepath.Join(studioMediaDir(), filepath.Base(fileName))
+	info, statErr := os.Stat(fullPath)
+	if statErr != nil || info.IsDir() {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	if time.Since(info.ModTime()) >= time.Duration(model.StudioRetentionSeconds)*time.Second {
+		_ = os.Remove(fullPath)
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "private, max-age=86400")
+	c.Data(http.StatusOK, contentType, data)
+}
+
+func StartStudioCleanupTask() {
+	studioCleanupOnce.Do(func() {
+		if !common.IsMasterNode {
+			return
+		}
+		gopool.Go(func() {
+			logger.LogInfo(context.Background(), common.LogText("studio expired media cleanup task started: retention=%dd, interval=%s", model.StudioRetentionDays, studioCleanupInterval))
+			ticker := time.NewTicker(studioCleanupInterval)
+			defer ticker.Stop()
+
+			runStudioCleanupOnce()
+			for range ticker.C {
+				runStudioCleanupOnce()
+			}
+		})
+	})
+}
+
+func runStudioCleanupOnce() {
+	if !studioCleanupRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer studioCleanupRunning.Store(false)
+
+	deleted, err := CleanupExpiredStudioItems()
+	if err != nil {
+		logger.LogWarn(context.Background(), common.LogText("studio expired media cleanup failed: %v", err))
+		return
+	}
+	if deleted > 0 {
+		logger.LogInfo(context.Background(), common.LogText("studio expired media cleanup removed %d expired records", deleted))
+	}
+}
+
+func CleanupExpiredStudioItems() (int, error) {
+	now := common.GetTimestamp()
+	cutoff := model.StudioRetentionCutoff(now)
+	totalDeleted := 0
+
+	for {
+		expired, err := model.DeleteExpiredStudioItems(cutoff, studioCleanupBatchSize)
+		if err != nil {
+			return totalDeleted, err
+		}
+		if len(expired) == 0 {
+			break
+		}
+		for _, item := range expired {
+			removeOwnedStudioMediaFiles(item.UserId, item.MediaJSON)
+		}
+		totalDeleted += len(expired)
+		if len(expired) < studioCleanupBatchSize {
+			break
+		}
+	}
+
+	cleanupExpiredStudioMediaFiles(time.Unix(cutoff, 0))
+	return totalDeleted, nil
+}
+
+func cleanupExpiredStudioMediaFiles(cutoff time.Time) {
+	dir := studioMediaDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !studioMediaFilenamePattern.MatchString(name) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if !info.ModTime().After(cutoff) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}

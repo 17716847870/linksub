@@ -384,6 +384,8 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&StudioGroup{},
+		&StudioItem{},
 	)
 	if err != nil {
 		return err

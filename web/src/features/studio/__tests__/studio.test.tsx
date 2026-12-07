@@ -1,0 +1,331 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
+
+import { Studio } from '../index'
+import type {
+  StudioCatalogResponse,
+  StudioGroup,
+  StudioGroupsResponse,
+  StudioItem,
+  StudioItemsResponse,
+} from '../types'
+
+const studioApiMocks = vi.hoisted(() => ({
+  getStudioCatalog: vi.fn<() => Promise<StudioCatalogResponse>>(),
+  getStudioGroups: vi.fn<() => Promise<StudioGroupsResponse>>(),
+  createStudioGroup:
+    vi.fn<
+      (data: { name: string; description?: string }) => Promise<StudioGroup>
+    >(),
+  updateStudioGroup: vi.fn(),
+  deleteStudioGroup: vi.fn(),
+  getStudioItems: vi.fn<() => Promise<StudioItemsResponse>>(),
+  createStudioItem: vi.fn(),
+  updateStudioItem: vi.fn(),
+  syncStudioItem: vi.fn(),
+  deleteStudioItem: vi.fn(),
+  submitStudioVideoGeneration: vi.fn(),
+  submitStudioImageGeneration: vi.fn(),
+}))
+
+const keysApiMocks = vi.hoisted(() => ({
+  getApiKeys: vi.fn(),
+  fetchTokenKey: vi.fn(),
+}))
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: (props: { children?: React.ReactNode; to: string }) => (
+    <a href={props.to}>{props.children}</a>
+  ),
+}))
+
+vi.mock('../api', () => studioApiMocks)
+vi.mock('@/features/keys/api', () => keysApiMocks)
+
+const sampleCatalog: StudioCatalogResponse = {
+  video_models: [
+    {
+      model_name: 'muse-video',
+      kind: 'video',
+      series: 'Muse',
+      vendor_name: 'Muse',
+      enable_groups: ['default'],
+      modes: ['omni_reference', 'first_last_frame', 'text_to_video'],
+      durations: [4, 5, 8],
+      aspect_ratios: ['16:9', '9:16'],
+      resolutions: ['480p', '720p', '1080p'],
+    },
+  ],
+  image_models: [
+    {
+      model_name: 'gpt-image-1',
+      kind: 'image',
+      series: 'GPT Image',
+      vendor_name: 'OpenAI',
+      enable_groups: ['default'],
+      modes: ['text_to_image', 'image_to_image'],
+      sizes: ['1024x1024', '1536x1024'],
+      qualities: ['auto', 'standard', 'hd'],
+      max_count: 4,
+    },
+  ],
+}
+
+const sampleApiKey = {
+  id: 11,
+  name: 'Studio Default Key',
+  key: 'sk-masked',
+  status: 1,
+  remain_quota: 500000,
+  used_quota: 0,
+  unlimited_quota: false,
+  expired_time: -1,
+  created_time: 1700000000,
+  accessed_time: 1700000000,
+  group: 'default',
+  auto_groups: null,
+  cross_group_retry: false,
+  model_limits_enabled: false,
+  model_limits: '',
+  allow_ips: '',
+  allow_user_quota_query: false,
+}
+
+function renderStudio() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+    },
+  })
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <Studio />
+    </QueryClientProvider>
+  )
+}
+
+describe('Studio', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    studioApiMocks.getStudioCatalog.mockResolvedValue(sampleCatalog)
+    studioApiMocks.getStudioGroups.mockResolvedValue({
+      groups: [],
+      default_count: 0,
+      total_count: 0,
+    })
+    studioApiMocks.getStudioItems.mockResolvedValue({
+      items: [],
+      total: 0,
+      favorite_total: 0,
+    })
+    keysApiMocks.getApiKeys.mockResolvedValue({
+      success: true,
+      data: {
+        items: [sampleApiKey],
+        total: 1,
+        page: 1,
+        page_size: 100,
+      },
+    })
+    keysApiMocks.fetchTokenKey.mockResolvedValue({
+      success: true,
+      data: { key: 'real-secret-token' },
+    })
+  })
+
+  test('renders empty studio workspace, applies inspiration, and switches between video and image modes', async () => {
+    const user = userEvent.setup()
+    renderStudio()
+
+    expect(
+      await screen.findByText('No video creations yet')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Kept for 7 days · Auto-delete')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'All generated images and videos are stored for 7 days and automatically deleted upon expiration. Please download important works in time.'
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Omni reference' })
+    ).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole('button', { name: 'Ink Cloud Sea · White Cranes' })
+    )
+    const promptInput = screen.getByRole('textbox', {
+      name: 'Generation prompt',
+    })
+    expect((promptInput as HTMLTextAreaElement).value).toContain(
+      'Chinese ink wash painting'
+    )
+
+    const creationGroup = screen.getByRole('group', { name: 'Creation type' })
+    const imageSwitch = creationGroup.querySelectorAll('button')[1]
+    await user.click(imageSwitch)
+
+    expect(
+      await screen.findByRole('button', { name: 'Text to image' })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Image to image' })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Generate image' })
+    ).toBeInTheDocument()
+  })
+
+  test('submits video generation using selected API key and persists the studio record', async () => {
+    const user = userEvent.setup()
+    studioApiMocks.submitStudioVideoGeneration.mockResolvedValue({
+      taskId: 'vid-task-001',
+      status: 'queued',
+      progress: '0%',
+    })
+    studioApiMocks.createStudioItem.mockResolvedValue({
+      id: 99,
+      group_id: 0,
+      kind: 'video',
+      mode: 'omni_reference',
+      model: 'muse-video',
+      vendor: 'Muse',
+      token_id: 11,
+      token_name: 'Studio Default Key',
+      prompt: 'White cranes flying across misty peaks',
+      params: { duration: '4s', aspect_ratio: '16:9', resolution: '480p' },
+      task_id: 'vid-task-001',
+      status: 'queued',
+      progress: '0%',
+      media: [],
+      favorite: false,
+      created_at: 1700000100,
+      updated_at: 1700000100,
+    })
+
+    renderStudio()
+
+    await screen.findByText('No video creations yet')
+    const promptInput = screen.getByRole('textbox', {
+      name: 'Generation prompt',
+    })
+    await user.type(promptInput, 'White cranes flying across misty peaks')
+
+    const submitButton = screen.getByRole('button', { name: 'Generate video' })
+    await waitFor(() => expect(submitButton).toBeEnabled())
+    await user.click(submitButton)
+
+    await waitFor(() =>
+      expect(studioApiMocks.submitStudioVideoGeneration).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiKey: 'real-secret-token',
+          model: 'muse-video',
+          prompt: 'White cranes flying across misty peaks',
+          duration: 4,
+          aspectRatio: '16:9',
+          resolution: '480p',
+        })
+      )
+    )
+
+    expect(studioApiMocks.createStudioItem).toHaveBeenCalledWith(
+      expect.objectContaining({
+        group_id: 0,
+        kind: 'video',
+        model: 'muse-video',
+        token_id: 11,
+        task_id: 'vid-task-001',
+      })
+    )
+  })
+
+  test('creates a group and toggles favorite on a gallery item', async () => {
+    const user = userEvent.setup()
+    const sampleItem: StudioItem = {
+      id: 7,
+      group_id: 0,
+      kind: 'image',
+      mode: 'text_to_image',
+      model: 'gpt-image-1',
+      vendor: 'OpenAI',
+      token_id: 11,
+      token_name: 'Studio Default Key',
+      prompt: 'Sunlit glass conservatory',
+      params: { size: '1024x1024' },
+      status: 'succeeded',
+      media: [
+        {
+          kind: 'image',
+          url: '/api/studio/media/1_abcdef0123456789.png',
+          mime_type: 'image/png',
+        },
+      ],
+      favorite: false,
+      created_at: 1700000200,
+      updated_at: 1700000200,
+    }
+    studioApiMocks.getStudioItems.mockResolvedValue({
+      items: [sampleItem],
+      total: 1,
+      favorite_total: 0,
+    })
+    studioApiMocks.updateStudioItem.mockResolvedValue({
+      ...sampleItem,
+      favorite: true,
+    })
+    studioApiMocks.createStudioGroup.mockResolvedValue({
+      id: 3,
+      user_id: 1,
+      name: 'Campaign Shots',
+      description: 'Autumn release',
+      sort_order: 0,
+      created_at: 1700000300,
+      updated_at: 1700000300,
+      item_count: 0,
+    })
+
+    renderStudio()
+
+    await screen.findByText('Sunlit glass conservatory')
+
+    await user.click(screen.getByRole('button', { name: 'Favorite' }))
+    await waitFor(() =>
+      expect(studioApiMocks.updateStudioItem).toHaveBeenCalledWith(7, {
+        favorite: true,
+      })
+    )
+
+    await user.click(screen.getByRole('button', { name: 'New group' }))
+    await user.type(screen.getByLabelText('Group name'), 'Campaign Shots')
+    await user.type(screen.getByLabelText('Description'), 'Autumn release')
+    await user.click(screen.getByRole('button', { name: 'Create' }))
+
+    await waitFor(() =>
+      expect(studioApiMocks.createStudioGroup).toHaveBeenCalledWith({
+        name: 'Campaign Shots',
+        description: 'Autumn release',
+      })
+    )
+  })
+})
