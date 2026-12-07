@@ -23,11 +23,17 @@ import type { TFunction } from 'i18next'
  * Base navigation item type
  */
 type BaseNavItem = {
+  id?: string
   title: string
   badge?: string
   icon?: React.ElementType
   activeUrls?: (LinkProps['to'] | (string & {}))[]
   configUrls?: (LinkProps['to'] | (string & {}))[]
+  /**
+   * Always show this item regardless of `sidebar_modules` module toggles
+   * (used by admin-configured custom navigation entries).
+   */
+  ignoreModuleConfig?: boolean
   /**
    * Minimum role required to see this item in the sidebar. When set, the item
    * is hidden for users whose role is below this threshold (see

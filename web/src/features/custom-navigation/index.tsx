@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Navigate } from '@tanstack/react-router'
 import { ExternalLink, Globe } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -25,7 +26,11 @@ import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
 
-import { parseCustomNavigation } from './lib/config'
+import {
+  isSelfCustomNavigationUrl,
+  parseCustomNavigation,
+  toInternalRouterLink,
+} from './lib/config'
 
 export function CustomNavigationPage(props: { navigationId: string }) {
   const { t } = useTranslation()
@@ -36,7 +41,11 @@ export function CustomNavigationPage(props: { navigationId: string }) {
 
   if (loading) return <LoadingState />
   if (error && !status) return <ErrorState />
-  if (!entry) {
+  if (
+    !entry ||
+    (entry.target === 'internal' &&
+      isSelfCustomNavigationUrl(entry.url, entry.id))
+  ) {
     return (
       <EmptyState
         icon={Globe}
@@ -44,6 +53,18 @@ export function CustomNavigationPage(props: { navigationId: string }) {
         description={t(
           'This navigation page does not exist or has been removed.'
         )}
+      />
+    )
+  }
+
+  if (entry.target === 'internal') {
+    const linkTarget = toInternalRouterLink(entry.url)
+    return (
+      <Navigate
+        to={linkTarget.to}
+        search={linkTarget.search as never}
+        hash={linkTarget.hash}
+        replace
       />
     )
   }

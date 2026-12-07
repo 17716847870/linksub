@@ -18,27 +18,99 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
-export const customNavigationEntrySchema = z.object({
-  group: z.enum(['general', 'personal']).optional(),
-  id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
-  name: z
-    .string()
-    .trim()
-    .min(1)
-    .refine((value) => [...value].length <= 80),
-  url: z
-    .string()
-    .max(2048)
-    .refine((value) => {
-      if (!/^https?:\/\//.test(value) || /[\\\s]/.test(value)) return false
-      try {
-        const url = new URL(value)
-        return Boolean(url.hostname) && !url.username && !url.password
-      } catch {
-        return false
+export const customNavigationIdSchema = z
+  .string()
+  .regex(/^[a-zA-Z0-9_-]{1,64}$/)
+
+export function isValidExternalNavigationUrl(value: string): boolean {
+  if (
+    value.length > 2048 ||
+    !/^https?:\/\//.test(value) ||
+    /[\\\s]/.test(value)
+  ) {
+    return false
+  }
+  try {
+    const url = new URL(value)
+    return Boolean(url.hostname) && !url.username && !url.password
+  } catch {
+    return false
+  }
+}
+
+export function isValidInternalNavigationUrl(value: string): boolean {
+  return (
+    value.startsWith('/') &&
+    !value.startsWith('//') &&
+    !/[\\\s\p{Cc}]/u.test(value) &&
+    value.length <= 2048
+  )
+}
+
+export function isSelfCustomNavigationUrl(value: string, id: string): boolean {
+  try {
+    const pathname = new URL(value, 'http://localhost').pathname.replace(
+      /\/+$/,
+      ''
+    )
+    return pathname === `/custom/${id}`
+  } catch {
+    return false
+  }
+}
+
+export function toInternalRouterLink(rawUrl: string): {
+  to: string
+  search?: Record<string, string>
+  hash?: string
+} {
+  if (!rawUrl.includes('?') && !rawUrl.includes('#')) {
+    return { to: rawUrl }
+  }
+  const parsed = new URL(rawUrl, 'http://localhost')
+  const searchEntries = [...parsed.searchParams.entries()]
+  const search =
+    searchEntries.length > 0 ? Object.fromEntries(searchEntries) : undefined
+  const hash = parsed.hash ? parsed.hash.slice(1) : undefined
+  return {
+    to: parsed.pathname,
+    ...(search ? { search } : {}),
+    ...(hash ? { hash } : {}),
+  }
+}
+
+export const customNavigationEntrySchema = z
+  .object({
+    group: z.enum(['general', 'personal']).optional(),
+    id: customNavigationIdSchema,
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((value) => [...value].length <= 80),
+    target: z.enum(['external', 'internal']).optional(),
+    url: z.string().trim().max(2048),
+  })
+  .superRefine((entry, ctx) => {
+    if (entry.target === 'internal') {
+      if (
+        !isValidInternalNavigationUrl(entry.url) ||
+        isSelfCustomNavigationUrl(entry.url, entry.id)
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['url'],
+        })
       }
-    }),
-})
+      return
+    }
+    if (!isValidExternalNavigationUrl(entry.url)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['url'],
+      })
+    }
+  })
 
 export type CustomNavigationEntry = z.infer<typeof customNavigationEntrySchema>
 

@@ -1,7 +1,6 @@
 package console_setting
 
 import (
-	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -36,9 +35,7 @@ func ValidateWalletButtons(raw string) error {
 				return common.NewMessage("Enter an HTTP or HTTPS URL without embedded credentials (up to 2048 characters)")
 			}
 		case "internal":
-			parsed, err := url.Parse(button.URL)
-			if err != nil || !strings.HasPrefix(button.URL, "/") || strings.HasPrefix(button.URL, "//") ||
-				parsed.IsAbs() || parsed.Host != "" || strings.ContainsAny(button.URL, "\\ \t\r\n") || len(button.URL) > 2048 {
+			if !validInternalNavigationURL(button.URL) {
 				return common.NewMessage("Choose a valid internal page")
 			}
 		default:

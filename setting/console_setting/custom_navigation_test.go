@@ -14,6 +14,9 @@ func TestValidateCustomNavigation(t *testing.T) {
 		{"empty list", `[]`, ""},
 		{"general group", `[{"id":"docs","name":"Docs","url":"https://example.com","group":"general"}]`, ""},
 		{"personal group", `[{"id":"docs","name":"Docs","url":"https://example.com","group":"personal"}]`, ""},
+		{"explicit external target", `[{"id":"docs","name":"Docs","target":"external","url":"https://example.com","group":"general"}]`, ""},
+		{"internal target", `[{"id":"pricing","name":"模型广场","target":"internal","url":"/pricing","group":"general"},{"id":"wallet","name":"充值","target":"internal","url":"/wallet?tab=redeem#top","group":"personal"}]`, ""},
+		{"invalid target", `[{"id":"docs","name":"Docs","target":"popup","url":"https://example.com"}]`, "Choose an external link or an internal page"},
 		{"invalid group", `[{"id":"docs","name":"Docs","url":"https://example.com","group":"admin"}]`, "Navigation group must be General or Personal"},
 		{"multiple pages", `[{"id":"help-1","name":"帮助中心","url":"https://example.com/help?q=1#intro"},{"id":"status_2","name":"Status","url":"http://localhost:8080"}]`, ""},
 		{"invalid JSON", `{`, "Invalid custom navigation configuration"},
@@ -38,10 +41,17 @@ func TestValidateCustomNavigation(t *testing.T) {
 
 func TestCustomNavigationURLValidation(t *testing.T) {
 	for _, address := range []string{"javascript:alert(1)", "data:text/html,test", "//example.com", "/dashboard", "https:///missing-host", "https://user:secret@example.com", "https://example.com/\n", "https://example.com/\\evil", "https://example.com/" + strings.Repeat("a", 2048)} {
-		t.Run(address, func(t *testing.T) {
+		t.Run("external/"+address, func(t *testing.T) {
 			raw, err := common.Marshal([]map[string]string{{"id": "docs", "name": "Docs", "url": address}})
 			require.NoError(t, err)
 			assert.EqualError(t, ValidateCustomNavigation(string(raw)), "Enter an HTTP or HTTPS URL without embedded credentials (up to 2048 characters)")
+		})
+	}
+	for _, address := range []string{"", "javascript:alert(1)", "data:text/html,test", "https://example.com", "//example.com", "/\\example.com", "/path\n", "/path\x00", "/custom/docs", "/custom/docs/?q=1", "/" + strings.Repeat("a", 2048)} {
+		t.Run("internal/"+address, func(t *testing.T) {
+			raw, err := common.Marshal([]map[string]string{{"id": "docs", "name": "Docs", "target": "internal", "url": address}})
+			require.NoError(t, err)
+			assert.EqualError(t, ValidateCustomNavigation(string(raw)), "Choose a valid internal page")
 		})
 	}
 }

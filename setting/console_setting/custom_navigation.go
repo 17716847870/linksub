@@ -14,10 +14,11 @@ var customNavigationID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 // ValidateCustomNavigation validates the ordered list published to console users.
 func ValidateCustomNavigation(raw string) error {
 	var entries []struct {
-		ID    string `json:"id"`
-		Name  string `json:"name"`
-		URL   string `json:"url"`
-		Group string `json:"group"`
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Target string `json:"target"`
+		URL    string `json:"url"`
+		Group  string `json:"group"`
 	}
 	if err := common.UnmarshalJsonStr(raw, &entries); err != nil || entries == nil {
 		return common.NewMessage("Invalid custom navigation configuration")
@@ -37,8 +38,17 @@ func ValidateCustomNavigation(raw string) error {
 		if strings.TrimSpace(entry.Name) == "" || utf8.RuneCountInString(entry.Name) > 80 {
 			return common.NewMessage("Navigation name must contain 1 to 80 characters")
 		}
-		if !validExternalNavigationURL(entry.URL) {
-			return common.NewMessage("Enter an HTTP or HTTPS URL without embedded credentials (up to 2048 characters)")
+		switch entry.Target {
+		case "", "external":
+			if !validExternalNavigationURL(entry.URL) {
+				return common.NewMessage("Enter an HTTP or HTTPS URL without embedded credentials (up to 2048 characters)")
+			}
+		case "internal":
+			if !validInternalNavigationURL(entry.URL) || isSelfCustomNavigationPath(entry.URL, entry.ID) {
+				return common.NewMessage("Choose a valid internal page")
+			}
+		default:
+			return common.NewMessage("Choose an external link or an internal page")
 		}
 	}
 	return nil
@@ -52,4 +62,21 @@ func validExternalNavigationURL(value string) bool {
 		(parsed.Scheme == "https" || parsed.Scheme == "http") &&
 		strings.HasPrefix(value, parsed.Scheme+"://") &&
 		!strings.ContainsAny(value, "\\ \t\r\n") && len(value) <= 2048
+}
+
+// Shared by sidebar internal links and wallet buttons; destinations must be
+// site-relative paths that cannot resolve to another origin.
+func validInternalNavigationURL(value string) bool {
+	parsed, err := url.Parse(value)
+	return err == nil && strings.HasPrefix(value, "/") && !strings.HasPrefix(value, "//") &&
+		!parsed.IsAbs() && parsed.Host == "" &&
+		!strings.ContainsAny(value, "\\ \t\r\n") && len(value) <= 2048
+}
+
+func isSelfCustomNavigationPath(value, id string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return false
+	}
+	return strings.TrimRight(parsed.Path, "/") == "/custom/"+id
 }

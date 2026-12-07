@@ -56,15 +56,19 @@ export function WalletButtonsSection(props: { value: string }) {
   const { t } = useTranslation()
   const update = useUpdateOption()
   const sidebar = useSidebarData()
-  const pages = sidebar.navGroups
-    .filter((group) => group.id !== 'admin')
-    .flatMap((group) =>
-      group.items.flatMap((item) =>
-        'url' in item && typeof item.url === 'string'
-          ? [{ title: item.title, url: item.url }]
-          : []
-      )
-    )
+  const pages = [
+    ...new Map(
+      sidebar.navGroups
+        .filter((group) => group.id !== 'admin')
+        .flatMap((group) =>
+          group.items.flatMap((item) =>
+            'url' in item && typeof item.url === 'string'
+              ? [[item.url, { title: item.title, url: item.url }] as const]
+              : []
+          )
+        )
+    ).values(),
+  ]
   const { form, handleSubmit, handleReset, isDirty, isSubmitting } =
     useSettingsForm<{ entries: WalletButton[] }>({
       defaultValues: { entries: parseWalletButtons(props.value) },

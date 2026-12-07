@@ -104,6 +104,7 @@ it('adds a named page, saves a stable ID and refreshes status', async () => {
       id: expect.stringMatching(/^[a-zA-Z0-9_-]+$/),
       name: 'Knowledge base',
       group: 'general',
+      target: 'external',
       url: 'https://docs.example.com/help',
     },
   ])
@@ -252,3 +253,77 @@ it('saves a changed navigation group while preserving its ID and URL', async () 
     },
   ])
 })
+
+it('adds an internal page from preset options and supports custom in-site paths', async () => {
+  const user = userEvent.setup()
+  await renderSettings()
+
+  await user.click(screen.getByRole('button', { name: 'Add navigation' }))
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Navigation destination' }),
+    'internal'
+  )
+  await user.type(screen.getByLabelText('Navigation name'), 'Model prices')
+  await user.click(screen.getByLabelText('Internal page path'))
+  await user.click(
+    screen.getByRole('option', { name: 'Model Square (/pricing)' })
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Add navigation' }))
+  await user.selectOptions(
+    screen.getAllByRole('combobox', { name: 'Navigation destination' })[1],
+    'internal'
+  )
+  await user.type(screen.getAllByLabelText('Navigation name')[1], 'Redeem')
+  await user.type(
+    screen.getAllByLabelText('Internal page path')[1],
+    '/wallet?tab=redeem'
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+  const payload = vi.mocked(api.put).mock.calls[0][1] as { value: string }
+  expect(JSON.parse(payload.value)).toEqual([
+    {
+      id: expect.stringMatching(/^[a-zA-Z0-9_-]+$/),
+      name: 'Model prices',
+      group: 'general',
+      target: 'internal',
+      url: '/pricing',
+    },
+    {
+      id: expect.stringMatching(/^[a-zA-Z0-9_-]+$/),
+      name: 'Redeem',
+      group: 'general',
+      target: 'internal',
+      url: '/wallet?tab=redeem',
+    },
+  ])
+})
+
+it.each(['https://example.com', '//example.com', 'javascript:alert(1)', ''])(
+  'rejects invalid internal page path %s',
+  async (invalidPath) => {
+    const user = userEvent.setup()
+    await renderSettings()
+    await user.click(screen.getByRole('button', { name: 'Add navigation' }))
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Navigation destination' }),
+      'internal'
+    )
+    await user.type(screen.getByLabelText('Navigation name'), 'Bad internal')
+    if (invalidPath) {
+      fireEvent.change(screen.getByLabelText('Internal page path'), {
+        target: { value: invalidPath },
+      })
+    }
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(screen.getByLabelText('Internal page path')).toHaveAttribute(
+        'aria-invalid',
+        'true'
+      )
+    )
+    expect(api.put).not.toHaveBeenCalled()
+  }
+)

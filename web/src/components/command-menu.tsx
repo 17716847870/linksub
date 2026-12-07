@@ -33,6 +33,7 @@ import {
 } from '@/components/ui/command'
 import { useSearch } from '@/context/search-provider'
 import { useTheme } from '@/context/theme-provider'
+import { toInternalRouterLink } from '@/features/custom-navigation/lib/config'
 import { useSidebarView } from '@/hooks/use-sidebar-view'
 
 import { ScrollArea } from './ui/scroll-area'
@@ -65,12 +66,26 @@ export function CommandMenu() {
               <CommandGroup key={group.id || group.title} heading={group.title}>
                 {group.items.map((navItem) => {
                   if (navItem.url) {
+                    const linkTarget =
+                      typeof navItem.url === 'string'
+                        ? toInternalRouterLink(navItem.url)
+                        : {
+                            to: navItem.url,
+                            search: undefined,
+                            hash: undefined,
+                          }
                     return (
                       <CommandItem
-                        key={`${navItem.title}-${navItem.url}`}
+                        key={navItem.id ?? `${navItem.title}-${navItem.url}`}
                         value={navItem.title}
                         onSelect={() => {
-                          runCommand(() => navigate({ to: navItem.url }))
+                          runCommand(() =>
+                            navigate({
+                              to: linkTarget.to,
+                              search: linkTarget.search as never,
+                              hash: linkTarget.hash,
+                            })
+                          )
                         }}
                       >
                         <div className='flex size-4 items-center justify-center'>

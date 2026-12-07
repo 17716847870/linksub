@@ -18,32 +18,60 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
-import { customNavigationEntrySchema } from '@/features/custom-navigation/lib/config'
+import {
+  customNavigationIdSchema,
+  isSelfCustomNavigationUrl,
+  isValidExternalNavigationUrl,
+  isValidInternalNavigationUrl,
+} from '@/features/custom-navigation/lib/config'
 
 export function createCustomNavigationSchema(t: (key: string) => string) {
   return z.object({
     entries: z
       .array(
-        customNavigationEntrySchema.extend({
-          name: z
-            .string()
-            .trim()
-            .min(1, t('Navigation name must contain 1 to 80 characters'))
-            .refine(
-              (value) => [...value].length <= 80,
-              t('Navigation name must contain 1 to 80 characters')
-            ),
-          url: z
-            .string()
-            .trim()
-            .refine(
-              (value) =>
-                customNavigationEntrySchema.shape.url.safeParse(value).success,
-              t(
-                'Enter an HTTP or HTTPS URL without embedded credentials (up to 2048 characters)'
-              )
-            ),
-        })
+        z
+          .object({
+            group: z.enum(['general', 'personal']).optional(),
+            id: customNavigationIdSchema,
+            name: z
+              .string()
+              .trim()
+              .min(1, t('Navigation name must contain 1 to 80 characters'))
+              .refine(
+                (value) => [...value].length <= 80,
+                t('Navigation name must contain 1 to 80 characters')
+              ),
+            target: z
+              .enum(['external', 'internal'], {
+                error: t('Choose an external link or an internal page'),
+              })
+              .optional(),
+            url: z.string().trim(),
+          })
+          .superRefine((entry, ctx) => {
+            if (entry.target === 'internal') {
+              if (
+                !isValidInternalNavigationUrl(entry.url) ||
+                isSelfCustomNavigationUrl(entry.url, entry.id)
+              ) {
+                ctx.addIssue({
+                  code: 'custom',
+                  path: ['url'],
+                  message: t('Choose a valid internal page'),
+                })
+              }
+              return
+            }
+            if (!isValidExternalNavigationUrl(entry.url)) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['url'],
+                message: t(
+                  'Enter an HTTP or HTTPS URL without embedded credentials (up to 2048 characters)'
+                ),
+              })
+            }
+          })
       )
       .max(50, t('Custom navigation supports up to 50 entries')),
   })

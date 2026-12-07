@@ -30,6 +30,7 @@ import {
   FlaskConical,
   Key,
   LayoutDashboard,
+  Link2,
   ListTodo,
   MessageSquare,
   PlugZap,
@@ -45,10 +46,36 @@ import {
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
-import type { SidebarBadges, SidebarData } from '@/components/layout/types'
-import { parseCustomNavigation } from '@/features/custom-navigation/lib/config'
+import type {
+  NavLink,
+  SidebarBadges,
+  SidebarData,
+} from '@/components/layout/types'
+import {
+  parseCustomNavigation,
+  type CustomNavigationEntry,
+} from '@/features/custom-navigation/lib/config'
 import { useStatus } from '@/hooks/use-status'
 import { ROLE } from '@/lib/roles'
+
+function toCustomSidebarItem(entry: CustomNavigationEntry): NavLink {
+  if (entry.target === 'internal') {
+    return {
+      id: `custom:${entry.id}`,
+      title: entry.name,
+      url: entry.url,
+      icon: Link2,
+      ignoreModuleConfig: true,
+    }
+  }
+  return {
+    id: `custom:${entry.id}`,
+    title: entry.name,
+    url: `/custom/${entry.id}`,
+    icon: Globe,
+    ignoreModuleConfig: true,
+  }
+}
 
 /**
  * Root navigation groups for the application sidebar.
@@ -127,11 +154,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
           ...customNavigation
             .filter((entry) => (entry.group ?? 'general') === 'general')
-            .map((entry) => ({
-              title: entry.name,
-              url: `/custom/${entry.id}`,
-              icon: Globe,
-            })),
+            .map(toCustomSidebarItem),
         ],
       },
       {
@@ -160,11 +183,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
           ...customNavigation
             .filter((entry) => entry.group === 'personal')
-            .map((entry) => ({
-              title: entry.name,
-              url: `/custom/${entry.id}`,
-              icon: Globe,
-            })),
+            .map(toCustomSidebarItem),
         ],
       },
       {

@@ -933,4 +933,5 @@ export const STATIC_I18N_KEYS = [
   'Sculptural handmade matte porcelain vase resting on travertine stone, crisp softbox studio lighting casting gentle geometric shadows, clean neutral palette, high-end product photography',
   'Celestial Observatory · Starlight',
   'Ancient brass astrolabe and glowing star charts inside a domed mountain observatory open to the Milky Way, warm candlelight contrasting with deep indigo night sky, finely detailed concept art',
+  'No matching built-in pages',
 ] as const

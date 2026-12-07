@@ -46,6 +46,7 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from '@/components/ui/sidebar'
+import { toInternalRouterLink } from '@/features/custom-navigation/lib/config'
 
 import { checkIsActive } from '../lib/url-utils'
 import type {
@@ -71,7 +72,7 @@ export function NavGroup({ title, items }: NavGroupProps) {
       </SidebarGroupLabel>
       <SidebarMenu>
         {items.map((item) => {
-          const key = `${item.title}-${item.url || item.type}`
+          const key = item.id ?? `${item.title}-${item.url || item.type}`
 
           // Special handling: dynamic chat presets list
           if (item.type === 'chat-presets') {
@@ -122,6 +123,10 @@ function NavBadge({ children }: { children: ReactNode }) {
  */
 function SidebarMenuLink({ item, href }: { item: NavLink; href: string }) {
   const { isMobile, setOpenMobile } = useSidebar()
+  const linkTarget =
+    typeof item.url === 'string'
+      ? toInternalRouterLink(item.url)
+      : { to: item.url, search: undefined, hash: undefined }
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -129,7 +134,9 @@ function SidebarMenuLink({ item, href }: { item: NavLink; href: string }) {
         tooltip={item.title}
         render={
           <Link
-            to={item.url}
+            to={linkTarget.to}
+            search={linkTarget.search as never}
+            hash={linkTarget.hash}
             preload={isMobile ? false : undefined}
             onClick={() => setOpenMobile(false)}
           />

@@ -220,6 +220,10 @@ function isNavItemVisible(
     return userChat.chat !== false
   }
 
+  if (item.ignoreModuleConfig) {
+    return true
+  }
+
   // Handle direct link type
   if ('url' in item && item.url) {
     const configUrls = item.configUrls ?? [item.url]

@@ -18,12 +18,16 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
-import { customNavigationEntrySchema } from '@/features/custom-navigation/lib/config'
+import {
+  customNavigationIdSchema,
+  isValidExternalNavigationUrl,
+  isValidInternalNavigationUrl,
+} from '@/features/custom-navigation/lib/config'
 
 function walletButtonSchema(t: (key: string) => string) {
   return z
     .object({
-      id: customNavigationEntrySchema.shape.id,
+      id: customNavigationIdSchema,
       name: z
         .string()
         .trim()
@@ -39,9 +43,7 @@ function walletButtonSchema(t: (key: string) => string) {
     })
     .superRefine((button, ctx) => {
       if (button.target === 'external') {
-        if (
-          !customNavigationEntrySchema.shape.url.safeParse(button.url).success
-        ) {
+        if (!isValidExternalNavigationUrl(button.url)) {
           ctx.addIssue({
             code: 'custom',
             path: ['url'],
@@ -52,12 +54,7 @@ function walletButtonSchema(t: (key: string) => string) {
         }
         return
       }
-      if (
-        !button.url.startsWith('/') ||
-        button.url.startsWith('//') ||
-        /[\\\s\p{Cc}]/u.test(button.url) ||
-        button.url.length > 2048
-      ) {
+      if (!isValidInternalNavigationUrl(button.url)) {
         ctx.addIssue({
           code: 'custom',
           path: ['url'],

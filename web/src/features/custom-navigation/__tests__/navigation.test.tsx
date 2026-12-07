@@ -17,15 +17,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { cleanup, render, renderHook, screen } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import { useSidebarConfig } from '@/hooks/use-sidebar-config'
 import { useSidebarData } from '@/hooks/use-sidebar-data'
 import { api } from '@/lib/api'
 
 import { CustomNavigationPage } from '..'
-import { parseCustomNavigation } from '../lib/config'
+import { parseCustomNavigation, toInternalRouterLink } from '../lib/config'
 
 let client: QueryClient
 const entries = [
@@ -148,6 +156,10 @@ it.each([
   '{}',
   'null',
   '[{"id":"docs","name":"Docs","url":"javascript:alert(1)"}]',
+  '[{"id":"docs","name":"Docs","target":"internal","url":"https://example.com"}]',
+  '[{"id":"docs","name":"Docs","target":"internal","url":"//example.com"}]',
+  '[{"id":"docs","name":"Docs","target":"internal","url":"/custom/docs"}]',
+  '[{"id":"docs","name":"Docs","target":"popup","url":"https://example.com"}]',
 ])('ignores malformed configuration %s', (raw) => {
   expect(parseCustomNavigation(raw)).toEqual([])
 })
@@ -175,4 +187,100 @@ it('shows an error when configuration cannot be loaded', async () => {
     await screen.findByText('Oops! Something went wrong')
   ).toBeInTheDocument()
   expect(document.querySelector('iframe')).not.toBeInTheDocument()
+})
+
+it('links internal custom navigation items directly and keeps them visible regardless of module toggles', () => {
+  client.setQueryData(['status'], {
+    CustomNavigation: JSON.stringify([
+      {
+        id: 'pricing-link',
+        name: 'Model prices',
+        target: 'internal',
+        url: '/pricing',
+        group: 'general',
+      },
+      {
+        id: 'wallet-shortcut',
+        name: 'Top up',
+        target: 'internal',
+        url: '/wallet?tab=redeem',
+        group: 'personal',
+      },
+    ]),
+    SidebarModulesAdmin: JSON.stringify({
+      personal: { enabled: true, topup: false },
+    }),
+  })
+  const { result } = renderHook(
+    () => useSidebarConfig(useSidebarData().navGroups),
+    { wrapper: Wrapper }
+  )
+  expect(
+    result.current.find((group) => group.id === 'general')?.items.at(-1)
+  ).toEqual(
+    expect.objectContaining({
+      id: 'custom:pricing-link',
+      title: 'Model prices',
+      url: '/pricing',
+    })
+  )
+  expect(
+    result.current.find((group) => group.id === 'personal')?.items.at(-1)
+  ).toEqual(
+    expect.objectContaining({
+      id: 'custom:wallet-shortcut',
+      title: 'Top up',
+      url: '/wallet?tab=redeem',
+    })
+  )
+})
+
+it('redirects legacy /custom/:id visits to the internal route when switched to internal', async () => {
+  client.setQueryData(['status'], {
+    CustomNavigation: JSON.stringify([
+      {
+        id: 'about-link',
+        name: 'About us',
+        target: 'internal',
+        url: '/about?from=sidebar#contact',
+        group: 'personal',
+      },
+    ]),
+  })
+  const root = createRootRoute()
+  const customRoute = createRoute({
+    getParentRoute: () => root,
+    path: '/custom/$navigationId',
+    component: () => <CustomNavigationPage navigationId='about-link' />,
+  })
+  const aboutRoute = createRoute({
+    getParentRoute: () => root,
+    path: '/about',
+    component: () => <h1>About destination</h1>,
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([customRoute, aboutRoute]),
+    history: createMemoryHistory({ initialEntries: ['/custom/about-link'] }),
+  })
+  await router.load()
+  render(
+    <Wrapper>
+      <RouterProvider router={router} />
+    </Wrapper>
+  )
+  expect(
+    await screen.findByRole('heading', { name: 'About destination' })
+  ).toBeVisible()
+  expect(router.state.location.pathname).toBe('/about')
+  expect(router.state.location.hash).toBe('contact')
+  expect(document.querySelector('iframe')).not.toBeInTheDocument()
+})
+
+it('splits query parameters and hashes for internal router links', () => {
+  expect(toInternalRouterLink('/pricing')).toEqual({ to: '/pricing' })
+  expect(toInternalRouterLink('/wallet?tab=redeem#code')).toEqual({
+    to: '/wallet',
+    search: { tab: 'redeem' },
+    hash: 'code',
+  })
 })
