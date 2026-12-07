@@ -333,6 +333,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PATCH /api/studio/items/:id":        accessTokenSessionRule,
 	"DELETE /api/studio/items/:id":       accessTokenSessionRule,
 	"POST /api/studio/items/:id/sync":    accessTokenSessionRule,
+	"GET /api/studio/items/:id/content":  accessTokenSessionRule,
+	"HEAD /api/studio/items/:id/content": accessTokenSessionRule,
 	"GET /api/studio/media/:name":        accessTokenSessionRule,
 	"GET /api/studio/plaza":              accessTokenSessionRule,
 	"GET /api/studio/plaza/:id/content":  accessTokenSessionRule,

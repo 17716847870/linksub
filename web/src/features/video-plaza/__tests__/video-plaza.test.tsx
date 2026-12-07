@@ -17,9 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import type { StudioPlazaResponse } from '@/features/studio/types'
 
@@ -55,6 +55,10 @@ describe('VideoPlaza', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     plazaApiMocks.unshareStudioPlazaVideo.mockResolvedValue()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
   })
 
   test('renders 7-day retention and Studio-only notice without any file upload control', async () => {
@@ -119,6 +123,114 @@ describe('VideoPlaza', () => {
 
     await waitFor(() =>
       expect(plazaApiMocks.unshareStudioPlazaVideo).toHaveBeenCalledWith(55)
+    )
+  })
+
+  test('defers offscreen video loading via IntersectionObserver and enforces single active playback', async () => {
+    const user = userEvent.setup()
+    const observerCallbacks: Array<{
+      cb: IntersectionObserverCallback
+      elements: Element[]
+    }> = []
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null
+      readonly rootMargin = '200px 0px'
+      readonly thresholds = [0]
+      private record: { cb: IntersectionObserverCallback; elements: Element[] }
+
+      constructor(cb: IntersectionObserverCallback) {
+        this.record = { cb, elements: [] }
+        observerCallbacks.push(this.record)
+      }
+
+      observe(el: Element): void {
+        this.record.elements.push(el)
+      }
+
+      unobserve(): void {}
+      disconnect(): void {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return []
+      }
+    }
+
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver)
+
+    const now = Math.floor(Date.now() / 1000)
+    plazaApiMocks.getStudioPlazaVideos.mockResolvedValue({
+      items: [1, 2, 3, 4].map((id) => ({
+        id,
+        mode: 'text_to_video',
+        model: 'muse-video',
+        vendor: 'Muse',
+        prompt: `Shared clip #${id}`,
+        params: { duration: '6s' },
+        video_url: `/api/studio/plaza/${id}/content?exp=1800000000&sig=test`,
+        author_name: 'Alice Creator',
+        is_owner: false,
+        can_unshare: false,
+        shared_at: now - id * 60,
+        created_at: now - id * 60,
+        expires_at: now + 6 * 86400,
+      })),
+      total: 4,
+      models: ['muse-video'],
+      retention_days: 7,
+    })
+
+    const { container } = renderVideoPlaza()
+    expect(await screen.findByText('Shared clip #4')).toBeInTheDocument()
+
+    const videos = [...container.querySelectorAll('video')]
+    expect(videos).toHaveLength(4)
+
+    // First 3 above-the-fold videos load metadata eagerly without loading="lazy".
+    for (let i = 0; i < 3; i++) {
+      expect(videos[i].getAttribute('loading')).toBeNull()
+      expect(videos[i].getAttribute('preload')).toBe('metadata')
+      expect(videos[i].getAttribute('src')).toBe(
+        `/api/studio/plaza/${i + 1}/content?exp=1800000000&sig=test`
+      )
+    }
+
+    // 4th offscreen video sets loading="lazy" and defers src/preload until entering viewport.
+    expect(videos[3].getAttribute('loading')).toBe('lazy')
+    expect(videos[3].getAttribute('preload')).toBe('none')
+    expect(videos[3].getAttribute('src')).toBeNull()
+
+    // Once the 4th card enters the viewport, src and preload="metadata" activate.
+    act(() => {
+      for (const record of observerCallbacks) {
+        for (const el of record.elements) {
+          record.cb(
+            [{ isIntersecting: true, target: el } as IntersectionObserverEntry],
+            {} as IntersectionObserver
+          )
+        }
+      }
+    })
+    expect(videos[3].getAttribute('preload')).toBe('metadata')
+    expect(videos[3].getAttribute('src')).toBe(
+      '/api/studio/plaza/4/content?exp=1800000000&sig=test'
+    )
+
+    // Playing video 2 pauses video 1; opening preview pauses video 2 and uses preload="auto".
+    const pauseFirst = vi.spyOn(videos[0], 'pause').mockImplementation(() => {})
+    const pauseSecond = vi
+      .spyOn(videos[1], 'pause')
+      .mockImplementation(() => {})
+    fireEvent.play(videos[0])
+    fireEvent.play(videos[1])
+    expect(pauseFirst).toHaveBeenCalledTimes(1)
+
+    const previewButtons = screen.getAllByRole('button', { name: 'Preview' })
+    await user.click(previewButtons[0])
+    expect(pauseSecond).toHaveBeenCalledTimes(1)
+
+    const dialogVideos = [...document.querySelectorAll('video')]
+    expect(dialogVideos.some((v) => v.getAttribute('preload') === 'auto')).toBe(
+      true
     )
   })
 })

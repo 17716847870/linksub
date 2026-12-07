@@ -55,10 +55,12 @@ import {
   getStudioPlazaVideos,
   unshareStudioPlazaVideo,
 } from '@/features/studio/api'
+import { StudioVideoPlayer } from '@/features/studio/components/studio-video-player'
 import {
   STUDIO_RETENTION_DAYS,
   STUDIO_RETENTION_SECONDS,
 } from '@/features/studio/constants'
+import { pauseActiveStudioVideo } from '@/features/studio/lib/video-playback'
 import type { StudioPlazaItem } from '@/features/studio/types'
 import { toIntlLocale } from '@/i18n/languages'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -108,6 +110,7 @@ export function VideoPlaza() {
 
   const plazaQuery = useQuery({
     queryKey: ['studio-plaza', mineOnly, selectedModel, deferredKeyword, page],
+    staleTime: 30_000,
     queryFn: () =>
       getStudioPlazaVideos({
         mine: mineOnly,
@@ -213,7 +216,7 @@ export function VideoPlaza() {
     bodyContent = (
       <div className='mx-auto max-w-7xl space-y-4'>
         <div className='grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3'>
-          {items.map((item) => {
+          {items.map((item, index) => {
             const retentionInfo = formatPlazaRetention(item, t)
             const sharedLabel = new Date(item.shared_at * 1000).toLocaleString(
               locale,
@@ -231,11 +234,9 @@ export function VideoPlaza() {
                 className='bg-card group flex flex-col overflow-hidden rounded-xl border shadow-xs transition-shadow hover:shadow-md'
               >
                 <div className='bg-muted/40 relative aspect-video w-full overflow-hidden border-b'>
-                  <video
+                  <StudioVideoPlayer
                     src={item.video_url}
-                    controls
-                    playsInline
-                    preload='metadata'
+                    lazy={index >= 3}
                     width={640}
                     height={360}
                     className='size-full object-cover'
@@ -258,7 +259,10 @@ export function VideoPlaza() {
                       variant='secondary'
                       className='bg-background/85 backdrop-blur'
                       aria-label={t('Preview')}
-                      onClick={() => setPreviewItem(item)}
+                      onClick={() => {
+                        pauseActiveStudioVideo()
+                        setPreviewItem(item)
+                      }}
                     >
                       <Expand className='size-3' aria-hidden='true' />
                     </Button>
@@ -601,12 +605,10 @@ export function VideoPlaza() {
         {previewItem && (
           <div className='space-y-4'>
             <div className='bg-muted/40 flex max-h-[60vh] items-center justify-center overflow-hidden rounded-lg border'>
-              <video
+              <StudioVideoPlayer
                 key={previewItem.video_url}
                 src={previewItem.video_url}
-                controls
-                playsInline
-                preload='metadata'
+                preload='auto'
                 width={1280}
                 height={720}
                 className='max-h-[58vh] w-full object-contain'

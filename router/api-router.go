@@ -489,6 +489,8 @@ func SetApiRouter(router *gin.Engine) {
 	)
 	{
 		studioMediaContentRoute.GET("/media/:name", controller.GetStudioMedia)
+		studioMediaContentRoute.GET("/items/:id/content", controller.GetStudioItemVideoContent)
+		studioMediaContentRoute.HEAD("/items/:id/content", controller.GetStudioItemVideoContent)
 		studioMediaContentRoute.GET("/plaza/:id/content", controller.GetStudioPlazaVideoContent)
 		studioMediaContentRoute.HEAD("/plaza/:id/content", controller.GetStudioPlazaVideoContent)
 	}

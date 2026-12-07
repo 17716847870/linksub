@@ -32,19 +32,21 @@ import (
 )
 
 const (
-	studioMediaPrefix         = "/api/studio/media/"
-	studioMediaMaxBytes       = 25 << 20
-	studioMaxMediaPerItem     = 16
-	studioMaxPromptRunes      = 12000
-	studioMaxGroupNameLen     = 100
-	studioMaxGroupDescLen     = 500
-	studioDefaultMediaPath    = "data/studio_media"
-	studioCleanupInterval     = 10 * time.Minute
-	studioCleanupBatchSize    = 200
-	studioSignedURLTTLSeconds = 6 * 3600
-	studioMediaCapScope       = "studio_media_v1"
-	studioPlazaCapScope       = "studio_plaza_v1"
-	studioCapabilitySigLen    = 43 // base64.RawURLEncoding length of 32-byte HMAC-SHA256
+	studioMediaPrefix            = "/api/studio/media/"
+	studioMediaMaxBytes          = 25 << 20
+	studioMaxMediaPerItem        = 16
+	studioMaxPromptRunes         = 12000
+	studioMaxGroupNameLen        = 100
+	studioMaxGroupDescLen        = 500
+	studioDefaultMediaPath       = "data/studio_media"
+	studioCleanupInterval        = 10 * time.Minute
+	studioCleanupBatchSize       = 200
+	studioSignedURLTTLSeconds    = 6 * 3600
+	studioSignedURLBucketSeconds = 3600
+	studioMediaCapScope          = "studio_media_v1"
+	studioItemVideoCapScope      = "studio_item_video_v1"
+	studioPlazaCapScope          = "studio_plaza_v1"
+	studioCapabilitySigLen       = 43 // base64.RawURLEncoding length of 32-byte HMAC-SHA256
 )
 
 var (
@@ -202,7 +204,9 @@ func verifyStudioCapability(rawExp, rawSig, scope string, parts ...string) bool 
 }
 
 func buildStudioSignedURL(basePath, scope string, expiresAt int64, parts ...string) string {
-	exp := common.GetTimestamp() + studioSignedURLTTLSeconds
+	now := common.GetTimestamp()
+	bucketEnd := ((now / studioSignedURLBucketSeconds) + 1) * studioSignedURLBucketSeconds
+	exp := bucketEnd + studioSignedURLTTLSeconds
 	if expiresAt > 0 && expiresAt < exp {
 		exp = expiresAt
 	}
@@ -412,6 +416,7 @@ func hydrateStudioItem(userId int, item *model.StudioItem) StudioItemResponse {
 	status := item.Status
 	progress := item.Progress
 	failReason := item.FailReason
+	expiresAt := item.CreatedAt + model.StudioRetentionSeconds
 
 	if item.TaskID != "" {
 		task, exists, err := model.GetByTaskId(userId, item.TaskID)
@@ -430,14 +435,13 @@ func hydrateStudioItem(userId int, item *model.StudioItem) StudioItemResponse {
 				})
 			}
 			if task.Status == model.TaskStatusSuccess {
-				if hydrated := buildTaskStudioMedia(task); len(hydrated) > 0 {
+				if hydrated := buildTaskStudioMedia(item, task, expiresAt); len(hydrated) > 0 {
 					media = hydrated
 				}
 			}
 		}
 	}
 
-	expiresAt := item.CreatedAt + model.StudioRetentionSeconds
 	ownerStr := strconv.Itoa(userId)
 	for i := range media {
 		if rest, ok := strings.CutPrefix(strings.TrimSpace(media[i].URL), studioMediaPrefix); ok {
@@ -508,11 +512,40 @@ func validateStudioVideoForPlaza(userId int, kind, taskID string, requireComplet
 	return ""
 }
 
-func buildTaskStudioMedia(task *model.Task) []StudioMediaAsset {
+func buildStudioItemVideoURL(item *model.StudioItem, expiresAt int64) string {
+	if item == nil || item.ID <= 0 || item.UserId <= 0 {
+		return ""
+	}
+	userStr := strconv.Itoa(item.UserId)
+	signed := buildStudioSignedURL(
+		fmt.Sprintf("/api/studio/items/%d/content", item.ID),
+		studioItemVideoCapScope,
+		expiresAt,
+		userStr,
+		strconv.FormatInt(item.ID, 10),
+	)
+	if strings.Contains(signed, "?") {
+		return signed + "&uid=" + userStr
+	}
+	return signed
+}
+
+func buildTaskStudioMedia(item *model.StudioItem, task *model.Task, expiresAt int64) []StudioMediaAsset {
 	assets := make([]StudioMediaAsset, 0, 2)
+	primaryVideoKey := resolveTaskVideoArtifactKey(task)
+	itemVideoURL := buildStudioItemVideoURL(item, expiresAt)
 	if artifacts, err := projectTaskArtifacts(task); err == nil && len(artifacts) > 0 {
 		for _, artifact := range artifacts {
 			if artifact.Type != "video" && artifact.Type != "image" {
+				continue
+			}
+			if artifact.Type == model.StudioKindVideo && artifact.Key == primaryVideoKey && itemVideoURL != "" {
+				warmStudioTaskVideoCacheAsync(task, artifact.Key)
+				assets = append(assets, StudioMediaAsset{
+					Kind:     artifact.Type,
+					MimeType: artifact.MimeType,
+					URL:      itemVideoURL,
+				})
 				continue
 			}
 			contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, artifact.Key)
@@ -527,7 +560,14 @@ func buildTaskStudioMedia(task *model.Task) []StudioMediaAsset {
 		}
 	}
 	if len(assets) == 0 && legacyVideoAvailable(task) {
-		if contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, "video"); buildErr == nil {
+		if itemVideoURL != "" && primaryVideoKey != "" {
+			warmStudioTaskVideoCacheAsync(task, primaryVideoKey)
+			assets = append(assets, StudioMediaAsset{
+				Kind:     model.StudioKindVideo,
+				MimeType: "video/mp4",
+				URL:      itemVideoURL,
+			})
+		} else if contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, "video"); buildErr == nil {
 			assets = append(assets, StudioMediaAsset{
 				Kind:     model.StudioKindVideo,
 				MimeType: "video/mp4",
@@ -1123,10 +1163,55 @@ func DeleteStudioItem(c *gin.Context) {
 		return
 	}
 	removeOwnedStudioMediaFiles(userId, deleted.MediaJSON)
+	removeStudioCachedTaskVideos(deleted.TaskID)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 	})
+}
+
+func GetStudioItemVideoContent(c *gin.Context) {
+	itemId, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemId <= 0 {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	var ownerUserId int
+	if viewerUserId := c.GetInt("id"); viewerUserId > 0 {
+		if rawUID := strings.TrimSpace(c.Query("uid")); rawUID != "" && rawUID != strconv.Itoa(viewerUserId) {
+			c.Header("Cache-Control", "private, no-store")
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		ownerUserId = viewerUserId
+	} else {
+		rawUID := c.Query("uid")
+		uid, uidErr := strconv.Atoi(rawUID)
+		if uidErr != nil || uid <= 0 || rawUID != strconv.Itoa(uid) ||
+			!verifyStudioCapability(c.Query("exp"), c.Query("sig"), studioItemVideoCapScope, rawUID, strconv.FormatInt(itemId, 10)) {
+			c.Header("Cache-Control", "private, no-store")
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		ownerUserId = uid
+	}
+
+	item, err := model.GetStudioItemById(ownerUserId, itemId)
+	if err != nil || item == nil || strings.TrimSpace(item.TaskID) == "" {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	task, exists, err := model.GetByTaskId(item.UserId, item.TaskID)
+	if err != nil || !exists || task == nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	artifactKey := resolveTaskVideoArtifactKey(task)
+	if artifactKey == "" {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	serveCachedStudioTaskVideo(c, task, artifactKey)
 }
 
 func GetStudioMedia(c *gin.Context) {
@@ -1234,6 +1319,7 @@ func CleanupExpiredStudioItems() (int, error) {
 		}
 		for _, item := range expired {
 			removeOwnedStudioMediaFiles(item.UserId, item.MediaJSON)
+			removeStudioCachedTaskVideos(item.TaskID)
 		}
 		totalDeleted += len(expired)
 		if len(expired) < studioCleanupBatchSize {
@@ -1241,7 +1327,9 @@ func CleanupExpiredStudioItems() (int, error) {
 		}
 	}
 
-	cleanupExpiredStudioMediaFiles(time.Unix(cutoff, 0))
+	cutoffTime := time.Unix(cutoff, 0)
+	cleanupExpiredStudioMediaFiles(cutoffTime)
+	cleanupExpiredStudioVideoCacheFiles(cutoffTime)
 	return totalDeleted, nil
 }
 
@@ -1300,6 +1388,7 @@ func ListStudioPlazaVideos(c *gin.Context) {
 	authorNames, _ := model.GetStudioAuthorNames(userIds)
 
 	items := make([]StudioPlazaItemResponse, 0, len(result.Items))
+	warmQueued := 0
 	for _, item := range result.Items {
 		params := map[string]any{}
 		if strings.TrimSpace(item.ParamsJSON) != "" {
@@ -1321,6 +1410,16 @@ func ListStudioPlazaVideos(c *gin.Context) {
 			expiresAt,
 			strconv.FormatInt(item.ID, 10),
 		)
+		if warmQueued < studioVideoWarmConcurrency && strings.TrimSpace(item.TaskID) != "" {
+			if _, cached := findStudioCachedVideo(item.TaskID, "video"); !cached {
+				if task, exists, taskErr := model.GetByTaskId(item.UserId, item.TaskID); taskErr == nil && exists && task != nil {
+					if artifactKey := resolveTaskVideoArtifactKey(task); artifactKey != "" {
+						warmStudioTaskVideoCacheAsync(task, artifactKey)
+						warmQueued++
+					}
+				}
+			}
+		}
 		items = append(items, StudioPlazaItemResponse{
 			ID:         item.ID,
 			Mode:       item.Mode,
@@ -1381,7 +1480,7 @@ func GetStudioPlazaVideoContent(c *gin.Context) {
 		return
 	}
 	c.Header("Referrer-Policy", "no-referrer")
-	serveTaskArtifactContent(c, task, artifactKey)
+	serveCachedStudioTaskVideo(c, task, artifactKey)
 }
 
 func UnshareStudioPlazaVideo(c *gin.Context) {

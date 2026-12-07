@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils'
 
 import { STUDIO_RETENTION_SECONDS } from '../constants'
 import type { StudioItem } from '../types'
+import { StudioVideoPlayer } from './studio-video-player'
 
 type StudioPreviewDialogProps = {
   item: StudioItem | null
@@ -174,12 +175,10 @@ export function StudioPreviewDialog(props: StudioPreviewDialogProps) {
         <div className='space-y-4'>
           <div className='bg-muted/40 flex max-h-[60vh] items-center justify-center overflow-hidden rounded-lg border'>
             {activeMedia?.url && activeMedia.kind === 'video' && (
-              <video
+              <StudioVideoPlayer
                 key={activeMedia.url}
                 src={activeMedia.url}
-                controls
-                playsInline
-                preload='metadata'
+                preload='auto'
                 width={1280}
                 height={720}
                 className='max-h-[58vh] w-full object-contain'

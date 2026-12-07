@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +79,8 @@ func setupStudioControllerTest(t *testing.T) *gin.Engine {
 	studio.POST("/items", CreateStudioItem)
 	studio.PATCH("/items/:id", UpdateStudioItem)
 	studio.POST("/items/:id/sync", SyncStudioItem)
+	studio.GET("/items/:id/content", GetStudioItemVideoContent)
+	studio.HEAD("/items/:id/content", GetStudioItemVideoContent)
 	studio.DELETE("/items/:id", DeleteStudioItem)
 	studio.GET("/media/:name", GetStudioMedia)
 	studio.GET("/plaza", ListStudioPlazaVideos)
@@ -292,7 +296,8 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	assert.Equal(t, model.StudioStatusSucceeded, vidResp.Data.Status)
 	assert.Equal(t, "100%", vidResp.Data.Progress)
 	require.Len(t, vidResp.Data.Media, 1)
-	assert.Contains(t, vidResp.Data.Media[0].URL, "/v1/tasks/task_studio_vid_1/artifacts/video/content")
+	assert.Contains(t, vidResp.Data.Media[0].URL, fmt.Sprintf("/api/studio/items/%d/content?", vidResp.Data.ID))
+	assert.Contains(t, vidResp.Data.Media[0].URL, "uid=101")
 
 	// 6. Deleting item also removes local media file and revokes the previously signed URL immediately.
 	delItemRec := doStudioJSON(t, router, 101, http.MethodDelete, fmt.Sprintf("/api/studio/items/%d", itemResp.Data.ID), nil)
@@ -507,12 +512,54 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	require.Len(t, plazaResp.Data.Items, 1)
 	streamSignedURL := plazaResp.Data.Items[0].VideoURL
 
-	// Browser <video> GET & HEAD without Authorization header succeed with 200 OK and exact bytes.
+	// Browser <video> GET & HEAD without Authorization header succeed with 200 OK and exact bytes,
+	// serving from local disk cache with Accept-Ranges, ETag, 206 Partial Content, and 304 Not Modified.
 	videoGetRec := httptest.NewRecorder()
 	router.ServeHTTP(videoGetRec, httptest.NewRequest(http.MethodGet, streamSignedURL, nil))
 	require.Equal(t, http.StatusOK, videoGetRec.Code)
 	assert.Equal(t, mp4Payload, videoGetRec.Body.Bytes())
+	assert.Equal(t, "bytes", videoGetRec.Header().Get("Accept-Ranges"))
+	assert.Equal(t, "private, no-cache", videoGetRec.Header().Get("Cache-Control"))
 	assert.Equal(t, "no-referrer", videoGetRec.Header().Get("Referrer-Policy"))
+	videoETag := videoGetRec.Header().Get("ETag")
+	require.NotEmpty(t, videoETag)
+
+	// HTTP Range seek returns exact 206 Partial Content from local disk cache.
+	rangeReq := httptest.NewRequest(http.MethodGet, streamSignedURL, nil)
+	rangeReq.Header.Set("Range", "bytes=5-14")
+	rangeRec := httptest.NewRecorder()
+	router.ServeHTTP(rangeRec, rangeReq)
+	require.Equal(t, http.StatusPartialContent, rangeRec.Code)
+	assert.Equal(t, mp4Payload[5:15], rangeRec.Body.Bytes())
+	assert.Equal(t, fmt.Sprintf("bytes 5-14/%d", len(mp4Payload)), rangeRec.Header().Get("Content-Range"))
+
+	// Conditional ETag request returns 304 Not Modified with zero body bytes.
+	etagReq := httptest.NewRequest(http.MethodGet, streamSignedURL, nil)
+	etagReq.Header.Set("If-None-Match", videoETag)
+	etagRec := httptest.NewRecorder()
+	router.ServeHTTP(etagRec, etagReq)
+	require.Equal(t, http.StatusNotModified, etagRec.Code)
+	assert.Empty(t, etagRec.Body.Bytes())
+
+	// Studio item video endpoint serves the same cached video via signed URL and rejects unsigned / other-user requests.
+	require.Len(t, streamItemResp.Data.Media, 1)
+	studioItemVideoURL := streamItemResp.Data.Media[0].URL
+	studioVideoGetRec := httptest.NewRecorder()
+	router.ServeHTTP(studioVideoGetRec, httptest.NewRequest(http.MethodGet, studioItemVideoURL, nil))
+	require.Equal(t, http.StatusOK, studioVideoGetRec.Code)
+	assert.Equal(t, mp4Payload, studioVideoGetRec.Body.Bytes())
+	assert.Equal(t, videoETag, studioVideoGetRec.Header().Get("ETag"))
+
+	otherUserStudioVideoReq := httptest.NewRequest(http.MethodGet, studioItemVideoURL, nil)
+	otherUserStudioVideoReq.Header.Set("X-Test-User", "202")
+	otherUserStudioVideoRec := httptest.NewRecorder()
+	router.ServeHTTP(otherUserStudioVideoRec, otherUserStudioVideoReq)
+	assert.Equal(t, http.StatusNotFound, otherUserStudioVideoRec.Code)
+
+	unsignedStudioVideoPath, _, _ := strings.Cut(studioItemVideoURL, "?")
+	unsignedStudioVideoRec := httptest.NewRecorder()
+	router.ServeHTTP(unsignedStudioVideoRec, httptest.NewRequest(http.MethodGet, unsignedStudioVideoPath, nil))
+	assert.Equal(t, http.StatusNotFound, unsignedStudioVideoRec.Code)
 
 	videoHeadRec := httptest.NewRecorder()
 	router.ServeHTTP(videoHeadRec, httptest.NewRequest(http.MethodHead, streamSignedURL, nil))
@@ -543,4 +590,123 @@ func TestStudioGroupsItemsMediaAndIsolation(t *testing.T) {
 	contentAfterUnshareRec := httptest.NewRecorder()
 	router.ServeHTTP(contentAfterUnshareRec, contentAfterUnshareReq)
 	assert.Equal(t, http.StatusNotFound, contentAfterUnshareRec.Code)
+}
+
+func TestStudioVideoCacheSingleflightAndCleanup(t *testing.T) {
+	allowPrivateTaskMediaTest(t)
+	router := setupStudioControllerTest(t)
+
+	videoBytes := bytes.Repeat([]byte("0123456789abcdef"), 256) // 4 KiB deterministic payload
+	var upstreamHits atomic.Int32
+	gate := make(chan struct{})
+	firstHit := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamHits.Add(1) == 1 {
+			firstHit <- struct{}{}
+			<-gate
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", strconv.Itoa(len(videoBytes)))
+		_, _ = w.Write(videoBytes)
+	}))
+	defer upstream.Close()
+
+	require.NoError(t, model.DB.Create(&model.Task{
+		TaskID:   "task_studio_singleflight_1",
+		Platform: constant.TaskPlatform("kling"),
+		Action:   constant.TaskActionTextToVideo,
+		UserId:   101,
+		Status:   model.TaskStatusSuccess,
+		Progress: "100%",
+		PrivateData: model.TaskPrivateData{
+			ResultURL: upstream.URL + "/video.mp4",
+		},
+	}).Error)
+
+	// Create item directly in DB so background pre-warming does not race our controlled singleflight barrier.
+	now := common.GetTimestamp()
+	item := &model.StudioItem{
+		UserId:        101,
+		GroupId:       0,
+		Kind:          model.StudioKindVideo,
+		Mode:          "text_to_video",
+		Model:         "muse-video",
+		Prompt:        "Singleflight cached video",
+		TaskID:        "task_studio_singleflight_1",
+		Status:        model.StudioStatusSucceeded,
+		MediaJSON:     `[]`,
+		SharedToPlaza: true,
+		SharedAt:      now,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	require.NoError(t, model.DB.Create(item).Error)
+
+	plazaSignedURL := buildStudioSignedURL(
+		fmt.Sprintf("/api/studio/plaza/%d/content", item.ID),
+		studioPlazaCapScope,
+		item.CreatedAt+model.StudioRetentionSeconds,
+		strconv.FormatInt(item.ID, 10),
+	)
+	itemSignedURL := buildStudioItemVideoURL(item, item.CreatedAt+model.StudioRetentionSeconds)
+
+	// Fire 4 concurrent Range requests across both Plaza and Studio endpoints; singleflight MUST
+	// coalesce them into exactly 1 upstream fetch while serving every Range request accurately.
+	type rangeResult struct {
+		code int
+		body []byte
+	}
+	ranges := [][2]int{{0, 63}, {64, 127}, {500, 627}, {len(videoBytes) - 32, len(videoBytes) - 1}}
+	results := make([]rangeResult, len(ranges))
+	var wg sync.WaitGroup
+	for i, span := range ranges {
+		targetURL := plazaSignedURL
+		if i%2 == 1 {
+			targetURL = itemSignedURL
+		}
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodGet, targetURL, nil)
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", span[0], span[1]))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			results[i] = rangeResult{code: rec.Code, body: rec.Body.Bytes()}
+		})
+	}
+
+	<-firstHit
+	close(gate)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), upstreamHits.Load(), "concurrent Range requests must coalesce to 1 upstream download")
+	for i, span := range ranges {
+		assert.Equal(t, http.StatusPartialContent, results[i].code)
+		assert.Equal(t, videoBytes[span[0]:span[1]+1], results[i].body)
+	}
+
+	// Subsequent full playback hits local disk cache with zero upstream calls.
+	cachedRec := httptest.NewRecorder()
+	router.ServeHTTP(cachedRec, httptest.NewRequest(http.MethodGet, plazaSignedURL, nil))
+	require.Equal(t, http.StatusOK, cachedRec.Code)
+	assert.Equal(t, videoBytes, cachedRec.Body.Bytes())
+	assert.Equal(t, int32(1), upstreamHits.Load())
+
+	// Deleting the Studio item removes the cached video file immediately.
+	cachedEntry, ok := findStudioCachedVideo(item.TaskID, "video")
+	require.True(t, ok)
+	delRec := doStudioJSON(t, router, 101, http.MethodDelete, fmt.Sprintf("/api/studio/items/%d", item.ID), nil)
+	require.Equal(t, http.StatusOK, delRec.Code)
+	_, statErr := os.Stat(cachedEntry.path)
+	assert.True(t, os.IsNotExist(statErr))
+
+	// Expired cached video files (> 7 days) are also swept by CleanupExpiredStudioItems.
+	require.NoError(t, os.MkdirAll(studioVideoCacheDir(), 0o750))
+	staleVideoPath := filepath.Join(studioVideoCacheDir(), "0123456789abcdef_01234567.mp4")
+	require.NoError(t, os.WriteFile(staleVideoPath, videoBytes, 0o640))
+	oldTime := time.Now().Add(-8 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(staleVideoPath, oldTime, oldTime))
+
+	_, cleanupErr := CleanupExpiredStudioItems()
+	require.NoError(t, cleanupErr)
+	_, statErr = os.Stat(staleVideoPath)
+	assert.True(t, os.IsNotExist(statErr))
 }

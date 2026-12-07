@@ -65,12 +65,14 @@ import {
   STUDIO_RETENTION_SECONDS,
   VIDEO_INSPIRATIONS,
 } from '../constants'
+import { pauseActiveStudioVideo } from '../lib/video-playback'
 import type {
   StudioGridDensity,
   StudioGroup,
   StudioItem,
   StudioKind,
 } from '../types'
+import { StudioVideoPlayer } from './studio-video-player'
 
 type StudioGalleryProps = {
   items: StudioItem[]
@@ -322,11 +324,9 @@ export function StudioGallery(props: StudioGalleryProps) {
                     item.status !== 'failed' &&
                     primaryMedia?.url &&
                     primaryMedia.kind === 'video' && (
-                      <video
+                      <StudioVideoPlayer
                         src={primaryMedia.url}
-                        controls
-                        playsInline
-                        preload='metadata'
+                        lazy={index >= 3}
                         width={640}
                         height={360}
                         className='size-full object-cover'
@@ -404,7 +404,10 @@ export function StudioGallery(props: StudioGalleryProps) {
                         variant='secondary'
                         className='bg-background/85 backdrop-blur'
                         aria-label={t('Preview')}
-                        onClick={() => props.onPreview(item)}
+                        onClick={() => {
+                          pauseActiveStudioVideo()
+                          props.onPreview(item)
+                        }}
                       >
                         <Expand className='size-3' aria-hidden='true' />
                       </Button>
