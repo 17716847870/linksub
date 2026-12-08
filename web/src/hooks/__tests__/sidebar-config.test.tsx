@@ -331,3 +331,16 @@ describe('referral rewards navigation', () => {
     ).toBe(false)
   })
 })
+
+describe('top-up campaigns navigation', () => {
+  it('hides top-up campaigns alongside redemption codes when admin redemption module is disabled', () => {
+    const { result } = sidebarFor({
+      admin: { enabled: true, redemption: false },
+    })
+    const urls = result.current
+      .flatMap((group) => group.items)
+      .flatMap((item) => ('url' in item && item.url ? [item.url] : []))
+    expect(urls).not.toContain('/redemption-codes')
+    expect(urls).not.toContain('/topup-campaigns')
+  })
+})

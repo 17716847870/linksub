@@ -165,55 +165,73 @@ function parseDiscountMap(data: unknown): Record<number, number> {
   )
 }
 
+export interface RefetchTopupInfoOptions {
+  silent?: boolean
+}
+
 export function useTopupInfo() {
   const [topupInfo, setTopupInfo] = useState<TopupInfo | null>(null)
   const [presetAmounts, setPresetAmounts] = useState<PresetAmount[]>([])
   const [loading, setLoading] = useState(true)
+  const [lastFetchedAt, setLastFetchedAt] = useState(0)
 
-  const fetchTopupInfo = useCallback(async () => {
-    try {
-      setLoading(true)
+  const fetchTopupInfo = useCallback(
+    async (options?: RefetchTopupInfoOptions) => {
+      const silent = Boolean(options?.silent)
+      try {
+        if (!silent) {
+          setLoading(true)
+        }
 
-      const response = await getTopupInfo()
+        const response = await getTopupInfo()
 
-      if (!response.success || !response.data) {
-        handleServerError(response)
-        return
+        if (!response.success || !response.data) {
+          if (!silent) {
+            handleServerError(response)
+          }
+          return
+        }
+
+        const processedData: TopupInfo = {
+          ...response.data,
+          pay_methods: parsePaymentMethods(
+            response.data.pay_methods,
+            response.data.stripe_min_topup
+          ),
+          amount_options: parseAmountOptions(response.data.amount_options),
+          discount: parseDiscountMap(response.data.discount),
+          creem_products: parseCreemProducts(response.data.creem_products),
+          waffo_pay_methods: parseWaffoPayMethods(
+            response.data.waffo_pay_methods
+          ),
+        }
+
+        setTopupInfo(processedData)
+
+        if (processedData.amount_options.length > 0) {
+          const customPresets = mergePresetAmounts(
+            processedData.amount_options,
+            processedData.discount || {}
+          )
+          setPresetAmounts(customPresets)
+        } else {
+          const minTopup = getMinTopupAmount(processedData)
+          const defaultPresets = generatePresetAmounts(minTopup)
+          setPresetAmounts(defaultPresets)
+        }
+      } catch (err) {
+        if (!silent) {
+          handleServerError(err)
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false)
+        }
+        setLastFetchedAt((prev) => Math.max(Date.now(), prev + 1))
       }
-
-      const processedData: TopupInfo = {
-        ...response.data,
-        pay_methods: parsePaymentMethods(
-          response.data.pay_methods,
-          response.data.stripe_min_topup
-        ),
-        amount_options: parseAmountOptions(response.data.amount_options),
-        discount: parseDiscountMap(response.data.discount),
-        creem_products: parseCreemProducts(response.data.creem_products),
-        waffo_pay_methods: parseWaffoPayMethods(
-          response.data.waffo_pay_methods
-        ),
-      }
-
-      setTopupInfo(processedData)
-
-      if (processedData.amount_options.length > 0) {
-        const customPresets = mergePresetAmounts(
-          processedData.amount_options,
-          processedData.discount || {}
-        )
-        setPresetAmounts(customPresets)
-      } else {
-        const minTopup = getMinTopupAmount(processedData)
-        const defaultPresets = generatePresetAmounts(minTopup)
-        setPresetAmounts(defaultPresets)
-      }
-    } catch (err) {
-      handleServerError(err)
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+    },
+    []
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -231,6 +249,7 @@ export function useTopupInfo() {
     topupInfo,
     presetAmounts,
     loading,
+    lastFetchedAt,
     refetch: fetchTopupInfo,
   }
 }

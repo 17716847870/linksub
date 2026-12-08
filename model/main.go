@@ -359,6 +359,8 @@ func migrateDB() error {
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
+		&TopUpCampaign{},
+		&TopUpCampaignRecord{},
 		&ReferralRebateAccount{},
 		&ReferralRebate{},
 		&ReferralRebateTransfer{},

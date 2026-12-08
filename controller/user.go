@@ -1392,18 +1392,25 @@ func TopUp(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	quota, err := model.Redeem(req.Key, id)
+	result, err := model.RedeemWithDetail(req.Key, id)
 	if err != nil {
 		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
 		common.ApiErrorT(c, "Redemption failed, please try again later")
 		logger.LogError(c, common.LogText("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"success": true,
 		"message": "",
-		"data":    quota,
-	})
+		"data":    result.TotalQuota,
+	}
+	if result.BonusQuota > 0 {
+		resp["base_quota"] = result.BaseQuota
+		resp["bonus_quota"] = result.BonusQuota
+		resp["campaign_id"] = result.CampaignId
+		resp["campaign_name"] = result.CampaignName
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 type UpdateUserSettingRequest struct {

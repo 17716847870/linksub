@@ -122,6 +122,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/referrals", controller.GetReferralOverview)
 				selfRoute.POST("/referrals/transfer", middleware.UserCriticalRateLimit("referral-transfer"), controller.TransferReferralRebate)
 				selfRoute.GET("/topup/info", controller.GetTopUpInfo)
+				selfRoute.GET("/topup/campaign/banner", controller.GetTopUpCampaignBanner)
 				selfRoute.GET("/topup/self", controller.GetUserTopUps)
 				selfRoute.POST("/topup", middleware.CriticalRateLimit(), controller.TopUp)
 				selfRoute.POST("/pay", middleware.CriticalRateLimit(), controller.RequestEpay)
@@ -335,6 +336,17 @@ func SetApiRouter(router *gin.Engine) {
 			redemptionRoute.PUT("/", controller.UpdateRedemption)
 			redemptionRoute.DELETE("/invalid", controller.DeleteInvalidRedemption)
 			redemptionRoute.DELETE("/:id", controller.DeleteRedemption)
+		}
+		topUpCampaignRoute := apiRouter.Group("/topup_campaign")
+		topUpCampaignRoute.Use(middleware.AdminAuth())
+		{
+			topUpCampaignRoute.GET("/", controller.AdminListTopUpCampaigns)
+			topUpCampaignRoute.GET("/:id", controller.AdminGetTopUpCampaign)
+			topUpCampaignRoute.GET("/:id/records", controller.AdminListTopUpCampaignRecords)
+			topUpCampaignRoute.POST("/", controller.AdminCreateTopUpCampaign)
+			topUpCampaignRoute.PUT("/:id", controller.AdminUpdateTopUpCampaign)
+			topUpCampaignRoute.PATCH("/:id/status", controller.AdminUpdateTopUpCampaignStatus)
+			topUpCampaignRoute.DELETE("/:id", controller.AdminDeleteTopUpCampaign)
 		}
 		handlePermissionRoute(apiRouter.Group("", middleware.DisableCache(), middleware.AdminAuth()), http.MethodGet, "/audit", authz.AuditRead, controller.GetAuditLogs)
 		apiRouter.GET("/audit/self", middleware.DisableCache(), middleware.UserAuth(), controller.GetAuditLogs)

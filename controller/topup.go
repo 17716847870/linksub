@@ -97,6 +97,25 @@ func GetTopUpInfo(c *gin.Context) {
 		}
 	}
 
+	var activeCampaign *model.PublicTopUpCampaign
+	var upcomingCampaign *model.PublicTopUpCampaign
+	if complianceConfirmed {
+		now := common.GetTimestamp()
+		var err error
+		activeCampaign, err = model.GetActiveTopUpCampaign(now)
+		if err != nil {
+			common.SysError(common.LogText("failed to load active top-up campaign: %s", err.Error()))
+		}
+		if activeCampaign == nil {
+			bannerCampaign, bannerErr := model.GetBannerTopUpCampaign(now)
+			if bannerErr != nil {
+				common.SysError(common.LogText("failed to load upcoming top-up campaign: %s", bannerErr.Error()))
+			} else if bannerCampaign != nil && bannerCampaign.Phase == model.TopUpCampaignPhaseUpcoming {
+				upcomingCampaign = bannerCampaign
+			}
+		}
+	}
+
 	data := gin.H{
 		"enable_online_topup":              isEpayTopUpEnabled(),
 		"enable_stripe_topup":              isStripeTopUpEnabled(),
@@ -106,6 +125,8 @@ func GetTopUpInfo(c *gin.Context) {
 		"enable_redemption":                complianceConfirmed,
 		"payment_compliance_confirmed":     complianceConfirmed,
 		"payment_compliance_terms_version": operation_setting.CurrentComplianceTermsVersion,
+		"active_campaign":                  activeCampaign,
+		"upcoming_campaign":                upcomingCampaign,
 		"waffo_pay_methods": func() any {
 			if enableWaffo {
 				return setting.GetWaffoPayMethods()

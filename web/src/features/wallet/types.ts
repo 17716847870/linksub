@@ -20,6 +20,8 @@ For commercial licensing, please contact support@quantumnous.com
 // Wallet Type Definitions
 // ============================================================================
 
+import type { PublicTopUpCampaign } from '@/features/topup-campaigns/types'
+
 /**
  * Generic API response
  */
@@ -33,7 +35,12 @@ export interface ApiResponse<T = unknown> {
  * Standard API response types
  */
 export type TopupInfoResponse = ApiResponse<TopupInfo>
-export type RedemptionResponse = ApiResponse<number>
+export type RedemptionResponse = ApiResponse<number> & {
+  base_quota?: number
+  bonus_quota?: number
+  campaign_id?: number
+  campaign_name?: string
+}
 export type AmountResponse = ApiResponse<string>
 export type PaymentResponse = ApiResponse<Record<string, unknown>> & {
   url?: string
@@ -156,6 +163,10 @@ export interface TopupInfo {
   payment_compliance_confirmed?: boolean
   /** Current compliance terms version */
   payment_compliance_terms_version?: string
+  /** Currently active redemption top-up campaign, if any */
+  active_campaign?: PublicTopUpCampaign | null
+  /** Upcoming warmup top-up campaign currently previewed, if any */
+  upcoming_campaign?: PublicTopUpCampaign | null
 }
 
 /**

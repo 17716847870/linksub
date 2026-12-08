@@ -84,6 +84,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/referrals":                      accessTokenScopeRule("wallet:read"),
 	"POST /api/user/referrals/transfer":            accessTokenScopeRule("wallet:write"),
 	"GET /api/user/topup/info":                     accessTokenScopeRule("wallet:read"),
+	"GET /api/user/topup/campaign/banner":          accessTokenScopeRule("wallet:read"),
 	"GET /api/user/topup/self":                     accessTokenScopeRule("wallet:read"),
 	"POST /api/user/topup":                         accessTokenScopeRule("wallet:write"),
 	"POST /api/user/pay":                           accessTokenScopeRule("wallet:write"),
@@ -248,6 +249,15 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/redemption/":           accessTokenScopeRule("redemption:write"),
 	"DELETE /api/redemption/invalid": accessTokenScopeRule("redemption:write"),
 	"DELETE /api/redemption/:id":     accessTokenScopeRule("redemption:write"),
+
+	// router/api-router.go: /api/topup_campaign
+	"GET /api/topup_campaign/":             accessTokenScopeRule("billing:read"),
+	"GET /api/topup_campaign/:id":          accessTokenScopeRule("billing:read"),
+	"GET /api/topup_campaign/:id/records":  accessTokenScopeRule("billing:read"),
+	"POST /api/topup_campaign/":            accessTokenScopeRule("billing:write"),
+	"PUT /api/topup_campaign/:id":          accessTokenScopeRule("billing:write"),
+	"PATCH /api/topup_campaign/:id/status": accessTokenScopeRule("billing:write"),
+	"DELETE /api/topup_campaign/:id":       accessTokenScopeRule("billing:write"),
 
 	// router/api-router.go: /api/audit, /api/log, /api/data
 	"GET /api/audit/self":                       accessTokenScopeRule("usage:read"),

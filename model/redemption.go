@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/shopspring/decimal"
 
 	"gorm.io/gorm"
 )
@@ -133,21 +134,40 @@ func GetRedemptionById(id int) (*Redemption, error) {
 	return &redemption, err
 }
 
+type RedeemResult struct {
+	RedemptionId int    `json:"redemption_id"`
+	BaseQuota    int    `json:"base_quota"`
+	BonusQuota   int    `json:"bonus_quota"`
+	TotalQuota   int    `json:"total_quota"`
+	CampaignId   int    `json:"campaign_id,omitempty"`
+	CampaignName string `json:"campaign_name,omitempty"`
+}
+
 func Redeem(key string, userId int) (quota int, err error) {
+	result, err := RedeemWithDetail(key, userId)
+	if err != nil {
+		return 0, err
+	}
+	return result.TotalQuota, nil
+}
+
+func RedeemWithDetail(key string, userId int) (*RedeemResult, error) {
 	if key == "" {
-		return 0, errors.New("redemption code not provided")
+		return nil, errors.New("redemption code not provided")
 	}
 	if userId == 0 {
-		return 0, errors.New("invalid user id")
+		return nil, errors.New("invalid user id")
 	}
 	redemption := &Redemption{}
+	var result RedeemResult
 
 	keyCol := "`key`"
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		keyCol = `"key"`
 	}
 	common.RandomSleep()
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		now := common.GetTimestamp()
 		err := lockForUpdate(tx).Where(keyCol+" = ?", key).First(redemption).Error
 		if err != nil {
 			return errors.New("invalid redemption code")
@@ -155,38 +175,126 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if redemption.Status != common.RedemptionCodeStatusEnabled {
 			return errors.New("redemption code already used")
 		}
-		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
+		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < now {
 			return errors.New("redemption code expired")
 		}
 		// Compare-and-swap on status: only the transaction that flips
 		// enabled -> used may credit quota, so a concurrent redeem of the
 		// same code loses here even without a row lock (e.g. on SQLite).
-		result := tx.Model(&Redemption{}).
+		updateResult := tx.Model(&Redemption{}).
 			Where("id = ? AND status = ?", redemption.Id, common.RedemptionCodeStatusEnabled).
 			Updates(map[string]any{
-				"redeemed_time": common.GetTimestamp(),
+				"redeemed_time": now,
 				"status":        common.RedemptionCodeStatusUsed,
 				"used_user_id":  userId,
 			})
-		if result.Error != nil {
-			return result.Error
+		if updateResult.Error != nil {
+			return updateResult.Error
 		}
-		if result.RowsAffected == 0 {
+		if updateResult.RowsAffected == 0 {
 			return errors.New("redemption code already used")
 		}
-		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
+
+		campaign, err := findActiveTopUpCampaignForUpdate(tx, now)
+		if err != nil {
 			return err
 		}
-		_, err = creditReferralRebate(tx, &ReferralRebate{RedemptionId: &redemption.Id, Source: "redemption", InviteeId: userId, CreditedQuota: redemption.Quota})
+		var matchedRule *TopUpCampaignRule
+		var bonusQuota int
+		if campaign != nil {
+			matchedRule, bonusQuota, err = MatchTopUpCampaignRule(campaign.Rules, redemption.Quota)
+			if err != nil {
+				return err
+			}
+		}
+
+		totalQuota := redemption.Quota
+		if bonusQuota > 0 {
+			totalQuota, err = common.WalletQuotaFromDecimalStrict(
+				decimal.NewFromInt(int64(redemption.Quota)).Add(decimal.NewFromInt(int64(bonusQuota))),
+			)
+			if err != nil {
+				return ErrWalletQuotaLimitExceeded
+			}
+		}
+
+		if err := creditTopUpQuota(tx, userId, totalQuota, nil); err != nil {
+			return err
+		}
+
+		result = RedeemResult{
+			RedemptionId: redemption.Id,
+			BaseQuota:    redemption.Quota,
+			BonusQuota:   bonusQuota,
+			TotalQuota:   totalQuota,
+		}
+
+		if campaign != nil && matchedRule != nil && bonusQuota > 0 {
+			result.CampaignId = campaign.Id
+			result.CampaignName = campaign.Name
+
+			record := &TopUpCampaignRecord{
+				CampaignId:   campaign.Id,
+				CampaignName: campaign.Name,
+				UserId:       userId,
+				RedemptionId: redemption.Id,
+				BaseQuota:    redemption.Quota,
+				BonusQuota:   bonusQuota,
+				RuleMatch:    matchedRule.MatchType,
+				BonusType:    matchedRule.BonusType,
+				BonusPercent: matchedRule.BonusPercent,
+			}
+			if err := tx.Create(record).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&TopUpCampaign{}).
+				Where("id = ?", campaign.Id).
+				Updates(map[string]any{
+					"total_redemptions": gorm.Expr("total_redemptions + 1"),
+					"total_base_quota":  gorm.Expr("total_base_quota + ?", redemption.Quota),
+					"total_bonus_quota": gorm.Expr("total_bonus_quota + ?", bonusQuota),
+				}).Error; err != nil {
+				return err
+			}
+			if !campaign.ExcludeReferralRebate {
+				_, err = creditReferralRebate(tx, &ReferralRebate{
+					RedemptionId:  &redemption.Id,
+					Source:        "redemption",
+					InviteeId:     userId,
+					CreditedQuota: redemption.Quota,
+				})
+				return err
+			}
+			return nil
+		}
+
+		_, err = creditReferralRebate(tx, &ReferralRebate{
+			RedemptionId:  &redemption.Id,
+			Source:        "redemption",
+			InviteeId:     userId,
+			CreditedQuota: redemption.Quota,
+		})
 		return err
 	})
 	if err != nil {
 		common.SysError(common.LogText("redemption failed: %s", err.Error()))
-		return 0, ErrRedeemFailed
+		return nil, ErrRedeemFailed
 	}
-	syncCreditUserQuotaCache(userId, redemption.Quota, common.LogText("redemption"))
-	RecordLog(userId, LogTypeTopup, common.NewMessage("Topped up {{quota}} with a redemption code, code ID {{id}}", map[string]any{"quota": logger.FormatQuota(redemption.Quota), "id": redemption.Id}))
-	return redemption.Quota, nil
+	syncCreditUserQuotaCache(userId, result.TotalQuota, common.LogText("redemption"))
+	if result.BonusQuota > 0 {
+		RecordLog(userId, LogTypeTopup, common.NewMessage(
+			"Topped up {{quota}} with a redemption code (code ID {{id}}), plus {{bonus}} bonus from campaign {{campaign}}",
+			map[string]any{
+				"quota":    logger.FormatQuota(result.BaseQuota),
+				"id":       redemption.Id,
+				"bonus":    logger.FormatQuota(result.BonusQuota),
+				"campaign": result.CampaignName,
+			},
+		))
+	} else {
+		RecordLog(userId, LogTypeTopup, common.NewMessage("Topped up {{quota}} with a redemption code, code ID {{id}}", map[string]any{"quota": logger.FormatQuota(result.BaseQuota), "id": redemption.Id}))
+	}
+	return &result, nil
 }
 
 func (redemption *Redemption) Insert() error {

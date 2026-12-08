@@ -39,6 +39,7 @@ import {
   ServerCog,
   Settings,
   ShieldCheck,
+  Sparkles,
   Ticket,
   User,
   Users,
@@ -214,6 +215,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Redemption Codes'),
             url: '/redemption-codes',
             icon: Ticket,
+          },
+          {
+            title: t('Top-up Campaigns'),
+            url: '/topup-campaigns',
+            icon: Sparkles,
           },
           {
             title: t('Subscriptions'),

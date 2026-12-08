@@ -513,6 +513,12 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'redemption.update': 'Updated a redemption code',
   'redemption.delete': 'Deleted a redemption code',
   'redemption.delete_invalid': 'Deleted invalid redemption codes',
+  // Top-up campaigns
+  'topup_campaign.create': 'Created top-up campaign {{name}} (ID: {{id}})',
+  'topup_campaign.update': 'Updated top-up campaign {{name}} (ID: {{id}})',
+  'topup_campaign.status_update':
+    'Updated status of top-up campaign {{name}} (ID: {{id}})',
+  'topup_campaign.delete': 'Deleted top-up campaign {{name}} (ID: {{id}})',
   // Prefill groups
   'prefill_group.create': 'Created a prefill group',
   'prefill_group.update': 'Updated a prefill group',

@@ -194,6 +194,8 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Admin permissions updated')
     case 'provider_id':
       return t('Provider ID')
+    case 'exclude_referral_rebate':
+      return t('Exclude from referral rebates')
     default:
       return key
   }

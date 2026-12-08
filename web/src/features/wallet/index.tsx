@@ -16,10 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQueryClient } from '@tanstack/react-query'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
+import { getCampaignNextTransitionDelayMs } from '@/features/topup-campaigns/lib/rules'
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { getSelf } from '@/lib/api'
@@ -30,6 +32,7 @@ import { CreemConfirmDialog } from './components/dialogs/creem-confirm-dialog'
 import { PaymentConfirmDialog } from './components/dialogs/payment-confirm-dialog'
 import { RechargeFormCard } from './components/recharge-form-card'
 import { SubscriptionPlansCard } from './components/subscription-plans-card'
+import { TopUpCampaignCard } from './components/topup-campaign-card'
 import { WalletStatsCard } from './components/wallet-stats-card'
 import { DEFAULT_DISCOUNT_RATE, PAYMENT_TYPES } from './constants'
 import {
@@ -77,9 +80,16 @@ export function Wallet(props: WalletProps) {
     useState<CreemProduct | null>(null)
   const [showSubscriptionPanel, setShowSubscriptionPanel] = useState(true)
 
+  const queryClient = useQueryClient()
   const { status } = useStatus()
   const { currency } = useSystemConfig()
-  const { topupInfo, presetAmounts, loading: topupLoading } = useTopupInfo()
+  const {
+    topupInfo,
+    presetAmounts,
+    loading: topupLoading,
+    lastFetchedAt: topupLastFetchedAt,
+    refetch: refetchTopupInfo,
+  } = useTopupInfo()
 
   // Calculate effective exchange rate - when display type is USD, use rate of 1
   const effectiveUsdExchangeRate = useMemo(() => {
@@ -209,6 +219,11 @@ export function Wallet(props: WalletProps) {
     const success = await redeemCode(redemptionCode)
     if (success) {
       setRedemptionCode('')
+      void queryClient.invalidateQueries({ queryKey: ['topup-campaigns'] })
+      void queryClient.invalidateQueries({ queryKey: ['topup-campaign'] })
+      void queryClient.invalidateQueries({
+        queryKey: ['topup-campaign-records'],
+      })
       await fetchUser()
     }
   }
@@ -264,6 +279,51 @@ export function Wallet(props: WalletProps) {
     []
   )
 
+  const handleGoToRedeem = useCallback(() => {
+    const input = document.querySelector<HTMLInputElement>('#redemption-code')
+    if (input) {
+      input.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      input.focus()
+    }
+  }, [])
+
+  const walletCampaign =
+    topupInfo?.active_campaign ?? topupInfo?.upcoming_campaign ?? null
+  const walletCampaignId = walletCampaign?.id
+  const walletCampaignPhase = walletCampaign?.phase
+  const walletCampaignStartTime = walletCampaign?.start_time
+  const walletCampaignEndTime = walletCampaign?.end_time
+
+  useEffect(() => {
+    if (
+      !walletCampaignId ||
+      !walletCampaignStartTime ||
+      !walletCampaignEndTime
+    ) {
+      return
+    }
+    const delayMs = getCampaignNextTransitionDelayMs({
+      phase: walletCampaignPhase,
+      start_time: walletCampaignStartTime,
+      end_time: walletCampaignEndTime,
+    })
+    const timer = window.setTimeout(() => {
+      void refetchTopupInfo({ silent: true })
+      void queryClient.invalidateQueries({
+        queryKey: ['topup-campaign-banner'],
+      })
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [
+    walletCampaignId,
+    walletCampaignPhase,
+    walletCampaignStartTime,
+    walletCampaignEndTime,
+    topupLastFetchedAt,
+    refetchTopupInfo,
+    queryClient,
+  ])
+
   return (
     <>
       <SectionPageLayout>
@@ -272,6 +332,11 @@ export function Wallet(props: WalletProps) {
           <div className='mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5'>
             <WalletStatsCard user={user} loading={userLoading} />
             <WalletCustomButtons value={status?.WalletButtons} />
+            <TopUpCampaignCard
+              campaign={walletCampaign}
+              redemptionEnabled={topupInfo?.enable_redemption !== false}
+              onGoToRedeem={handleGoToRedeem}
+            />
 
             <div
               className={

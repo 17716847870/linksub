@@ -45,11 +45,27 @@ export function useRedemption() {
 
       if (response.success && response.data) {
         const quotaAdded = response.data
-        toast.success(
-          i18next.t('Redemption successful! Added: {{quota}}', {
-            quota: formatQuota(quotaAdded),
-          })
-        )
+        const bonusQuota = response.bonus_quota ?? 0
+        const baseQuota = response.base_quota ?? quotaAdded - bonusQuota
+        if (bonusQuota > 0) {
+          toast.success(
+            i18next.t(
+              'Redemption successful! Base {{base}} + {{campaign}} bonus {{bonus}}, total added: {{total}}',
+              {
+                base: formatQuota(baseQuota),
+                campaign: response.campaign_name || i18next.t('campaign'),
+                bonus: formatQuota(bonusQuota),
+                total: formatQuota(quotaAdded),
+              }
+            )
+          )
+        } else {
+          toast.success(
+            i18next.t('Redemption successful! Added: {{quota}}', {
+              quota: formatQuota(quotaAdded),
+            })
+          )
+        }
         await getSelf()
         return true
       }
