@@ -74,6 +74,7 @@ import type {
   StudioItem,
   StudioKind,
   StudioReferenceAsset,
+  StudioReferenceSlot,
   StudioVideoMode,
 } from './types'
 
@@ -863,7 +864,24 @@ export function Studio(props: StudioProps = {}) {
     toast.success(t('Prompt loaded into composer'))
   }
 
-  const handleUseAsReference = async (url: string, label: string) => {
+  const handleUseAsReference = async (
+    url: string,
+    label: string,
+    slot: StudioReferenceSlot = 'image'
+  ) => {
+    const applyReferenceMode = () => {
+      setComposer((prev) => {
+        if (prev.kind === 'video') {
+          const nextVideoMode: StudioVideoMode =
+            slot === 'first_frame' || slot === 'last_frame'
+              ? 'first_last_frame'
+              : 'omni_reference'
+          return { ...prev, videoMode: nextVideoMode }
+        }
+        return { ...prev, imageMode: 'image_to_image' }
+      })
+    }
+
     try {
       const response = await fetch(url, { credentials: 'include' })
       if (!response.ok) {
@@ -873,11 +891,14 @@ export function Studio(props: StudioProps = {}) {
       const mimeType = blob.type || 'image/png'
       const file = new File([blob], label, { type: mimeType })
       const dataUrl = await blobToDataUrl(blob)
-      const previewUrl = URL.createObjectURL(blob)
+      const previewUrl =
+        typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(blob)
+          : dataUrl
 
       const asset: StudioReferenceAsset = {
         id: `ref-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        slot: 'image',
+        slot,
         name: label,
         mimeType,
         previewUrl,
@@ -886,41 +907,21 @@ export function Studio(props: StudioProps = {}) {
         remoteUrl: url,
       }
 
-      setComposer((prev) => {
-        const currentImages = prev.references.filter(
-          (ref) => ref.slot === 'image'
-        )
-        const nextRefs =
-          currentImages.length < STUDIO_MAX_REFERENCE_IMAGES
-            ? [...prev.references, asset]
-            : prev.references
-        if (nextRefs === prev.references) {
-          revokeAssetUrl(asset)
-        }
-        return {
-          ...prev,
-          videoMode: prev.kind === 'video' ? 'omni_reference' : prev.videoMode,
-          imageMode: prev.kind === 'image' ? 'image_to_image' : prev.imageMode,
-          references: nextRefs,
-        }
-      })
+      handleAddReferences([asset])
+      applyReferenceMode()
       promptInputRef.current?.focus()
       toast.success(t('Added to reference assets'))
     } catch {
       const fallbackAsset: StudioReferenceAsset = {
         id: `ref-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        slot: 'image',
+        slot,
         name: label,
         mimeType: 'image/png',
         previewUrl: url,
         remoteUrl: url,
       }
       handleAddReferences([fallbackAsset])
-      setComposer((prev) => ({
-        ...prev,
-        videoMode: prev.kind === 'video' ? 'omni_reference' : prev.videoMode,
-        imageMode: prev.kind === 'image' ? 'image_to_image' : prev.imageMode,
-      }))
+      applyReferenceMode()
       promptInputRef.current?.focus()
       toast.success(t('Added to reference assets'))
     }
@@ -1049,6 +1050,17 @@ export function Studio(props: StudioProps = {}) {
           setComposer((prev) => ({ ...prev, shareToPlaza }))
         }
         onAddReferences={handleAddReferences}
+        onDropGalleryImage={(itemId, slot) => {
+          const matched = items.find((entry) => entry.id === itemId)
+          const media = matched?.media[0]
+          if (matched && media?.kind === 'image' && media.url) {
+            void handleUseAsReference(
+              media.url,
+              `${matched.model}-${matched.id}.png`,
+              slot
+            )
+          }
+        }}
         onRemoveReference={handleRemoveReference}
         onRandomInspiration={handleRandomInspiration}
         onReset={handleResetComposer}

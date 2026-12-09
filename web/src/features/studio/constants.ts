@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 export const STUDIO_MAX_PROMPT_LENGTH = 12000
 export const STUDIO_MAX_REFERENCE_IMAGES = 9
 export const STUDIO_MAX_UPLOAD_MB = 20
+export const STUDIO_GALLERY_IMAGE_DND_MIME =
+  'application/x-studio-gallery-image'
 export const STUDIO_RETENTION_DAYS = 7
 export const STUDIO_RETENTION_SECONDS = STUDIO_RETENTION_DAYS * 24 * 3600
 

@@ -62,6 +62,7 @@ import { cn } from '@/lib/utils'
 
 import {
   IMAGE_INSPIRATIONS,
+  STUDIO_GALLERY_IMAGE_DND_MIME,
   STUDIO_RETENTION_SECONDS,
   VIDEO_INSPIRATIONS,
 } from '../constants'
@@ -339,8 +340,16 @@ export function StudioGallery(props: StudioGalleryProps) {
                     primaryMedia.kind === 'image' && (
                       <button
                         type='button'
+                        draggable
                         className='block size-full cursor-pointer text-left'
                         aria-label={`${t('Preview')} ${item.model}`}
+                        onDragStart={(event) => {
+                          event.dataTransfer.effectAllowed = 'copy'
+                          event.dataTransfer.setData(
+                            STUDIO_GALLERY_IMAGE_DND_MIME,
+                            String(item.id)
+                          )
+                        }}
                         onClick={() => props.onPreview(item)}
                       >
                         <img

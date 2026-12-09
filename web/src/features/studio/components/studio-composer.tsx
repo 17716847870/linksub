@@ -29,11 +29,12 @@ import {
   PenLine,
   RotateCcw,
   Sparkles,
+  Upload,
   Video,
   X,
   Zap,
 } from 'lucide-react'
-import { type RefObject, useId, useRef, useState } from 'react'
+import { type DragEvent, type RefObject, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -65,6 +66,7 @@ import {
   DEFAULT_VIDEO_DURATIONS,
   DEFAULT_VIDEO_RATIOS,
   DEFAULT_VIDEO_RESOLUTIONS,
+  STUDIO_GALLERY_IMAGE_DND_MIME,
   STUDIO_MAX_PROMPT_LENGTH,
   STUDIO_MAX_REFERENCE_IMAGES,
   STUDIO_MAX_UPLOAD_MB,
@@ -102,10 +104,86 @@ type StudioComposerProps = {
   onImageCountChange: (count: number) => void
   onShareToPlazaChange: (share: boolean) => void
   onAddReferences: (assets: StudioReferenceAsset[]) => void
+  onDropGalleryImage?: (itemId: number, slot: StudioReferenceSlot) => void
   onRemoveReference: (id: string) => void
   onRandomInspiration: () => void
   onReset: () => void
   onSubmit: () => void
+}
+
+const ACCEPTED_SLOT_MIME_TYPES: Record<
+  StudioReferenceSlot,
+  ReadonlySet<string>
+> = {
+  image: new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+  ]),
+  first_frame: new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']),
+  last_frame: new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']),
+  video: new Set(['video/mp4', 'video/webm', 'video/quicktime']),
+  audio: new Set([
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/wav',
+    'audio/x-wav',
+    'audio/mp4',
+    'audio/x-m4a',
+    'audio/ogg',
+  ]),
+}
+
+const ACCEPTED_SLOT_EXTENSIONS: Record<
+  StudioReferenceSlot,
+  ReadonlySet<string>
+> = {
+  image: new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']),
+  first_frame: new Set(['.png', '.jpg', '.jpeg', '.webp']),
+  last_frame: new Set(['.png', '.jpg', '.jpeg', '.webp']),
+  video: new Set(['.mp4', '.webm', '.mov']),
+  audio: new Set(['.mp3', '.wav', '.m4a', '.mp4', '.ogg']),
+}
+
+function isImageReferenceSlot(slot: StudioReferenceSlot): boolean {
+  return slot === 'image' || slot === 'first_frame' || slot === 'last_frame'
+}
+
+function isAcceptedStudioFile(slot: StudioReferenceSlot, file: File): boolean {
+  const mime = file.type.trim().toLowerCase()
+  if (mime) {
+    return ACCEPTED_SLOT_MIME_TYPES[slot].has(mime)
+  }
+  const lowerName = file.name.trim().toLowerCase()
+  const dotIdx = lowerName.lastIndexOf('.')
+  if (dotIdx < 0) return false
+  return ACCEPTED_SLOT_EXTENSIONS[slot].has(lowerName.slice(dotIdx))
+}
+
+function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
+  if (!dataTransfer) return false
+  if (dataTransfer.types && [...dataTransfer.types].includes('Files')) {
+    return true
+  }
+  return (dataTransfer.files?.length ?? 0) > 0
+}
+
+function canSlotAcceptDrag(
+  slot: StudioReferenceSlot,
+  dataTransfer: DataTransfer | null
+): boolean {
+  if (!dataTransfer) return false
+  if (hasDraggedFiles(dataTransfer)) return true
+  if (
+    isImageReferenceSlot(slot) &&
+    dataTransfer.types &&
+    [...dataTransfer.types].includes(STUDIO_GALLERY_IMAGE_DND_MIME)
+  ) {
+    return true
+  }
+  return false
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -153,6 +231,9 @@ function resolveQualityLabel(
 export function StudioComposer(props: StudioComposerProps) {
   const { t } = useTranslation()
   const [mentionOpen, setMentionOpen] = useState(false)
+  const [dragActiveSlot, setDragActiveSlot] =
+    useState<StudioReferenceSlot | null>(null)
+  const dragDepthRef = useRef<Partial<Record<StudioReferenceSlot, number>>>({})
   const formId = useId()
   const imageInputRef = useRef<HTMLInputElement | null>(null)
   const videoInputRef = useRef<HTMLInputElement | null>(null)
@@ -260,9 +341,18 @@ export function StudioComposer(props: StudioComposerProps) {
 
   const handleFileSelection = async (
     slot: StudioReferenceSlot,
-    files: FileList | null
+    files: FileList | File[] | null
   ) => {
     if (!files || files.length === 0) return
+
+    const fileList = [...files]
+    const validTypeFiles = fileList.filter((file) =>
+      isAcceptedStudioFile(slot, file)
+    )
+    if (validTypeFiles.length < fileList.length) {
+      toast.error(t('No files match the accepted types.'))
+    }
+    if (validTypeFiles.length === 0) return
 
     const maxBytes = STUDIO_MAX_UPLOAD_MB * 1024 * 1024
     const nextAssets: StudioReferenceAsset[] = []
@@ -270,13 +360,12 @@ export function StudioComposer(props: StudioComposerProps) {
     const existingImageCount = maxRefImages === 1 ? 0 : imageRefs.length
     const remainingImageSlots = Math.max(0, maxRefImages - existingImageCount)
 
-    const fileList = [...files]
     const selectedFiles =
       slot === 'image'
-        ? fileList.slice(0, remainingImageSlots)
-        : fileList.slice(0, 1)
+        ? validTypeFiles.slice(0, remainingImageSlots)
+        : validTypeFiles.slice(0, 1)
 
-    if (slot === 'image' && fileList.length > remainingImageSlots) {
+    if (slot === 'image' && validTypeFiles.length > remainingImageSlots) {
       toast.warning(
         t('Up to {{count}} reference images are allowed.', {
           count: maxRefImages,
@@ -296,7 +385,10 @@ export function StudioComposer(props: StudioComposerProps) {
       }
       try {
         const dataUrl = await readFileAsDataUrl(file)
-        const previewUrl = URL.createObjectURL(file)
+        const previewUrl =
+          typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(file)
+            : dataUrl
         nextAssets.push({
           id: `${slot}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           slot,
@@ -314,6 +406,101 @@ export function StudioComposer(props: StudioComposerProps) {
     if (nextAssets.length > 0) {
       props.onAddReferences(nextAssets)
     }
+  }
+
+  const getSlotDragProps = (slot: StudioReferenceSlot) => ({
+    'data-drag-active': dragActiveSlot === slot ? 'true' : undefined,
+    onDragEnter: (event: DragEvent<HTMLButtonElement>) => {
+      if (!canSlotAcceptDrag(slot, event.dataTransfer)) return
+      event.preventDefault()
+      event.stopPropagation()
+      event.dataTransfer.dropEffect = 'copy'
+      dragDepthRef.current[slot] = (dragDepthRef.current[slot] ?? 0) + 1
+      setDragActiveSlot(slot)
+    },
+    onDragOver: (event: DragEvent<HTMLButtonElement>) => {
+      if (!canSlotAcceptDrag(slot, event.dataTransfer)) return
+      event.preventDefault()
+      event.stopPropagation()
+      event.dataTransfer.dropEffect = 'copy'
+      if ((dragDepthRef.current[slot] ?? 0) === 0) {
+        dragDepthRef.current[slot] = 1
+      }
+      if (dragActiveSlot !== slot) {
+        setDragActiveSlot(slot)
+      }
+    },
+    onDragLeave: () => {
+      const nextDepth = Math.max(0, (dragDepthRef.current[slot] ?? 0) - 1)
+      dragDepthRef.current[slot] = nextDepth
+      if (nextDepth === 0) {
+        setDragActiveSlot((prev) => (prev === slot ? null : prev))
+      }
+    },
+    onDrop: (event: DragEvent<HTMLButtonElement>) => {
+      if (!canSlotAcceptDrag(slot, event.dataTransfer)) return
+      event.preventDefault()
+      event.stopPropagation()
+      dragDepthRef.current[slot] = 0
+      setDragActiveSlot(null)
+      if (event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+        void handleFileSelection(slot, event.dataTransfer.files)
+        return
+      }
+      if (isImageReferenceSlot(slot) && props.onDropGalleryImage) {
+        const rawId = event.dataTransfer.getData(STUDIO_GALLERY_IMAGE_DND_MIME)
+        const itemId = Number.parseInt(rawId, 10)
+        if (Number.isInteger(itemId) && itemId > 0) {
+          props.onDropGalleryImage(itemId, slot)
+        }
+      }
+    },
+  })
+
+  const slotClassName = (slot: StudioReferenceSlot, overflowHidden = false) =>
+    cn(
+      'focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2',
+      overflowHidden && 'overflow-hidden',
+      dragActiveSlot === slot
+        ? 'border-primary bg-primary/10 ring-primary/20 ring-2 [&>*]:pointer-events-none'
+        : 'border-border bg-muted/30 hover:bg-muted/60'
+    )
+
+  const renderImageSlotBody = (
+    slot: StudioReferenceSlot,
+    label: string,
+    previewAsset?: StudioReferenceAsset
+  ) => {
+    if (dragActiveSlot === slot) {
+      return (
+        <>
+          <Upload className='text-primary size-4' aria-hidden='true' />
+          <span className='text-primary text-[11px] leading-tight font-medium'>
+            {t('Drop to upload')}
+          </span>
+        </>
+      )
+    }
+    if (previewAsset) {
+      return (
+        <img
+          src={previewAsset.previewUrl}
+          alt={previewAsset.name}
+          className='absolute inset-0 size-full object-cover'
+        />
+      )
+    }
+    return (
+      <>
+        <ImagePlus
+          className='text-muted-foreground size-4'
+          aria-hidden='true'
+        />
+        <span className='text-muted-foreground text-[11px] leading-tight'>
+          {label}
+        </span>
+      </>
+    )
   }
 
   const insertMention = (assetName: string) => {
@@ -402,7 +589,19 @@ export function StudioComposer(props: StudioComposerProps) {
           </Button>
         </div>
 
-        <div className='bg-card flex min-w-0 flex-1 flex-col gap-3 rounded-2xl border p-3 shadow-sm'>
+        <div
+          className='bg-card flex min-w-0 flex-1 flex-col gap-3 rounded-2xl border p-3 shadow-sm'
+          onDragOver={(event) => {
+            if (hasDraggedFiles(event.dataTransfer)) {
+              event.preventDefault()
+            }
+          }}
+          onDrop={(event) => {
+            if (hasDraggedFiles(event.dataTransfer)) {
+              event.preventDefault()
+            }
+          }}
+        >
           <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
             <div className='flex flex-wrap items-center gap-1'>
               {state.kind === 'video' ? (
@@ -563,27 +762,18 @@ export function StudioComposer(props: StudioComposerProps) {
                     showImageEditSlot) && (
                     <button
                       type='button'
+                      aria-label={t('Reference image')}
+                      title={t('Click or drag image here')}
                       onClick={() => imageInputRef.current?.click()}
-                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                      className={slotClassName('image', true)}
+                      {...getSlotDragProps('image')}
                     >
-                      {maxRefImages === 1 && imageRefs[0] ? (
-                        <img
-                          src={imageRefs[0].previewUrl}
-                          alt={imageRefs[0].name}
-                          className='absolute inset-0 size-full object-cover'
-                        />
-                      ) : (
-                        <>
-                          <ImagePlus
-                            className='text-muted-foreground size-4'
-                            aria-hidden='true'
-                          />
-                          <span className='text-muted-foreground text-[11px] leading-tight'>
-                            {t('Reference image')}
-                          </span>
-                        </>
+                      {renderImageSlotBody(
+                        'image',
+                        t('Reference image'),
+                        maxRefImages === 1 ? imageRefs[0] : undefined
                       )}
-                      {imageRefs.length > 0 && (
+                      {imageRefs.length > 0 && dragActiveSlot !== 'image' && (
                         <Badge
                           variant='secondary'
                           className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px] tabular-nums'
@@ -597,17 +787,34 @@ export function StudioComposer(props: StudioComposerProps) {
                   {showOmniSlots && supportsRefVideo && (
                     <button
                       type='button'
+                      aria-label={t('Reference video')}
+                      title={t('Click or drag file here')}
                       onClick={() => videoInputRef.current?.click()}
-                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                      className={slotClassName('video')}
+                      {...getSlotDragProps('video')}
                     >
-                      <Video
-                        className='text-muted-foreground size-4'
-                        aria-hidden='true'
-                      />
-                      <span className='text-muted-foreground text-[11px] leading-tight'>
-                        {t('Reference video')}
-                      </span>
-                      {videoRef && (
+                      {dragActiveSlot === 'video' ? (
+                        <>
+                          <Upload
+                            className='text-primary size-4'
+                            aria-hidden='true'
+                          />
+                          <span className='text-primary text-[11px] leading-tight font-medium'>
+                            {t('Drop to upload')}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Video
+                            className='text-muted-foreground size-4'
+                            aria-hidden='true'
+                          />
+                          <span className='text-muted-foreground text-[11px] leading-tight'>
+                            {t('Reference video')}
+                          </span>
+                        </>
+                      )}
+                      {videoRef && dragActiveSlot !== 'video' && (
                         <Badge
                           variant='secondary'
                           className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px]'
@@ -621,17 +828,34 @@ export function StudioComposer(props: StudioComposerProps) {
                   {showOmniSlots && supportsRefAudio && (
                     <button
                       type='button'
+                      aria-label={t('Reference audio')}
+                      title={t('Click or drag file here')}
                       onClick={() => audioInputRef.current?.click()}
-                      className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                      className={slotClassName('audio')}
+                      {...getSlotDragProps('audio')}
                     >
-                      <Music
-                        className='text-muted-foreground size-4'
-                        aria-hidden='true'
-                      />
-                      <span className='text-muted-foreground text-[11px] leading-tight'>
-                        {t('Reference audio')}
-                      </span>
-                      {audioRef && (
+                      {dragActiveSlot === 'audio' ? (
+                        <>
+                          <Upload
+                            className='text-primary size-4'
+                            aria-hidden='true'
+                          />
+                          <span className='text-primary text-[11px] leading-tight font-medium'>
+                            {t('Drop to upload')}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Music
+                            className='text-muted-foreground size-4'
+                            aria-hidden='true'
+                          />
+                          <span className='text-muted-foreground text-[11px] leading-tight'>
+                            {t('Reference audio')}
+                          </span>
+                        </>
+                      )}
+                      {audioRef && dragActiveSlot !== 'audio' && (
                         <Badge
                           variant='secondary'
                           className='absolute -top-1.5 -right-1.5 h-4 min-w-4 px-1 text-[10px]'
@@ -646,49 +870,31 @@ export function StudioComposer(props: StudioComposerProps) {
                     <>
                       <button
                         type='button'
+                        aria-label={t('First frame')}
+                        title={t('Click or drag image here')}
                         onClick={() => firstFrameInputRef.current?.click()}
-                        className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                        className={slotClassName('first_frame', true)}
+                        {...getSlotDragProps('first_frame')}
                       >
-                        {firstFrameRef ? (
-                          <img
-                            src={firstFrameRef.previewUrl}
-                            alt={firstFrameRef.name}
-                            className='absolute inset-0 size-full object-cover'
-                          />
-                        ) : (
-                          <>
-                            <ImagePlus
-                              className='text-muted-foreground size-4'
-                              aria-hidden='true'
-                            />
-                            <span className='text-muted-foreground text-[11px] leading-tight'>
-                              {t('First frame')}
-                            </span>
-                          </>
+                        {renderImageSlotBody(
+                          'first_frame',
+                          t('First frame'),
+                          firstFrameRef
                         )}
                       </button>
 
                       <button
                         type='button'
+                        aria-label={t('Last frame')}
+                        title={t('Click or drag image here')}
                         onClick={() => lastFrameInputRef.current?.click()}
-                        className='border-border bg-muted/30 hover:bg-muted/60 focus-visible:ring-ring relative flex h-20 w-20 flex-col items-center justify-center gap-1 overflow-hidden rounded-xl border border-dashed p-1.5 text-center transition-colors outline-none focus-visible:ring-2'
+                        className={slotClassName('last_frame', true)}
+                        {...getSlotDragProps('last_frame')}
                       >
-                        {lastFrameRef ? (
-                          <img
-                            src={lastFrameRef.previewUrl}
-                            alt={lastFrameRef.name}
-                            className='absolute inset-0 size-full object-cover'
-                          />
-                        ) : (
-                          <>
-                            <ImagePlus
-                              className='text-muted-foreground size-4'
-                              aria-hidden='true'
-                            />
-                            <span className='text-muted-foreground text-[11px] leading-tight'>
-                              {t('Last frame')}
-                            </span>
-                          </>
+                        {renderImageSlotBody(
+                          'last_frame',
+                          t('Last frame'),
+                          lastFrameRef
                         )}
                       </button>
                     </>

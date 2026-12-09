@@ -17,10 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { STUDIO_GALLERY_IMAGE_DND_MIME } from '../constants'
 import { Studio } from '../index'
 import type {
   StudioCatalogResponse,
@@ -405,5 +406,142 @@ describe('Studio', () => {
         shared_to_plaza: true,
       })
     )
+  })
+
+  test('supports dragging and dropping image files onto the reference image slot and rejects unsupported file types', async () => {
+    const user = userEvent.setup()
+    renderStudio()
+
+    await screen.findByText('No video creations yet')
+    const creationGroup = screen.getByRole('group', { name: 'Creation type' })
+    await user.click(creationGroup.querySelectorAll('button')[1])
+    await user.click(
+      await screen.findByRole('button', { name: 'Image to image' })
+    )
+
+    const refImageSlot = screen.getByRole('button', { name: 'Reference image' })
+    expect(refImageSlot).not.toHaveAttribute('data-drag-active')
+
+    fireEvent.dragEnter(refImageSlot, {
+      dataTransfer: { types: ['Files'], files: [], dropEffect: 'none' },
+    })
+    expect(refImageSlot).toHaveAttribute('data-drag-active', 'true')
+    expect(screen.getByText('Drop to upload')).toBeInTheDocument()
+
+    // Moving cursor onto an inner child element fires dragenter on child before dragleave on parent
+    // (including Safari/jsdom where relatedTarget is null) and must not flicker off drag state.
+    const innerLabel = screen.getByText('Drop to upload')
+    fireEvent.dragEnter(innerLabel, {
+      dataTransfer: { types: ['Files'], files: [], dropEffect: 'none' },
+    })
+    fireEvent.dragLeave(refImageSlot)
+    expect(refImageSlot).toHaveAttribute('data-drag-active', 'true')
+
+    // Leaving outside the slot clears active drag state.
+    fireEvent.dragLeave(innerLabel)
+    expect(refImageSlot).not.toHaveAttribute('data-drag-active')
+
+    // Unsupported file type on drop is rejected without adding a broken asset.
+    const badFile = new File(['hello'], 'notes.txt', { type: 'text/plain' })
+    fireEvent.drop(refImageSlot, {
+      dataTransfer: { types: ['Files'], files: [badFile] },
+    })
+    expect(screen.queryByText('notes.txt')).not.toBeInTheDocument()
+
+    // Dropping multiple valid images attaches all of them.
+    const pngFile = new File(['png-bytes'], 'scene-1.png', {
+      type: 'image/png',
+    })
+    const webpFile = new File(['webp-bytes'], 'scene-2.webp', {
+      type: 'image/webp',
+    })
+    fireEvent.dragOver(refImageSlot, {
+      dataTransfer: {
+        types: ['Files'],
+        files: [pngFile, webpFile],
+        dropEffect: 'none',
+      },
+    })
+    expect(refImageSlot).toHaveAttribute('data-drag-active', 'true')
+
+    fireEvent.drop(refImageSlot, {
+      dataTransfer: { types: ['Files'], files: [pngFile, webpFile] },
+    })
+    expect(refImageSlot).not.toHaveAttribute('data-drag-active')
+
+    expect(await screen.findByText('scene-1.png')).toBeInTheDocument()
+    expect(screen.getByText('scene-2.webp')).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Remove scene-1.png' })
+    ).toBeInTheDocument()
+  })
+
+  test('supports dragging a generated gallery image onto the reference image slot', async () => {
+    const sampleItem: StudioItem = {
+      id: 88,
+      group_id: 0,
+      kind: 'image',
+      mode: 'text_to_image',
+      model: 'gpt-image-1',
+      vendor: 'OpenAI',
+      token_id: 11,
+      token_name: 'Studio Default Key',
+      prompt: 'Porcelain vase on travertine',
+      params: { size: '1024x1024' },
+      status: 'succeeded',
+      media: [
+        {
+          kind: 'image',
+          url: '/api/studio/media/88_sample.png',
+          mime_type: 'image/png',
+        },
+      ],
+      favorite: false,
+      created_at: 1700000500,
+      updated_at: 1700000500,
+    }
+    studioApiMocks.getStudioItems.mockResolvedValue({
+      items: [sampleItem],
+      total: 1,
+      favorite_total: 0,
+    })
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('offline fallback'))
+
+    renderStudio()
+
+    await screen.findByText('Porcelain vase on travertine')
+    const galleryPreviewBtn = screen.getByRole('button', {
+      name: 'Preview gpt-image-1',
+    })
+    expect(galleryPreviewBtn).toHaveAttribute('draggable', 'true')
+
+    const store = new Map<string, string>()
+    const dataTransfer = {
+      effectAllowed: 'all',
+      dropEffect: 'none',
+      files: [] as unknown as FileList,
+      get types() {
+        return [...store.keys()]
+      },
+      setData: (type: string, val: string) => {
+        store.set(type, val)
+      },
+      getData: (type: string) => store.get(type) ?? '',
+    }
+
+    fireEvent.dragStart(galleryPreviewBtn, { dataTransfer })
+    expect(dataTransfer.getData(STUDIO_GALLERY_IMAGE_DND_MIME)).toBe('88')
+
+    // Video composer's Reference image slot is already visible by default in omni_reference mode.
+    const refImageSlot = screen.getByRole('button', { name: 'Reference image' })
+    fireEvent.dragOver(refImageSlot, { dataTransfer })
+    expect(refImageSlot).toHaveAttribute('data-drag-active', 'true')
+
+    fireEvent.drop(refImageSlot, { dataTransfer })
+    expect(await screen.findByText('gpt-image-1-88.png')).toBeInTheDocument()
+    fetchSpy.mockRestore()
   })
 })
