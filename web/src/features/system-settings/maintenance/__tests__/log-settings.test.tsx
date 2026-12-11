@@ -44,6 +44,8 @@ function Fixture() {
             LogConsumeEnabled: true,
             'log_setting.user_export_enabled': true,
             'log_setting.max_range_days': 30,
+            'log_setting.auto_clean_enabled': false,
+            'log_setting.retention_days': 7,
           }}
         />
       </SettingsPageProvider>
@@ -78,7 +80,7 @@ beforeEach(() => {
   vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 })
 
-test('the page shows the four log modules in order, each with its own controls', async () => {
+test('the page shows the five log modules in order, each with its own controls', async () => {
   await renderSettings()
 
   expect(
@@ -86,6 +88,7 @@ test('the page shows the four log modules in order, each with its own controls',
   ).toEqual([
     'Log recording',
     'Log search and export',
+    'Automatic log cleanup',
     'Clean history logs',
     'Server Log Management',
   ])
@@ -103,6 +106,19 @@ test('the page shows the four log modules in order, each with its own controls',
       name: 'Longest log time range (days)',
     })
   ).toBeVisible()
+  const autoCleanup = screen.getByRole('group', {
+    name: 'Automatic log cleanup',
+  })
+  expect(
+    within(autoCleanup).getByRole('switch', {
+      name: 'Automatically clean expired logs',
+    })
+  ).toBeVisible()
+  expect(
+    within(autoCleanup).getByRole('spinbutton', {
+      name: 'Log retention (days)',
+    })
+  ).toHaveValue(7)
   const cleanup = screen.getByRole('group', { name: 'Clean history logs' })
   expect(
     within(cleanup).getByRole('button', { name: 'Clean logs' })
@@ -180,5 +196,45 @@ test('a time range under one day shows a field error and is not saved', async ()
   await user.click(screen.getByRole('button', { name: 'Save log settings' }))
 
   await waitFor(() => expect(days).toHaveAttribute('aria-invalid', 'true'))
+  expect(api.put).not.toHaveBeenCalled()
+})
+
+test('saving automatic log cleanup settings sends only changed retention options', async () => {
+  const user = userEvent.setup()
+  await renderSettings()
+
+  await user.click(
+    screen.getByRole('switch', { name: 'Automatically clean expired logs' })
+  )
+  const retentionInput = screen.getByRole('spinbutton', {
+    name: 'Log retention (days)',
+  })
+  fireEvent.change(retentionInput, { target: { value: '14' } })
+  await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2))
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'log_setting.auto_clean_enabled',
+    value: true,
+  })
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'log_setting.retention_days',
+    value: 14,
+  })
+})
+
+test('a retention period under one day shows a field error and is not saved', async () => {
+  const user = userEvent.setup()
+  await renderSettings()
+
+  const retentionInput = screen.getByRole('spinbutton', {
+    name: 'Log retention (days)',
+  })
+  fireEvent.change(retentionInput, { target: { value: '0' } })
+  await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+  await waitFor(() =>
+    expect(retentionInput).toHaveAttribute('aria-invalid', 'true')
+  )
   expect(api.put).not.toHaveBeenCalled()
 })

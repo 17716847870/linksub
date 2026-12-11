@@ -53,6 +53,8 @@ const logSettingsSchema = z.object({
   log_setting: z.object({
     user_export_enabled: z.boolean(),
     max_range_days: z.number().int().min(1),
+    auto_clean_enabled: z.boolean(),
+    retention_days: z.number().int().min(1),
   }),
 })
 
@@ -63,6 +65,8 @@ type LogSettingsSectionProps = {
     LogConsumeEnabled: boolean
     'log_setting.user_export_enabled': boolean
     'log_setting.max_range_days': number
+    'log_setting.auto_clean_enabled': boolean
+    'log_setting.retention_days': number
   }
 }
 
@@ -71,6 +75,7 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
   const updateOption = useUpdateOption()
   const recordingTitleId = useId()
   const searchTitleId = useId()
+  const autoCleanupTitleId = useId()
   const formDefaults = useMemo<LogSettingsFormValues>(
     () => ({
       LogConsumeEnabled: props.defaultValues.LogConsumeEnabled,
@@ -78,6 +83,9 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
         user_export_enabled:
           props.defaultValues['log_setting.user_export_enabled'],
         max_range_days: props.defaultValues['log_setting.max_range_days'],
+        auto_clean_enabled:
+          props.defaultValues['log_setting.auto_clean_enabled'],
+        retention_days: props.defaultValues['log_setting.retention_days'],
       },
     }),
     [props.defaultValues]
@@ -99,6 +107,8 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
         values.log_setting.user_export_enabled,
       ],
       ['log_setting.max_range_days', values.log_setting.max_range_days],
+      ['log_setting.auto_clean_enabled', values.log_setting.auto_clean_enabled],
+      ['log_setting.retention_days', values.log_setting.retention_days],
     ] as const
     for (const [key, value] of changes) {
       if (value === props.defaultValues[key]) continue
@@ -199,6 +209,68 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
                     <FormDescription>
                       {t(
                         'The longest time range a user can view at once in the logs and on the dashboard, and the longest range any export can cover.'
+                      )}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </SettingsFormGrid>
+          </div>
+
+          <Separator />
+
+          <div
+            role='group'
+            aria-labelledby={autoCleanupTitleId}
+            className='flex min-w-0 flex-col gap-4'
+          >
+            <h4 id={autoCleanupTitleId} className='font-medium'>
+              {t('Automatic log cleanup')}
+            </h4>
+            <SettingsFormGrid>
+              <FormField
+                control={form.control}
+                name='log_setting.auto_clean_enabled'
+                render={({ field }) => (
+                  <SettingsSwitchItem>
+                    <SettingsSwitchContent>
+                      <FormLabel>
+                        {t('Automatically clean expired logs')}
+                      </FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Runs hourly in small throttled batches on the master node to remove logs older than the retention period without impacting live traffic.'
+                        )}
+                      </FormDescription>
+                    </SettingsSwitchContent>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </SettingsSwitchItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='log_setting.retention_days'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Log retention (days)')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        type='number'
+                        min={1}
+                        step={1}
+                        {...safeNumberFieldProps(field)}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Logs older than this number of days are removed automatically when automatic log cleanup is enabled.'
                       )}
                     </FormDescription>
                     <FormMessage />

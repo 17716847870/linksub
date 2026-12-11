@@ -16,21 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DateTimePicker } from '@/components/datetime-picker'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { formatTimestampToDate } from '@/lib/format'
@@ -73,15 +64,23 @@ function isActiveLogCleanupTask(task: LogCleanupTask | null) {
   return task?.status === 'pending' || task?.status === 'running'
 }
 
+type HistoryLogCleanupProps = {
+  showHeading?: boolean
+  onCompleted?: (deletedCount: number) => void
+}
+
 /**
  * The history log module of the log maintenance page. It deletes the logs
  * created before a chosen time as a background task and shows its progress.
  */
-export function HistoryLogCleanup() {
+export function HistoryLogCleanup(props: HistoryLogCleanupProps) {
   const { t } = useTranslation()
   const titleId = useId()
+  const showHeading = props.showHeading ?? true
+  const onCompletedRef = useRef(props.onCompleted)
+  onCompletedRef.current = props.onCompleted
   const [purgeDate, setPurgeDate] = useState<Date | undefined>(() =>
-    getDateDaysAgo(30)
+    getDateDaysAgo(7)
   )
   const [isStartingLogCleanup, setIsStartingLogCleanup] = useState(false)
   const [logCleanupTask, setLogCleanupTask] = useState<LogCleanupTask | null>(
@@ -149,6 +148,7 @@ export function HistoryLogCleanup() {
                 ? t('{{count}} log entries removed.', { count })
                 : t('No log entries matched the selected time.')
             )
+            onCompletedRef.current?.(count)
           } else if (res.data.status === 'failed') {
             handleServerError(res.data, t('Failed to clean logs'))
           }
@@ -200,20 +200,26 @@ export function HistoryLogCleanup() {
     }
   }
 
+  const confirmDescription = formattedPurgeDate
+    ? `${t('This will permanently remove all log entries created before {{date}}.', { date: formattedPurgeDate })} ${t('This action cannot be undone.')}`
+    : `${t('This will permanently remove log entries before the selected timestamp.')} ${t('This action cannot be undone.')}`
+
   return (
     <div
-      role='group'
-      aria-labelledby={titleId}
+      role={showHeading ? 'group' : undefined}
+      aria-labelledby={showHeading ? titleId : undefined}
       className='flex min-w-0 flex-col gap-4'
     >
-      <div>
-        <h4 id={titleId} className='font-medium'>
-          {t('Clean history logs')}
-        </h4>
-        <p className='text-muted-foreground mt-1 text-xs'>
-          {t('Remove all log entries created before the selected timestamp.')}
-        </p>
-      </div>
+      {showHeading && (
+        <div>
+          <h4 id={titleId} className='font-medium'>
+            {t('Clean history logs')}
+          </h4>
+          <p className='text-muted-foreground mt-1 text-xs'>
+            {t('Remove all log entries created before the selected timestamp.')}
+          </p>
+        </div>
+      )}
       <DateTimePicker value={purgeDate} onChange={setPurgeDate} />
       <div className='flex flex-wrap gap-3'>
         {quickSelectOptions.map((option) => (
@@ -260,36 +266,17 @@ export function HistoryLogCleanup() {
         </div>
       )}
 
-      <AlertDialog open={showConfirmDialog} onOpenChange={setShowConfirmDialog}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('Confirm log cleanup')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {formattedPurgeDate
-                ? t(
-                    'This will permanently remove all log entries created before {{date}}.',
-                    { date: formattedPurgeDate }
-                  )
-                : t(
-                    'This will permanently remove log entries before the selected timestamp.'
-                  )}{' '}
-              {t('This action cannot be undone.')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={isStartingLogCleanup}>
-              {t('Cancel')}
-            </AlertDialogCancel>
-            <AlertDialogAction
-              variant='destructive'
-              onClick={handleCleanLogs}
-              disabled={isStartingLogCleanup}
-            >
-              {isStartingLogCleanup ? t('Cleaning...') : t('Delete logs')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={showConfirmDialog}
+        onOpenChange={setShowConfirmDialog}
+        title={t('Confirm log cleanup')}
+        desc={confirmDescription}
+        cancelBtnText={t('Cancel')}
+        confirmText={isStartingLogCleanup ? t('Cleaning...') : t('Delete logs')}
+        destructive
+        isLoading={isStartingLogCleanup}
+        handleConfirm={handleCleanLogs}
+      />
     </div>
   )
 }

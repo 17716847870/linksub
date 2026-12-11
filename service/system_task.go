@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
 )
@@ -25,6 +26,14 @@ const (
 	// pass runs, independent of how often the runner wakes to claim tasks.
 	systemTaskSchedulerInterval = 15 * time.Second
 	systemTaskStaleLockInterval = 30 * time.Second
+)
+
+var (
+	// logCleanupBatchInterval paces consecutive batch deletes so large log
+	// cleanups avoid saturating database I/O and starving live traffic.
+	logCleanupBatchInterval      = 350 * time.Millisecond
+	logCleanupStateWriteInterval = 2 * time.Second
+	logCleanupScheduleInterval   = time.Hour
 )
 
 // SystemTaskHandler executes a claimed task of a specific type. Run owns the
@@ -73,14 +82,31 @@ func registeredSystemTaskHandlers() []SystemTaskHandler {
 	return handlers
 }
 
-// logCleanupHandler wraps the existing on-demand log cleanup task as a
-// registered (non-scheduled) handler. It is created via StartLogCleanupTask.
+// logCleanupHandler executes both on-demand log cleanups (StartLogCleanupTask)
+// and hourly scheduled retention cleanups when auto-clean is enabled.
 type logCleanupHandler struct{}
 
 func (logCleanupHandler) Type() string { return model.SystemTaskTypeLogCleanup }
 
 func (logCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	runLogCleanupTask(ctx, task, runnerID)
+}
+
+func (logCleanupHandler) Enabled() bool {
+	cfg := operation_setting.GetLogSetting()
+	return cfg.AutoCleanEnabled && cfg.RetentionDays > 0
+}
+
+func (logCleanupHandler) Interval() time.Duration {
+	return logCleanupScheduleInterval
+}
+
+func (logCleanupHandler) NewPayload() any {
+	cfg := operation_setting.GetLogSetting()
+	return LogCleanupPayload{
+		TargetTimestamp: common.GetTimestamp() - cfg.RetentionSeconds(),
+		BatchSize:       logCleanupBatchSize,
+	}
 }
 
 func init() {
@@ -356,8 +382,16 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 	}
 
 	for {
+		if ctx.Err() != nil {
+			logSystemTaskLockError(ctx, task, model.ErrSystemTaskLockLost)
+			return
+		}
 		remaining, err := model.CountOldLog(ctx, payload.TargetTimestamp)
 		if err != nil {
+			if ctx.Err() != nil {
+				logSystemTaskLockError(ctx, task, model.ErrSystemTaskLockLost)
+				return
+			}
 			failSystemTask(task, runnerID, err)
 			return
 		}
@@ -375,9 +409,19 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		// lock to expire. If a whole pass deletes nothing while rows remain, the
 		// rows cannot be removed and we fail instead of busy-looping.
 		progressed := false
+		var lastStateWrite time.Time
 		for state.Remaining > 0 {
+			if ctx.Err() != nil {
+				logSystemTaskLockError(ctx, task, model.ErrSystemTaskLockLost)
+				return
+			}
+
 			rowsAffected, err := model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
 			if err != nil {
+				if ctx.Err() != nil {
+					logSystemTaskLockError(ctx, task, model.ErrSystemTaskLockLost)
+					return
+				}
 				failSystemTask(task, runnerID, err)
 				return
 			}
@@ -397,9 +441,24 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 			}
 			state.Progress = logCleanupProgress(state.Processed, state.Total)
 
-			if err := model.UpdateSystemTaskState(task.TaskID, runnerID, state); err != nil {
-				logSystemTaskLockError(ctx, task, err)
-				return
+			now := time.Now()
+			if state.Remaining == 0 || lastStateWrite.IsZero() || now.Sub(lastStateWrite) >= logCleanupStateWriteInterval {
+				lastStateWrite = now
+				if err := model.UpdateSystemTaskState(task.TaskID, runnerID, state); err != nil {
+					logSystemTaskLockError(ctx, task, err)
+					return
+				}
+			}
+
+			if state.Remaining > 0 && logCleanupBatchInterval > 0 {
+				timer := time.NewTimer(logCleanupBatchInterval)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					logSystemTaskLockError(ctx, task, model.ErrSystemTaskLockLost)
+					return
+				case <-timer.C:
+				}
 			}
 		}
 
