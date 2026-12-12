@@ -37,6 +37,7 @@ import { ThemeCustomizationProvider } from '@/context/theme-customization-provid
 import { ThemeProvider } from '@/context/theme-provider'
 import { api } from '@/lib/api'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
+import { THEME_STORAGE_KEYS } from '@/lib/theme-storage'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -93,6 +94,75 @@ async function renderHome() {
 }
 
 describe('LinkSub hardcoded homepage', () => {
+  it('switches the glass artwork with the keyboard and remembers the chosen view after reload', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
+    const first = await renderHome()
+    const ring = screen.getByRole('button', {
+      name: 'Glass ring',
+      pressed: true,
+    })
+    ring.focus()
+    await user.keyboard('{ArrowRight}{Enter}')
+    expect(
+      screen.getByRole('img', { name: 'DeepSeek 3D character' })
+    ).toBeVisible()
+    expect(ring).toHaveAttribute('aria-pressed', 'false')
+    expect(document.querySelector('.linksub-core')).not.toBeInTheDocument()
+    first.unmount()
+    await renderHome()
+    expect(
+      screen.getByRole('button', { name: 'DeepSeek', pressed: true })
+    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Glass ring' }))
+    expect(document.querySelector('.linksub-core img')).toBeVisible()
+  })
+
+  it('falls back to the glass ring for an unknown artwork and can still switch if saving fails', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
+    localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'unknown')
+    await renderHome()
+    expect(
+      screen.getByRole('button', { name: 'Glass ring', pressed: true })
+    ).toBeVisible()
+    const setItem = Storage.prototype.setItem
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key,
+      value
+    ) {
+      if (key === THEME_STORAGE_KEYS.artwork) throw new Error('Storage full')
+      setItem.call(this, key, value)
+    })
+    await user.click(screen.getByRole('button', { name: 'DeepSeek' }))
+    expect(
+      screen.getByRole('img', { name: 'DeepSeek 3D character' })
+    ).toBeVisible()
+  })
+
+  it('rotates the character with the keyboard and returns to the front with Home', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
+    localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'deepseek')
+    await renderHome()
+    const model = screen.getByRole('slider', { name: 'DeepSeek 3D character' })
+    model.focus()
+    await user.keyboard('{ArrowLeft}')
+    expect(model).toHaveAttribute('aria-valuenow', '345')
+    await user.keyboard('{Home}')
+    expect(model).toHaveAttribute('aria-valuenow', '0')
+  })
+
+  it('keeps the tech scene independent of the saved glass artwork', async () => {
+    localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'deepseek')
+    await renderHome()
+    expect(
+      screen.queryByRole('group', { name: 'Homepage artwork' })
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('main').querySelector('canvas')).toBeVisible()
+  })
+
   it('keeps the glass preset across reloads and restores the tech scene without changing dark mode', async () => {
     const user = userEvent.setup()
     window.localStorage.setItem('newapi:theme:v1:mode', 'dark')

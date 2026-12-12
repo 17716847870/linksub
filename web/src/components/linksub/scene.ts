@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   OrthographicCamera,
+  type Object3D,
   PerspectiveCamera,
   Scene,
   WebGLRenderer,
@@ -31,8 +32,28 @@ export function mountScene(
   glass: boolean,
   dark: boolean
 ) {
+  const model = glass ? createGlass(dark) : createBlackHole()
+  const camera = glass
+    ? new PerspectiveCamera(22, 1, 0.1, 30)
+    : new OrthographicCamera(-5, 5, 3.25, -3.25, 0.1, 30)
+  return playScene(canvas, model, camera)
+}
+
+export function playScene(
+  canvas: HTMLCanvasElement,
+  model: {
+    object: Object3D
+    update: (elapsed: number, x: number, y: number) => void
+    dispose: () => void
+    resize?: (aspect: number) => void
+  },
+  camera: PerspectiveCamera | OrthographicCamera
+) {
   const context = canvas.getContext('webgl2', { alpha: true, antialias: true })
-  if (!context) return
+  if (!context) {
+    model.dispose()
+    return
+  }
   const renderer = new WebGLRenderer({
     canvas,
     context,
@@ -40,11 +61,7 @@ export function mountScene(
     antialias: true,
   })
   const scene = new Scene()
-  const model = glass ? createGlass(dark) : createBlackHole()
   scene.add(model.object)
-  const camera = glass
-    ? new PerspectiveCamera(22, 1, 0.1, 30)
-    : new OrthographicCamera(-5, 5, 3.25, -3.25, 0.1, 30)
   camera.position.z = 11
 
   let paused = true
@@ -102,6 +119,7 @@ export function mountScene(
       camera.aspect = width / height
       camera.updateProjectionMatrix()
     }
+    model.resize?.(width / height)
     draw()
   }
 
@@ -123,6 +141,7 @@ export function mountScene(
   document.addEventListener('visibilitychange', syncPlayback)
   window.addEventListener('pointermove', pointer, { passive: true })
   return {
+    draw,
     setPaused(value: boolean) {
       paused = value
       syncPlayback()

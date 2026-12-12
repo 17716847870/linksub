@@ -36,6 +36,7 @@ import glassDark from '@/assets/linksub/glass-dark.webp'
 import glassLight from '@/assets/linksub/glass.webp'
 import { PublicLayout } from '@/components/layout'
 import { Footer } from '@/components/layout/components/footer'
+import { GlassShowcase } from '@/components/linksub/glass-showcase'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useThemeCustomization } from '@/context/theme-customization-provider'
@@ -82,10 +83,15 @@ export function LinkSubLanding(props: {
   children: ReactNode
 }) {
   const { t } = useTranslation()
+  const { customization } = useThemeCustomization()
+  const isGlass = customization.preset === 'liquid-glass'
   const [paused, setPaused] = useState(false)
   const shouldReduce = useReducedMotion()
   const toggleLabel = paused ? t('Resume animation') : t('Pause animation')
   const [provider, setProvider] = useState('')
+  const stage = (
+    <HeroMotionStage isGlass={isGlass} paused={paused || !!shouldReduce} />
+  )
   const animationToggle = !shouldReduce && (
     <Button
       variant='ghost'
@@ -117,7 +123,13 @@ export function LinkSubLanding(props: {
               aria-labelledby='landing-title'
             >
               <div className='linksub-intro'>{props.intro}</div>
-              <HeroMotionStage paused={paused || !!shouldReduce} />
+              {isGlass ? (
+                <GlassShowcase paused={paused || !!shouldReduce}>
+                  {stage}
+                </GlassShowcase>
+              ) : (
+                stage
+              )}
               {props.actions}
               <div className='linksub-coordinates' aria-hidden='true'>
                 <span>LS–01</span> / {provider || 'SINGULARITY'}
@@ -147,10 +159,9 @@ export function LinkSubLanding(props: {
   )
 }
 
-function HeroMotionStage(props: { paused: boolean }) {
-  const { customization } = useThemeCustomization()
+function HeroMotionStage(props: { paused: boolean; isGlass: boolean }) {
   const { resolvedTheme } = useTheme()
-  const isGlass = customization.preset === 'liquid-glass'
+  const isGlass = props.isGlass
   const glass = resolvedTheme === 'dark' ? glassDark : glassLight
   const canvas = useRef<HTMLCanvasElement>(null)
 
