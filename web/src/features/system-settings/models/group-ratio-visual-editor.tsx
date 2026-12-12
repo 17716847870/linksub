@@ -343,7 +343,10 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
       className='min-w-0 gap-5'
     >
       <div className='min-w-0 overflow-x-auto pb-1'>
-        <TabsList aria-label={t('Group settings')} className='w-full min-w-max'>
+        <TabsList
+          aria-label={t('Group settings')}
+          className='group-pricing-tabs w-full min-w-max'
+        >
           <TabsTrigger value='pricing' className='px-3'>
             {t('Pricing groups')}
           </TabsTrigger>

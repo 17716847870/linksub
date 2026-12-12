@@ -32,6 +32,7 @@ import {
   CommandSeparator,
 } from '@/components/ui/command'
 import { useSearch } from '@/context/search-provider'
+import { useThemeCustomization } from '@/context/theme-customization-provider'
 import { useTheme } from '@/context/theme-provider'
 import { toInternalRouterLink } from '@/features/custom-navigation/lib/config'
 import { useSidebarView } from '@/hooks/use-sidebar-view'
@@ -42,6 +43,7 @@ export function CommandMenu() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { setTheme } = useTheme()
+  const { supportsColorModes } = useThemeCustomization()
   const { open, setOpen } = useSearch()
   // Offer the same pages as the sidebar, so search never lists pages the
   // user's role or the sidebar settings hide.
@@ -113,22 +115,30 @@ export function CommandMenu() {
                 })}
               </CommandGroup>
             ))}
-            <CommandSeparator />
-            <CommandGroup heading='Theme'>
-              <CommandItem onSelect={() => runCommand(() => setTheme('light'))}>
-                <Sun /> <span>{t('Light')}</span>
-              </CommandItem>
-              <CommandItem onSelect={() => runCommand(() => setTheme('dark'))}>
-                <Moon className='scale-90' />
-                <span>{t('Dark')}</span>
-              </CommandItem>
-              <CommandItem
-                onSelect={() => runCommand(() => setTheme('system'))}
-              >
-                <Laptop />
-                <span>{t('System')}</span>
-              </CommandItem>
-            </CommandGroup>
+            {supportsColorModes && (
+              <>
+                <CommandSeparator />
+                <CommandGroup heading={t('Theme')}>
+                  <CommandItem
+                    onSelect={() => runCommand(() => setTheme('light'))}
+                  >
+                    <Sun /> <span>{t('Light')}</span>
+                  </CommandItem>
+                  <CommandItem
+                    onSelect={() => runCommand(() => setTheme('dark'))}
+                  >
+                    <Moon className='scale-90' />
+                    <span>{t('Dark')}</span>
+                  </CommandItem>
+                  <CommandItem
+                    onSelect={() => runCommand(() => setTheme('system'))}
+                  >
+                    <Laptop />
+                    <span>{t('Follow system')}</span>
+                  </CommandItem>
+                </CommandGroup>
+              </>
+            )}
           </ScrollArea>
         </CommandList>
       </Command>

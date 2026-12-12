@@ -316,7 +316,13 @@ export function StatCard(props: StatCardProps) {
           >
             <Icon />
           </IconBadge>
-          <span className='line-clamp-1 leading-snug sm:line-clamp-2'>
+          <span
+            className={cn(
+              'line-clamp-1 leading-snug sm:line-clamp-2',
+              props.compactMobile &&
+                'console-theme:max-sm:line-clamp-2 console-theme:max-sm:min-h-[2lh] console-theme:max-sm:text-balance'
+            )}
+          >
             {props.title}
           </span>
         </div>

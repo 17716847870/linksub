@@ -188,7 +188,7 @@ export const ModelPricingSheet = forwardRef<
           scrollHeader={scrollHeader}
           onSave={onSave}
           isSaving={isSaving}
-          className='h-full rounded-none border-0'
+          className='model-pricing-panel h-full rounded-none border-0'
         />
       </SheetContent>
     </Sheet>
@@ -1272,7 +1272,7 @@ export const ModelPricingEditorPanel = forwardRef<
             </div>
           </div>
           {showActions && (
-            <div className='bg-background/95 supports-[backdrop-filter]:bg-background/80 shrink-0 border-t p-3 backdrop-blur'>
+            <div className='model-pricing-actions bg-background/95 supports-[backdrop-filter]:bg-background/80 shrink-0 border-t p-3 backdrop-blur'>
               <div className='flex flex-col-reverse gap-2 sm:flex-row sm:justify-end'>
                 {onSave && (
                   <Button

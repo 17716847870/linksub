@@ -1,0 +1,346 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+
+@custom-variant console-theme (:where(body:not([data-theme-preset]), body[data-theme-preset='liquid-glass']) .console-shell &);
+
+/* Keep the same palette in the content, mobile sidebar and Base UI portals. */
+body:not([data-theme-preset]):has(.console-shell) {
+  --table-row: var(--card);
+  --table-header: color-mix(in srgb, var(--card), var(--primary) 8%);
+  --table-header-hover: color-mix(in srgb, var(--card), var(--primary) 12%);
+  --console-control: color-mix(in srgb, var(--card) 78%, transparent);
+  --overview-accent-1: #674ada;
+  --overview-accent-2: #00868e;
+  --overview-accent-3: #3070d2;
+  --console-canvas: linear-gradient(125deg, #edecff, #f6f7fe 53%, #e6f6fa);
+  --console-grid: #6558bc09;
+  --console-bar: color-mix(in srgb, var(--sidebar) 84%, transparent);
+  --console-panel: color-mix(in srgb, var(--card) 95%, transparent);
+  --console-edge: var(--border);
+  --console-shadow: 0 4px 14px -9px #27226224;
+  --console-active: linear-gradient(105deg, #e3dfff, #e4efff);
+  --console-marker: linear-gradient(150deg, #7951f0, #15b6cf);
+  --console-balance: linear-gradient(120deg, #ece8ff, #e1f5fc);
+  --console-action: linear-gradient(110deg, #6344d7, #4555c4);
+
+  &:not([data-theme-radius]) {
+    --radius: 0.5rem;
+  }
+
+  .dark & {
+    --overview-accent-1: #b09aff;
+    --overview-accent-2: #58dcd7;
+    --overview-accent-3: #81adff;
+    --console-canvas: linear-gradient(125deg, #15102b, #080815 55%, #071720);
+    --console-grid: #b4a4ff09;
+    --console-active: linear-gradient(105deg, #382967, #1c2346);
+    --console-balance: linear-gradient(120deg, #241c49, #0f2839);
+    --console-action: linear-gradient(110deg, #b9a4ff, #92bdff);
+  }
+
+  & .console-shell {
+    background:
+      linear-gradient(var(--console-grid) 1px, transparent 1px) 0 0 / 32px 32px,
+      linear-gradient(90deg, var(--console-grid) 1px, transparent 1px) 0 0 /
+        32px 32px,
+      var(--console-canvas);
+  }
+
+  & [data-slot='sidebar-menu-button'][data-active] {
+    box-shadow: inset 3px 0 var(--primary);
+  }
+
+  & .console-table {
+    --background: var(--table-row);
+    --muted: color-mix(in srgb, var(--table-row), var(--primary) 11%);
+    background-color: var(--console-panel);
+    border-color: var(--console-edge);
+    box-shadow: var(--console-shadow);
+
+    & [data-slot='table-header'] {
+      background-color: var(--table-header);
+    }
+
+    & [data-slot='table-head'] {
+      color: var(--secondary-foreground);
+      font-weight: 600;
+    }
+
+    & [data-slot='table-body'] {
+      background-color: var(--table-row);
+    }
+  }
+
+  & .overview-code {
+    --muted-foreground: #c6c9ee;
+    background: #101027;
+    border: 1px solid #afaaff30;
+  }
+
+  & .overview-code code:first-child {
+    color: #7ee6ed;
+  }
+
+  & [data-slot='tabs-list'][data-variant='default'] {
+    background: color-mix(in srgb, var(--muted) 82%, transparent);
+    box-shadow: inset 0 0 0 1px var(--border);
+
+    & [data-slot='tabs-trigger'][data-active] {
+      background: var(--card);
+      border-color: var(--console-edge);
+    }
+  }
+}
+
+body[data-theme-preset='liquid-glass']:has(.console-shell) {
+  --overview-accent-1: var(--chart-1);
+  --overview-accent-2: var(--chart-2);
+  --overview-accent-3: var(--chart-3);
+  --console-bar: var(--glass-shine), var(--glass-tint);
+  --console-panel: var(--glass-panel);
+  --console-control: var(--glass-control);
+  --console-edge: var(--glass-edge);
+  --console-shadow: var(--glass-shadow);
+  --console-active: var(--glass-shine), var(--glass-selected);
+  --console-marker: linear-gradient(160deg, #64c9f2, #0f72d9);
+  --console-balance: linear-gradient(135deg, var(--glass-tint), #74baff29);
+  --console-action: var(--glass-button);
+
+  &:not([data-theme-radius]) {
+    --radius: 0.75rem;
+  }
+
+  & .console-shell {
+    background: var(--background) var(--glass-wallpaper) center / cover
+      no-repeat;
+  }
+
+  & .console-shell :is([data-slot='sidebar-inner'], .console-footer),
+  & .console-shell > header {
+    -webkit-backdrop-filter: var(--glass-frost);
+    backdrop-filter: var(--glass-frost);
+  }
+
+  & [data-slot='sidebar'][data-variant='inset'] [data-slot='sidebar-inner'] {
+    background: var(--console-bar);
+    box-shadow: var(--glass-shadow);
+    border-radius: 1.35rem;
+  }
+
+  &
+    :is(
+      [data-slot='sidebar-menu-button'],
+      [data-slot='sidebar-menu-sub-button']
+    ) {
+    border-radius: 999px;
+  }
+
+  & [data-slot='button'].bg-primary:not(:focus-visible) {
+    box-shadow:
+      inset 0 1px 1px #fff6,
+      0 3px 9px -3px var(--glass-shade);
+  }
+
+  &
+    :is(
+      [data-slot='sidebar-menu-button'],
+      [data-slot='sidebar-menu-sub-button']
+    )[data-active] {
+    box-shadow:
+      var(--glass-shadow),
+      inset 0 0 0 1px var(--glass-edge);
+  }
+
+  & .overview-pattern {
+    display: none;
+  }
+}
+
+body:is(:not([data-theme-preset]), [data-theme-preset='liquid-glass']):has(
+    .console-shell
+  ) {
+  & .console-shell > header,
+  & .console-footer {
+    background: var(--console-bar);
+    backdrop-filter: var(--glass-frost, blur(18px) saturate(135%));
+  }
+
+  & .console-shell > header {
+    box-shadow: inset 0 -1px var(--console-edge);
+  }
+
+  & [data-slot='sidebar-inner'] {
+    background: var(--console-bar);
+    backdrop-filter: var(--glass-frost, blur(18px));
+  }
+
+  &:not([data-theme-preset])
+    [data-slot='sidebar'][data-variant='inset']
+    [data-slot='sidebar-inner'] {
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  & [data-slot='sidebar-inset'] {
+    background: transparent;
+    box-shadow: none;
+  }
+
+  & [data-slot='sidebar-group-label'] {
+    color: var(--muted-foreground);
+  }
+
+  &
+    :is(
+      [data-slot='sidebar-menu-button'],
+      [data-slot='sidebar-menu-sub-button']
+    ) {
+    &:hover {
+      background: var(--console-control);
+      color: var(--primary);
+    }
+
+    &[data-active] {
+      background: var(--console-active);
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: 1px;
+    }
+  }
+
+  & .console-title {
+    letter-spacing: 0;
+  }
+
+  & .console-title::before {
+    content: '';
+    display: inline-block;
+    width: 0.22rem;
+    height: 0.88em;
+    margin-inline-end: 0.55rem;
+    border-radius: var(--radius);
+    vertical-align: -0.04em;
+    background: var(--console-marker);
+  }
+
+  &
+    .console-shell
+    :is([data-slot='card'].bg-card, .bg-card.border.rounded-2xl) {
+    background-color: var(--console-panel);
+    border-color: var(--console-edge);
+    box-shadow: var(--console-shadow);
+  }
+
+  &:not([data-theme-preset])
+    :is(
+      [data-slot='dialog-content'],
+      [data-slot='alert-dialog-content'],
+      [data-slot='sheet-content'],
+      [data-slot='select-content'],
+      [data-slot='popover-content'],
+      [data-slot='dropdown-menu-content'],
+      [data-slot='sidebar'][data-mobile]
+    ) {
+    border-color: var(--console-edge);
+    box-shadow: 0 12px 40px -12px #050e2b42;
+
+    @supports (backdrop-filter: blur(1px)) {
+      background-color: color-mix(in srgb, var(--popover) 91%, transparent);
+      backdrop-filter: blur(24px) saturate(145%);
+    }
+  }
+
+  &
+    :is(
+      [data-slot='input'],
+      [data-slot='textarea'],
+      [data-slot='select-trigger'],
+      [data-slot='button'].bg-background
+    ):not(
+      :disabled,
+      :hover,
+      [aria-expanded='true'],
+      [aria-invalid='true'],
+      .bg-transparent
+    ) {
+    background-color: var(--console-control);
+  }
+
+  & [data-slot='button'].bg-primary {
+    background-image: var(--console-action);
+    border-color: color-mix(in srgb, var(--primary), transparent 62%);
+
+    &:hover:not(:disabled) {
+      filter: brightness(1.06);
+    }
+  }
+
+  & [data-slot='tabs-trigger'][data-active] {
+    color: var(--primary);
+    &::after {
+      background: var(--console-marker);
+    }
+  }
+
+  & .overview-guide,
+  & .overview-balance {
+    background-image: var(--console-balance);
+  }
+
+  & .overview-steps,
+  & .overview-metric {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+
+  & .overview-metric + .overview-metric {
+    border-inline-start-color: var(--border);
+    border-radius: 0;
+  }
+
+  & .overview-metric p {
+    color: var(--muted-foreground);
+  }
+
+  & .overview-request,
+  & .overview-action {
+    background-color: var(--console-control);
+    &:not(:focus-visible) {
+      border-color: var(--console-edge);
+      box-shadow: none;
+    }
+  }
+
+  & .overview-action:hover:not(:focus-visible) {
+    background-color: var(--card);
+    border-color: var(--ring);
+  }
+
+  & .overview-icon {
+    color: var(--primary);
+    background: var(--accent);
+  }
+}

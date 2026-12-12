@@ -74,7 +74,7 @@ export function CustomOAuthSection(props: CustomOAuthSectionProps) {
 
   return (
     <SettingsSection title={t('Custom OAuth Providers')}>
-      <Alert>
+      <Alert className='oauth-callback'>
         <AlertTitle>{t('Callback URL format')}</AlertTitle>
         <AlertDescription className='space-y-3 text-sm'>
           <p>

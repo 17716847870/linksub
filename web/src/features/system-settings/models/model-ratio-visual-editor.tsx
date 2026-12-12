@@ -813,9 +813,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
       <div
         role='region'
         aria-label={t('Model prices')}
-        className='grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4 md:grid-cols-[minmax(300px,0.72fr)_minmax(520px,1.28fr)] xl:grid-cols-[minmax(320px,0.68fr)_minmax(640px,1.32fr)]'
+        className='model-pricing-layout grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4 md:grid-cols-[minmax(300px,0.72fr)_minmax(520px,1.28fr)] xl:grid-cols-[minmax(320px,0.68fr)_minmax(640px,1.32fr)]'
       >
-        <div className='flex min-h-0 min-w-0 flex-col gap-3'>
+        <div className='glass-table-panel flex min-h-0 min-w-0 flex-col gap-3'>
           <DataTableToolbar
             key={toolbarVersion}
             table={table}
@@ -949,10 +949,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
               }
               onSave={onSave}
               isSaving={isSaving}
-              className='h-full min-h-0'
+              className='model-pricing-panel h-full min-h-0'
             />
           ) : (
-            <div className='bg-card text-muted-foreground flex h-full min-h-0 flex-col items-center justify-center gap-3 rounded-xl border border-dashed p-6 text-center'>
+            <div className='model-pricing-panel bg-card text-muted-foreground flex h-full min-h-0 flex-col items-center justify-center gap-3 rounded-xl border border-dashed p-6 text-center'>
               <div className='text-foreground text-base font-medium'>
                 {t('Select a model to edit pricing')}
               </div>

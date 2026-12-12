@@ -676,8 +676,11 @@ export function StudioGallery(props: StudioGalleryProps) {
   }
 
   return (
-    <div className='flex min-h-0 flex-1 flex-col'>
-      <div className='flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2'>
+    <div data-slot='studio-gallery' className='flex min-h-0 flex-1 flex-col'>
+      <div
+        data-slot='studio-filters'
+        className='flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2'
+      >
         <div className='flex flex-wrap items-center gap-1.5'>
           <span className='text-sm font-medium'>{t('Generation records')}</span>
           <Badge variant='secondary' className='tabular-nums'>
@@ -817,7 +820,10 @@ export function StudioGallery(props: StudioGalleryProps) {
         </span>
       </div>
 
-      <div className='min-h-0 flex-1 overflow-y-auto px-4 py-4'>
+      <div
+        data-slot='studio-records'
+        className='min-h-0 flex-1 overflow-y-auto px-4 py-4'
+      >
         {galleryBody}
       </div>
 

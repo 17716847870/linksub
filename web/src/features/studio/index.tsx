@@ -936,7 +936,7 @@ export function Studio(props: StudioProps = {}) {
     STUDIO_RETENTION_DAYS
 
   return (
-    <div className='relative flex size-full min-h-0 flex-col overflow-hidden'>
+    <div className='studio-workspace relative flex size-full min-h-0 flex-col overflow-hidden'>
       <StudioTopBar
         groups={groups}
         defaultCount={defaultCount}

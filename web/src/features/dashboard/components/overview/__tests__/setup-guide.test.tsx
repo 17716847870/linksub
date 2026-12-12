@@ -107,6 +107,17 @@ async function renderOverview() {
 }
 
 describe('overview setup guide', () => {
+  it('reserves two lines for compact usage labels when the guide is collapsed', async () => {
+    await renderOverview()
+    await screen.findByRole('button', { name: 'Setup guide' })
+
+    const [usageLabel] = screen.getAllByText('Last 24h usage')
+    expect(usageLabel).toHaveClass(
+      'console-theme:max-sm:line-clamp-2',
+      'console-theme:max-sm:min-h-[2lh]'
+    )
+  })
+
   it('shows usage first and only a header entry when setup is complete', async () => {
     await renderOverview()
 

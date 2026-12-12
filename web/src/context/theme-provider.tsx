@@ -20,11 +20,13 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
 } from 'react'
 
+import { useThemeCustomization } from '@/context/theme-customization-provider'
 import {
   readThemePreference,
   THEME_STORAGE_KEYS,
@@ -34,111 +36,71 @@ import {
 type Theme = 'dark' | 'light' | 'system'
 type ResolvedTheme = Exclude<Theme, 'system'>
 
-const DEFAULT_THEME = 'system'
 const THEMES = new Set<Theme>(['dark', 'light', 'system'])
-
-type ThemeProviderProps = {
-  children: React.ReactNode
-  defaultTheme?: Theme
-  storageKey?: string
-}
+const SYSTEM_DARK = '(prefers-color-scheme: dark)'
 
 type ThemeProviderState = {
-  defaultTheme: Theme
   resolvedTheme: ResolvedTheme
   theme: Theme
   setTheme: (theme: Theme) => void
-  resetTheme: () => void
 }
 
-const initialState: ThemeProviderState = {
-  defaultTheme: DEFAULT_THEME,
-  resolvedTheme: 'light',
-  theme: DEFAULT_THEME,
-  setTheme: () => null,
-  resetTheme: () => null,
-}
+const ThemeContext = createContext<ThemeProviderState>({
+  resolvedTheme: 'dark',
+  theme: 'dark',
+  setTheme: () => {},
+})
 
-const ThemeContext = createContext<ThemeProviderState>(initialState)
+function subscribeToSystemTheme(onChange: () => void) {
+  const media = window.matchMedia(SYSTEM_DARK)
+  media.addEventListener('change', onChange)
+  return () => media.removeEventListener('change', onChange)
+}
 
 function getSystemTheme(): ResolvedTheme {
-  if (typeof window === 'undefined') return 'light'
-  return window.matchMedia('(prefers-color-scheme: dark)').matches
-    ? 'dark'
-    : 'light'
+  return window.matchMedia(SYSTEM_DARK).matches ? 'dark' : 'light'
 }
 
-function resolveTheme(theme: Theme): ResolvedTheme {
-  return theme === 'system' ? getSystemTheme() : theme
+function skipSystemTheme() {
+  return () => {}
 }
 
-export function ThemeProvider({
-  children,
-  defaultTheme = DEFAULT_THEME,
-  storageKey = THEME_STORAGE_KEYS.mode,
-  ...props
-}: ThemeProviderProps) {
-  const [theme, _setTheme] = useState<Theme>(() =>
-    readThemePreference(storageKey, THEMES, defaultTheme)
+export function ThemeProvider(props: { children: React.ReactNode }) {
+  const { supportsColorModes } = useThemeCustomization()
+  // Fixed dark themes must not overwrite the user's last glass preference.
+  const [preference, setPreference] = useState<Theme>(() =>
+    readThemePreference(THEME_STORAGE_KEYS.mode, THEMES, 'system')
   )
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    resolveTheme(theme)
+  const theme = supportsColorModes ? preference : 'dark'
+  const resolvedTheme = useSyncExternalStore(
+    theme === 'system' ? subscribeToSystemTheme : skipSystemTheme,
+    theme === 'system' ? getSystemTheme : () => theme
   )
 
-  useEffect(() => {
-    const root = window.document.documentElement
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
-
-    const applyTheme = () => {
-      const nextResolvedTheme = theme === 'system' ? getSystemTheme() : theme
-      root.classList.remove('light', 'dark')
-      root.classList.add(nextResolvedTheme)
-      setResolvedTheme(nextResolvedTheme)
-    }
-
-    applyTheme()
-
-    mediaQuery.addEventListener('change', applyTheme)
-
-    return () => mediaQuery.removeEventListener('change', applyTheme)
-  }, [theme])
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    root.classList.toggle('dark', resolvedTheme === 'dark')
+    root.classList.toggle('light', resolvedTheme === 'light')
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', resolvedTheme === 'dark' ? '#020817' : '#fff')
+  }, [resolvedTheme])
 
   const setTheme = useCallback(
-    (theme: Theme) => {
-      writeThemePreference(storageKey, theme)
-      _setTheme(theme)
+    (mode: Theme) => {
+      if (!supportsColorModes) return
+      setPreference(mode)
+      writeThemePreference(THEME_STORAGE_KEYS.mode, mode)
     },
-    [storageKey]
+    [supportsColorModes]
   )
 
-  const resetTheme = useCallback(() => {
-    writeThemePreference(storageKey, null)
-    _setTheme(defaultTheme)
-  }, [defaultTheme, storageKey])
-
-  const contextValue = useMemo(
-    () => ({
-      defaultTheme,
-      resolvedTheme,
-      resetTheme,
-      theme,
-      setTheme,
-    }),
-    [defaultTheme, resolvedTheme, resetTheme, theme, setTheme]
+  const value = useMemo(
+    () => ({ resolvedTheme, theme, setTheme }),
+    [resolvedTheme, theme, setTheme]
   )
-
-  return (
-    <ThemeContext value={contextValue} {...props}>
-      {children}
-    </ThemeContext>
-  )
+  return <ThemeContext value={value}>{props.children}</ThemeContext>
 }
 
 // eslint-disable-next-line react-refresh/only-export-components
-export const useTheme = () => {
-  const context = useContext(ThemeContext)
-
-  if (!context) throw new Error('useTheme must be used within a ThemeProvider')
-
-  return context
-}
+export const useTheme = () => useContext(ThemeContext)

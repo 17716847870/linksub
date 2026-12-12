@@ -123,7 +123,7 @@ export function buildModelRatioColumns({
             <div className='flex min-w-0 items-center gap-2 font-medium'>
               <span
                 className={cn(
-                  'min-w-0 truncate',
+                  'model-pricing-name min-w-0 truncate',
                   row.original.isDraftDeleted && 'line-through'
                 )}
               >

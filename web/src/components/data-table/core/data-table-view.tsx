@@ -62,7 +62,7 @@ export function DataTableView<TData>(props: DataTableViewProps<TData>) {
   return (
     <div
       className={cn(
-        'overflow-hidden rounded-lg border',
+        'console-table overflow-hidden rounded-lg border',
         props.containerClassName
       )}
       {...props.containerProps}
@@ -137,6 +137,7 @@ function SplitHeaderTableView<TData>({
       )}
     >
       <div
+        data-slot='table-container'
         className={cn(
           'min-h-0 flex-1 overflow-auto',
           '**:data-[slot=table-header]:[--table-header-bg:var(--table-header)]',
@@ -154,7 +155,10 @@ function SplitHeaderTableView<TData>({
           <DataTableHeader
             table={props.table}
             applyHeaderSize={props.applyHeaderSize}
-            className={cn('sticky top-0 z-10', props.tableHeaderClassName)}
+            className={cn(
+              'sticky top-0 z-10 console-theme:z-20',
+              props.tableHeaderClassName
+            )}
             rowClassName={props.tableHeaderRowClassName}
             getColumnClassName={getColumnClassName}
           />

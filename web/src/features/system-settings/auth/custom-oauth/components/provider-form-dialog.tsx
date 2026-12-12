@@ -228,7 +228,7 @@ export function ProviderFormDialog(props: ProviderFormDialogProps) {
           {/* Preset Selector (only for creating) */}
           {!isEditing && <PresetSelector form={form} />}
 
-          <Alert>
+          <Alert className='oauth-callback'>
             <AlertTitle>{t('OAuth callback URL')}</AlertTitle>
             <AlertDescription className='space-y-3 text-sm'>
               <p>

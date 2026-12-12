@@ -23,12 +23,20 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { cleanup, render, screen } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ThemeCustomizationProvider } from '@/context/theme-customization-provider'
 import { ThemeProvider } from '@/context/theme-provider'
 import { api } from '@/lib/api'
+import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -56,6 +64,10 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  for (const name of document.body.getAttributeNames()) {
+    if (name.startsWith('data-theme-')) document.body.removeAttribute(name)
+  }
+  document.documentElement.classList.remove('light', 'dark')
   client.clear()
   useAuthStore.getState().auth.reset()
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
@@ -71,14 +83,53 @@ async function renderHome() {
   await router.load()
   return render(
     <QueryClientProvider client={client}>
-      <ThemeProvider>
-        <RouterProvider router={router} />
-      </ThemeProvider>
+      <ThemeCustomizationProvider>
+        <ThemeProvider>
+          <RouterProvider router={router} />
+        </ThemeProvider>
+      </ThemeCustomizationProvider>
     </QueryClientProvider>
   )
 }
 
 describe('LinkSub hardcoded homepage', () => {
+  it('keeps the glass preset across reloads and restores the tech scene without changing dark mode', async () => {
+    const user = userEvent.setup()
+    window.localStorage.setItem('newapi:theme:v1:mode', 'dark')
+    const first = await renderHome()
+    const toggle = () =>
+      screen.getAllByRole('button', { name: 'Toggle theme' })[0]
+    expect(screen.getByRole('main').querySelector('canvas')).toBeInTheDocument()
+    await user.click(toggle())
+    const glass = await screen.findByRole('menuitemradio', {
+      name: 'preset.liquid-glass',
+    })
+    glass.focus()
+    await user.keyboard('{Enter}')
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
+    expect(
+      screen.getByRole('main').querySelector('canvas')
+    ).not.toBeInTheDocument()
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false')
+
+    first.unmount()
+    await renderHome()
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
+    expect(
+      screen.getByRole('main').querySelector('canvas')
+    ).not.toBeInTheDocument()
+    await user.click(toggle())
+    expect(
+      await screen.findByRole('menuitemradio', { name: 'preset.liquid-glass' })
+    ).toHaveAttribute('aria-checked', 'true')
+    await user.click(
+      screen.getByRole('menuitemradio', { name: 'preset.default' })
+    )
+    expect(document.body).not.toHaveAttribute('data-theme-preset')
+    expect(document.documentElement).toHaveClass('dark')
+    expect(screen.getByRole('main').querySelector('canvas')).toBeInTheDocument()
+  })
+
   it('renders tutorials, recharge shops, 6-step guide, Xianyu notice, redemption path, and QQ group without fetching custom home content', async () => {
     const user = userEvent.setup()
     const writeText = vi.fn().mockResolvedValue(undefined)
@@ -92,9 +143,10 @@ describe('LinkSub hardcoded homepage', () => {
     expect(
       screen.getByRole('heading', {
         level: 1,
-        name: 'Welcome to linksub.fun API',
+        name: 'One unified API Many models',
       })
     ).toBeVisible()
+    expect(screen.getByText('Welcome to linksub.fun API')).toBeVisible()
     expect(api.get).not.toHaveBeenCalledWith('/api/home_page_content')
 
     const tutorialLinks = screen.getAllByRole('link', {
@@ -145,6 +197,95 @@ describe('LinkSub hardcoded homepage', () => {
       screen.getByRole('button', { name: 'Copy QQ group number' })
     )
     expect(writeText).toHaveBeenCalledWith('1070317601')
+  })
+
+  it('offers the existing console and model square destinations in the hero', async () => {
+    await renderHome()
+    const main = within(screen.getByRole('main'))
+    expect(main.getByRole('link', { name: 'Open console' })).toHaveAttribute(
+      'href',
+      '/dashboard'
+    )
+    expect(main.getByRole('link', { name: 'Model Square' })).toHaveAttribute(
+      'href',
+      '/pricing'
+    )
+  })
+
+  it('omits hidden or restricted navigation shortcuts from the hero', async () => {
+    client.setQueryData(STATUS_QUERY_KEY, {
+      HeaderNavModules: JSON.stringify({
+        console: false,
+        pricing: { enabled: true, requireAuth: true },
+      }),
+    })
+    await renderHome()
+    const main = within(screen.getByRole('main'))
+    expect(
+      main.queryByRole('link', { name: 'Open console' })
+    ).not.toBeInTheDocument()
+    expect(
+      main.queryByRole('link', { name: 'Model Square' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('keeps the three shortcuts stacked on mobile and side by side on desktop', async () => {
+    await renderHome()
+    const quick = screen.getByRole('region', { name: 'Quick access' })
+    const cards = quick.querySelector('.grid')
+    expect(cards).toHaveClass('grid-cols-1', 'md:grid-cols-3')
+    expect(
+      Array.from(quick.querySelectorAll('.grid a'), (link) =>
+        link.getAttribute('href')
+      )
+    ).toEqual([
+      'https://catfk.com/shop/7WX96HH0',
+      '/sign-in',
+      'https://docs.linksub.fun/',
+    ])
+  })
+
+  it('removes animation controls when the system requests reduced motion', async () => {
+    await renderHome()
+    expect(document.querySelector('.linksub-live')).not.toBeInTheDocument()
+    expect(document.querySelector('.linksub-core img')).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Pause animation' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('main').querySelector('[data-paused]')
+    ).toHaveAttribute('data-paused', 'true')
+  })
+
+  it('keeps the current page and destinations when the compact header floats on scroll', async () => {
+    await renderHome()
+    const header = screen.getByRole('banner')
+    const nav = within(header).getByRole('navigation')
+    const current = nav.querySelector('a[aria-current="page"]')
+    expect(current).toHaveAttribute('href', '/')
+    const scroll = vi.spyOn(window, 'scrollY', 'get')
+    scroll.mockReturnValue(120)
+    fireEvent.scroll(window)
+    expect(nav).toHaveClass('h-12', 'rounded-2xl')
+    expect(current).toHaveAttribute('aria-current', 'page')
+    expect(
+      within(nav).getByRole('link', { name: 'Model Square' })
+    ).toHaveAttribute('href', '/pricing')
+    scroll.mockReturnValue(0)
+    fireEvent.scroll(window)
+    expect(nav).toHaveClass('h-16')
+  })
+
+  it('updates the navigation menu state when opened and closed with the keyboard', async () => {
+    const user = userEvent.setup()
+    await renderHome()
+    const menu = screen.getByRole('button', { name: 'Toggle navigation menu' })
+    expect(menu).toHaveAttribute('aria-expanded', 'false')
+    menu.focus()
+    await user.keyboard('{Enter}')
+    expect(menu).toHaveAttribute('aria-expanded', 'true')
+    await user.keyboard(' ')
+    expect(menu).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('routes the wallet shortcuts to sign-in when logged out and to wallet when logged in', async () => {

@@ -16,115 +16,53 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Monitor, Sun, MoonStar } from 'lucide-react'
-import { motion } from 'motion/react'
+import { Monitor, Moon, Sun } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/components/ui/button'
+import {
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu'
+import { useThemeCustomization } from '@/context/theme-customization-provider'
 import { useTheme } from '@/context/theme-provider'
-import { cn } from '@/lib/utils'
 
 export function ThemeQuickSwitcher() {
   const { t } = useTranslation()
+  const { supportsColorModes } = useThemeCustomization()
   const { theme, setTheme } = useTheme()
+  if (!supportsColorModes) return null
 
   return (
-    <div className='px-2 pt-1.5 pb-1'>
-      <div className='flex w-full items-center justify-between gap-3'>
-        <span
-          id='theme-switcher-label'
-          className='text-muted-foreground text-sm select-none'
+    <>
+      <DropdownMenuSeparator />
+      <DropdownMenuRadioGroup
+        value={theme}
+        onValueChange={setTheme}
+        aria-label={t('Select theme preference')}
+      >
+        <DropdownMenuRadioItem
+          value='system'
+          closeOnClick
+          className='min-h-9 gap-2.5'
         >
-          {t('Theme')}
-        </span>
-        <div
-          role='radiogroup'
-          aria-labelledby='theme-switcher-label'
-          className='border-muted/50 bg-muted/40 inline-flex w-auto items-center gap-1.5 rounded-lg border px-1.5 py-1'
+          <Monitor aria-hidden='true' /> {t('Follow system')}
+        </DropdownMenuRadioItem>
+        <DropdownMenuRadioItem
+          value='light'
+          closeOnClick
+          className='min-h-9 gap-2.5'
         >
-          <Button
-            variant='ghost'
-            size='icon'
-            role='radio'
-            aria-label={t('System')}
-            aria-checked={theme === 'system'}
-            onClick={() => setTheme('system')}
-            className={cn(
-              'relative size-7',
-              theme === 'system' && 'text-accent-foreground'
-            )}
-          >
-            {theme === 'system' && (
-              <motion.span
-                layoutId='theme-switcher-active'
-                className='bg-accent ring-border absolute inset-0 rounded-md ring-1'
-                transition={{
-                  type: 'spring',
-                  stiffness: 500,
-                  damping: 30,
-                  mass: 0.2,
-                }}
-                animate={{ rotate: 360 }}
-              />
-            )}
-            <Monitor className='relative z-10 size-[0.95rem]' />
-          </Button>
-          <Button
-            variant='ghost'
-            size='icon'
-            role='radio'
-            aria-label={t('Light')}
-            aria-checked={theme === 'light'}
-            onClick={() => setTheme('light')}
-            className={cn(
-              'relative size-7',
-              theme === 'light' && 'text-accent-foreground'
-            )}
-          >
-            {theme === 'light' && (
-              <motion.span
-                layoutId='theme-switcher-active'
-                className='bg-accent ring-border absolute inset-0 rounded-md ring-1'
-                transition={{
-                  type: 'spring',
-                  stiffness: 500,
-                  damping: 30,
-                  mass: 0.2,
-                }}
-                animate={{ rotate: 360 }}
-              />
-            )}
-            <Sun className='relative z-10 size-[0.95rem]' />
-          </Button>
-          <Button
-            variant='ghost'
-            size='icon'
-            role='radio'
-            aria-label={t('Dark')}
-            aria-checked={theme === 'dark'}
-            onClick={() => setTheme('dark')}
-            className={cn(
-              'relative size-7',
-              theme === 'dark' && 'text-accent-foreground'
-            )}
-          >
-            {theme === 'dark' && (
-              <motion.span
-                layoutId='theme-switcher-active'
-                className='bg-accent ring-border absolute inset-0 rounded-md ring-1'
-                transition={{
-                  type: 'spring',
-                  stiffness: 500,
-                  damping: 30,
-                  mass: 0.2,
-                }}
-                animate={{ rotate: 360 }}
-              />
-            )}
-            <MoonStar className='relative z-10 size-[0.95rem]' />
-          </Button>
-        </div>
-      </div>
-    </div>
+          <Sun aria-hidden='true' /> {t('Light')}
+        </DropdownMenuRadioItem>
+        <DropdownMenuRadioItem
+          value='dark'
+          closeOnClick
+          className='min-h-9 gap-2.5'
+        >
+          <Moon aria-hidden='true' /> {t('Dark')}
+        </DropdownMenuRadioItem>
+      </DropdownMenuRadioGroup>
+    </>
   )
 }

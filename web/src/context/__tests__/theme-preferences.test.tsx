@@ -16,81 +16,30 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import {
-  ThemeCustomizationProvider,
-  useThemeCustomization,
-} from '@/context/theme-customization-provider'
+import { ConfigDrawer } from '@/components/config-drawer'
+import { ThemeSwitch } from '@/components/theme-switch'
+import { ThemeCustomizationProvider } from '@/context/theme-customization-provider'
 import { ThemeProvider, useTheme } from '@/context/theme-provider'
 import { initializeFrontendCache } from '@/lib/frontend-cache'
+import { THEME_STORAGE_KEYS as keys } from '@/lib/theme-storage'
 
-const savedPreferences = {
-  'newapi:theme:v1:mode': 'dark',
-  'newapi:theme:v1:preset': 'rose-garden',
-  'newapi:theme:v1:font': 'serif',
-  'newapi:theme:v1:radius': 'lg',
-  'newapi:theme:v1:scale': 'sm',
-  'newapi:theme:v1:content-layout': 'centered',
+function ThemeStatus() {
+  const { resolvedTheme } = useTheme()
+  return <output aria-label='Rendered mode'>{resolvedTheme}</output>
 }
 
-function ThemeControls() {
-  const theme = useTheme()
-  const customization = useThemeCustomization()
-
+function ThemeFixture(props: { console?: boolean }) {
   return (
-    <>
-      <output aria-label='Theme mode'>{theme.theme}</output>
-      <button type='button' onClick={() => customization.setFont('sans')}>
-        Sans font
-      </button>
-      <button type='button' onClick={() => customization.setFont('default')}>
-        Auto font
-      </button>
-      <button
-        type='button'
-        onClick={() => customization.setPreset('anthropic')}
-      >
-        Anthropic preset
-      </button>
-      <button type='button' onClick={() => customization.setPreset('default')}>
-        Default preset
-      </button>
-      <button
-        type='button'
-        onClick={() => {
-          theme.setTheme('dark')
-          customization.setPreset('rose-garden')
-          customization.setFont('serif')
-          customization.setRadius('lg')
-          customization.setScale('sm')
-          customization.setContentLayout('centered')
-        }}
-      >
-        Customize
-      </button>
-      <button
-        type='button'
-        onClick={() => {
-          theme.resetTheme()
-          customization.resetCustomization()
-        }}
-      >
-        Reset
-      </button>
-    </>
-  )
-}
-
-function ThemeFixture() {
-  return (
-    <ThemeProvider>
-      <ThemeCustomizationProvider>
-        <ThemeControls />
-      </ThemeCustomizationProvider>
-    </ThemeProvider>
+    <ThemeCustomizationProvider>
+      <ThemeProvider>
+        {props.console ? <ConfigDrawer /> : <ThemeSwitch />}
+        <ThemeStatus />
+      </ThemeProvider>
+    </ThemeCustomizationProvider>
   )
 }
 
@@ -102,97 +51,56 @@ afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
   localStorage.clear()
-  for (const cookie of document.cookie.split(';')) {
-    const name = cookie.trim().split('=')[0]
-    document.cookie = `${name}=; path=/; max-age=0`
-  }
+  document.cookie = 'theme_preset=; path=/; max-age=0'
+  document.cookie = 'vite-ui-theme=; path=/; max-age=0'
   document.documentElement.classList.remove('light', 'dark')
   for (const name of document.body.getAttributeNames()) {
     if (name.startsWith('data-theme-')) document.body.removeAttribute(name)
   }
 })
 
-describe('theme preference persistence', () => {
-  it('starts with defaults when only shared legacy theme cookies exist', () => {
-    document.cookie = 'theme_preset=ocean-breeze; path=/'
-    document.cookie = 'vite-ui-theme=dark; path=/'
-    document.cookie = 'theme_font=serif; path=/'
-    document.cookie = 'theme_radius=xl; path=/'
-    document.cookie = 'theme_scale=lg; path=/'
-    document.cookie = 'theme_content_layout=centered; path=/'
-
-    render(<ThemeFixture />)
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('system')
-    expect(document.documentElement).toHaveClass('light')
-    expect(document.body).not.toHaveAttribute('data-theme-preset')
-    expect(document.body).toHaveAttribute('data-theme-font', 'system')
-    expect(document.body).not.toHaveAttribute('data-theme-radius')
-    expect(document.body).not.toHaveAttribute('data-theme-scale')
-    expect(document.body).toHaveAttribute('data-theme-content-layout', 'full')
-  })
-
-  it('restores all customized preferences after remounting without writing cookies', async () => {
+describe('theme preferences', () => {
+  it('tracks system changes only while glass is set to follow the system', async () => {
+    const media = Object.assign(new EventTarget(), { matches: false })
+    vi.spyOn(window, 'matchMedia').mockReturnValue(media as MediaQueryList)
+    localStorage.setItem(keys.preset, 'liquid-glass')
+    localStorage.setItem(keys.mode, 'dark')
     const user = userEvent.setup()
-    const first = render(<ThemeFixture />)
-
-    await user.click(screen.getByRole('button', { name: 'Customize' }))
-    first.unmount()
     render(<ThemeFixture />)
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('dark')
-    expect(document.documentElement).toHaveClass('dark')
-    expect(document.body).toHaveAttribute('data-theme-preset', 'rose-garden')
-    expect(document.body).toHaveAttribute('data-theme-font', 'serif')
-    expect(document.body).toHaveAttribute('data-theme-radius', 'lg')
-    expect(document.body).toHaveAttribute('data-theme-scale', 'sm')
-    expect(document.body).toHaveAttribute(
-      'data-theme-content-layout',
-      'centered'
+    const toggle = screen.getByRole('button', { name: 'Toggle theme' })
+    await user.click(toggle)
+    await user.click(
+      await screen.findByRole('menuitemradio', { name: 'Follow system' })
     )
-    for (const [key, value] of Object.entries(savedPreferences)) {
-      expect(localStorage.getItem(key)).toBe(value)
-    }
-    expect(document.cookie).toBe('')
-  })
-
-  it('keeps a reset after remounting even when the legacy ocean cookie remains', async () => {
-    for (const [key, value] of Object.entries(savedPreferences)) {
-      localStorage.setItem(key, value)
-    }
-    localStorage.setItem('unrelated-preference', 'keep')
-    document.cookie = 'theme_preset=ocean-breeze; path=/'
-    const user = userEvent.setup()
-    const first = render(<ThemeFixture />)
-
-    await user.click(screen.getByRole('button', { name: 'Reset' }))
-    first.unmount()
-    render(<ThemeFixture />)
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('system')
     expect(document.documentElement).toHaveClass('light')
-    expect(document.body).not.toHaveAttribute('data-theme-preset')
-    expect(document.body).toHaveAttribute('data-theme-font', 'system')
-    expect(document.body).not.toHaveAttribute('data-theme-radius')
-    expect(document.body).not.toHaveAttribute('data-theme-scale')
-    expect(document.body).toHaveAttribute('data-theme-content-layout', 'full')
-    for (const key of Object.keys(savedPreferences)) {
-      expect(localStorage.getItem(key)).toBeNull()
-    }
-    expect(localStorage.getItem('unrelated-preference')).toBe('keep')
-    expect(document.cookie).toContain('theme_preset=ocean-breeze')
+    expect(localStorage.getItem(keys.mode)).toBe('system')
+    act(() => {
+      media.matches = true
+      media.dispatchEvent(new Event('change'))
+    })
+    expect(document.documentElement).toHaveClass('dark')
+    expect(screen.getByLabelText('Rendered mode')).toHaveTextContent('dark')
+    await user.click(toggle)
+    await user.click(await screen.findByRole('menuitemradio', { name: 'Dark' }))
+    act(() => {
+      media.matches = false
+      media.dispatchEvent(new Event('change'))
+    })
+    expect(document.documentElement).toHaveClass('dark')
   })
 
-  it.each(['', 'unknown'])(
-    'uses defaults when stored preferences are %j',
-    (value) => {
-      for (const key of Object.keys(savedPreferences)) {
-        localStorage.setItem(key, value)
-      }
-
+  it.each(['', 'unknown', 'rose-garden', 'anthropic'])(
+    'uses dark Tech when the previous preset is %j and ignores retired options',
+    (preset) => {
+      localStorage.setItem(keys.preset, preset)
+      localStorage.setItem(keys.mode, 'light')
+      localStorage.setItem(keys.font, 'serif')
+      localStorage.setItem(keys.radius, 'none')
+      localStorage.setItem(keys.scale, 'xl')
+      localStorage.setItem(keys.contentLayout, 'centered')
       render(<ThemeFixture />)
-
-      expect(screen.getByLabelText('Theme mode')).toHaveTextContent('system')
+      expect(document.documentElement).toHaveClass('dark')
+      expect(screen.getByLabelText('Rendered mode')).toHaveTextContent('dark')
       expect(document.body).not.toHaveAttribute('data-theme-preset')
       expect(document.body).toHaveAttribute('data-theme-font', 'system')
       expect(document.body).not.toHaveAttribute('data-theme-radius')
@@ -201,18 +109,84 @@ describe('theme preference persistence', () => {
     }
   )
 
-  it('renders defaults when reading local storage fails', () => {
+  it('ignores legacy cookies and only offers two presets on Tech', async () => {
+    document.cookie = 'theme_preset=liquid-glass; path=/'
+    document.cookie = 'vite-ui-theme=light; path=/'
+    const user = userEvent.setup()
+    render(<ThemeFixture console />)
+    await user.click(
+      screen.getByRole('button', { name: 'Open theme settings' })
+    )
+    const items = await screen.findAllByRole('menuitemradio')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveAccessibleName('preset.default')
+    expect(items[0]).toHaveAttribute('aria-checked', 'true')
+    expect(items[1]).toHaveAccessibleName('preset.liquid-glass')
+    expect(document.documentElement).toHaveClass('dark')
+  })
+
+  it('keeps the glass mode across preset changes and remounts in the console', async () => {
+    const user = userEvent.setup()
+    const first = render(<ThemeFixture />)
+    const open = () =>
+      user.click(screen.getByRole('button', { name: 'Toggle theme' }))
+    const select = async (name: string) =>
+      user.click(await screen.findByRole('menuitemradio', { name }))
+
+    await open()
+    await select('preset.liquid-glass')
+    expect(document.documentElement).toHaveClass('light')
+    await open()
+    expect(await screen.findAllByRole('menuitemradio')).toHaveLength(5)
+    expect(
+      screen.getByRole('menuitemradio', { name: 'Follow system' })
+    ).toHaveAttribute('aria-checked', 'true')
+    await select('Dark')
+    expect(document.documentElement).toHaveClass('dark')
+    expect(localStorage.getItem(keys.mode)).toBe('dark')
+    await open()
+    await select('Light')
+    await open()
+    await select('preset.default')
+    expect(document.documentElement).toHaveClass('dark')
+    expect(localStorage.getItem(keys.mode)).toBe('light')
+    expect(localStorage.getItem(keys.preset)).toBeNull()
+    first.unmount()
+
+    render(<ThemeFixture console />)
+    expect(document.documentElement).toHaveClass('dark')
+    await user.click(
+      screen.getByRole('button', { name: 'Open theme settings' })
+    )
+    await select('preset.liquid-glass')
+    expect(document.documentElement).toHaveClass('light')
+    expect(screen.getByLabelText('Rendered mode')).toHaveTextContent('light')
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
+    expect(document.cookie).toBe('')
+  })
+
+  it('restores dark glass after frontend cache initialization', () => {
+    localStorage.setItem(keys.preset, 'liquid-glass')
+    localStorage.setItem(keys.mode, 'dark')
+    localStorage.setItem('stale-ui-cache', 'old')
+    initializeFrontendCache()
+    initializeFrontendCache()
+    render(<ThemeFixture />)
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
+    expect(document.documentElement).toHaveClass('dark')
+    expect(localStorage.getItem('stale-ui-cache')).toBeNull()
+  })
+
+  it('renders dark Tech when reading local storage fails', () => {
     vi.spyOn(localStorage, 'getItem').mockImplementation(() => {
       throw new DOMException('Storage unavailable', 'SecurityError')
     })
-
     render(<ThemeFixture />)
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('system')
+    expect(document.documentElement).toHaveClass('dark')
     expect(document.body).not.toHaveAttribute('data-theme-preset')
   })
 
-  it('still applies and resets preferences when storage writes fail', async () => {
+  it('still switches the displayed theme when storage writes fail', async () => {
     vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
       throw new DOMException('Storage full', 'QuotaExceededError')
     })
@@ -221,81 +195,16 @@ describe('theme preference persistence', () => {
     })
     const user = userEvent.setup()
     render(<ThemeFixture />)
-
-    await user.click(screen.getByRole('button', { name: 'Customize' }))
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('dark')
-    expect(document.body).toHaveAttribute('data-theme-preset', 'rose-garden')
-
-    await user.click(screen.getByRole('button', { name: 'Reset' }))
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('system')
-    expect(document.body).not.toHaveAttribute('data-theme-preset')
-  })
-
-  it('preserves saved theme preferences during frontend cache initialization', () => {
-    for (const [key, value] of Object.entries(savedPreferences)) {
-      localStorage.setItem(key, value)
-    }
-    localStorage.setItem('stale-ui-cache', 'old')
-
-    initializeFrontendCache()
-    initializeFrontendCache()
-    render(<ThemeFixture />)
-
-    expect(screen.getByLabelText('Theme mode')).toHaveTextContent('dark')
-    expect(document.body).toHaveAttribute('data-theme-preset', 'rose-garden')
-    for (const [key, value] of Object.entries(savedPreferences)) {
-      expect(localStorage.getItem(key)).toBe(value)
-    }
-    expect(localStorage.getItem('stale-ui-cache')).toBeNull()
-  })
-})
-
-describe('theme font selection', () => {
-  it('keeps manually selected Sans after remounting and switching presets', async () => {
-    const user = userEvent.setup()
-    const first = render(<ThemeFixture />)
-
-    await user.click(screen.getByRole('button', { name: 'Sans font' }))
-    first.unmount()
-    render(<ThemeFixture />)
-
-    expect(document.body).toHaveAttribute('data-theme-font', 'sans')
-    expect(localStorage.getItem('newapi:theme:v1:font')).toBe('sans')
-
-    await user.click(screen.getByRole('button', { name: 'Anthropic preset' }))
-
-    expect(document.body).toHaveAttribute('data-theme-font', 'sans')
-  })
-
-  it('restores the browser font after selecting Auto and remounting', async () => {
-    localStorage.setItem('newapi:theme:v1:font', 'sans')
-    const user = userEvent.setup()
-    const first = render(<ThemeFixture />)
-
-    await user.click(screen.getByRole('button', { name: 'Auto font' }))
-
-    expect(document.body).toHaveAttribute('data-theme-font', 'system')
-    expect(localStorage.getItem('newapi:theme:v1:font')).toBeNull()
-
-    first.unmount()
-    render(<ThemeFixture />)
-
-    expect(document.body).toHaveAttribute('data-theme-font', 'system')
-  })
-
-  it('uses the preset font in Auto and restores the browser font on the default preset', async () => {
-    const user = userEvent.setup()
-    render(<ThemeFixture />)
-
-    await user.click(screen.getByRole('button', { name: 'Anthropic preset' }))
-
-    expect(document.body).toHaveAttribute('data-theme-font', 'serif')
-
-    await user.click(screen.getByRole('button', { name: 'Default preset' }))
-
-    expect(document.body).toHaveAttribute('data-theme-font', 'system')
-    expect(localStorage.getItem('newapi:theme:v1:font')).toBeNull()
+    const toggle = screen.getByRole('button', { name: 'Toggle theme' })
+    await user.click(toggle)
+    await user.click(
+      await screen.findByRole('menuitemradio', { name: 'preset.liquid-glass' })
+    )
+    expect(document.documentElement).toHaveClass('light')
+    await user.click(toggle)
+    await user.click(
+      await screen.findByRole('menuitemradio', { name: 'preset.default' })
+    )
+    expect(document.documentElement).toHaveClass('dark')
   })
 })

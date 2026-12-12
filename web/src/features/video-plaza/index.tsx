@@ -396,7 +396,7 @@ export function VideoPlaza() {
     : ''
 
   return (
-    <div className='relative flex size-full min-h-0 flex-col overflow-hidden'>
+    <div className='studio-workspace relative flex size-full min-h-0 flex-col overflow-hidden'>
       <header className='bg-background/95 supports-[backdrop-filter]:bg-background/80 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2.5 backdrop-blur'>
         <div className='flex items-center gap-2'>
           <Compass
@@ -429,7 +429,10 @@ export function VideoPlaza() {
         </div>
       </header>
 
-      <div className='flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2'>
+      <div
+        data-slot='studio-filters'
+        className='flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2'
+      >
         <div className='flex flex-wrap items-center gap-1.5'>
           <Button
             type='button'
@@ -536,7 +539,10 @@ export function VideoPlaza() {
         </span>
       </div>
 
-      <div className='min-h-0 flex-1 overflow-y-auto px-4 py-4'>
+      <div
+        data-slot='studio-records'
+        className='min-h-0 flex-1 overflow-y-auto px-4 py-4'
+      >
         {bodyContent}
       </div>
 

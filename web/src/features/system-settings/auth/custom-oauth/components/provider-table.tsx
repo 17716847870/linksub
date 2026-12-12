@@ -62,6 +62,7 @@ export function ProviderTable(props: ProviderTableProps) {
       </div>
 
       <StaticDataTable
+        className='oauth-providers-table'
         data={props.providers}
         getRowKey={(provider) => provider.id}
         emptyClassName='text-sm'

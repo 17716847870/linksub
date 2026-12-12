@@ -42,6 +42,7 @@ For commercial licensing, please contact support@quantumnous.com
 import * as React from 'react'
 
 import { PageFooterPortal } from '@/components/layout/components/page-footer'
+import { useThemeCustomization } from '@/context/theme-customization-provider'
 import { useMediaQuery } from '@/hooks'
 import { cn } from '@/lib/utils'
 
@@ -315,6 +316,7 @@ export type DataTablePageProps<TData> = {
  * `toolbar` / `mobile` / `renderRow` slots instead of the `*Props` variants.
  */
 export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
+  const { customization } = useThemeCustomization()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const showMobile = isMobile && !props.hideMobile
 
@@ -330,6 +332,10 @@ export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
   const viewMode = props.viewMode ?? internalViewMode
   const setViewMode = props.onViewModeChange ?? setInternalViewMode
   const cardViewActive = !!props.enableCardView
+  const glassTable =
+    customization.preset === 'liquid-glass' &&
+    !showMobile &&
+    (!cardViewActive || viewMode === DATA_TABLE_VIEW_MODES.TABLE)
 
   const viewToggle = cardViewActive ? (
     <DataTableViewModeToggle value={viewMode} onChange={setViewMode} />
@@ -338,7 +344,7 @@ export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
   const toolbarNode = renderToolbar(props, viewToggle)
   const mobileNode = renderMobile(props, showMobile, cardViewActive, viewMode)
   const desktopNode = renderDesktop(props, showMobile, cardViewActive, viewMode)
-  const paginationNode = renderPagination(props)
+  const paginationNode = renderPagination(props, glassTable)
 
   return (
     <>
@@ -347,6 +353,7 @@ export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
           props.fixedHeight !== false
             ? 'flex h-full min-h-0 flex-col gap-2.5 sm:gap-3'
             : 'space-y-2.5 sm:space-y-3',
+          glassTable && 'glass-table-panel rounded-xl p-4',
           props.className
         )}
       >
@@ -354,13 +361,14 @@ export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
         {mobileNode}
         {desktopNode}
         {props.afterTable}
+        {glassTable && paginationNode}
       </div>
 
       {/* Bulk actions are typically a fixed-position toolbar; let the consumer
           handle its own visibility, we just gate it to non-mobile. */}
       {(!showMobile || props.showMobileBulkActions) && props.bulkActions}
 
-      {paginationNode}
+      {!glassTable && paginationNode}
     </>
   )
 }
@@ -389,7 +397,8 @@ function renderToolbar<TData>(
 }
 
 function renderPagination<TData>(
-  props: DataTablePageProps<TData>
+  props: DataTablePageProps<TData>,
+  inline: boolean
 ): React.ReactNode {
   if (props.showPagination === false) {
     return null
@@ -401,6 +410,8 @@ function renderPagination<TData>(
       compact={props.compactPagination}
     />
   )
+
+  if (inline) return <div className='shrink-0'>{pagination}</div>
 
   return props.paginationInFooter !== false ? (
     <PageFooterPortal>{pagination}</PageFooterPortal>
@@ -487,7 +498,11 @@ function renderMobile<TData>(
     }
   }
 
-  return <div className='min-h-0 flex-1 overflow-y-auto'>{mobileContent}</div>
+  return (
+    <div data-slot='table-mobile' className='min-h-0 flex-1 overflow-y-auto'>
+      {mobileContent}
+    </div>
+  )
 }
 
 function renderDesktop<TData>(

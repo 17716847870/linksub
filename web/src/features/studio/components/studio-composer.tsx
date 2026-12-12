@@ -551,7 +551,10 @@ export function StudioComposer(props: StudioComposerProps) {
     : ''
 
   return (
-    <div className='bg-background/95 supports-[backdrop-filter]:bg-background/85 border-t px-3 py-3 backdrop-blur sm:px-4'>
+    <div
+      data-slot='studio-composer'
+      className='bg-background/95 supports-[backdrop-filter]:bg-background/85 border-t px-3 py-3 backdrop-blur sm:px-4'
+    >
       <form
         id={formId}
         onSubmit={(event) => {
@@ -561,6 +564,7 @@ export function StudioComposer(props: StudioComposerProps) {
         className='mx-auto flex w-full max-w-4xl flex-col gap-2.5 sm:flex-row sm:items-stretch'
       >
         <div
+          data-slot='studio-kind'
           role='group'
           aria-label={t('Creation type')}
           className='flex shrink-0 flex-row gap-1.5 sm:flex-col sm:justify-center'
@@ -603,7 +607,10 @@ export function StudioComposer(props: StudioComposerProps) {
           }}
         >
           <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
-            <div className='flex flex-wrap items-center gap-1'>
+            <div
+              data-slot='studio-modes'
+              className='flex flex-wrap items-center gap-1'
+            >
               {state.kind === 'video' ? (
                 <>
                   <Button
