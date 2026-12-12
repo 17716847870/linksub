@@ -14,20 +14,21 @@
     />
 
     <meta name="theme-color" content="#fff" />
-    <!-- Resolve the theme before first paint so the page never flashes light
+    <!-- Resolve the theme before first paint so the page never flashes
          and one-shot detectors (e.g. Dark Reader) see the real theme.
          Keep in sync with ThemeProvider and the preset and mode storage keys. -->
     <script>
       ;(function () {
-        var theme = 'dark'
+        var theme = 'light'
         try {
-          if (
-            localStorage.getItem('newapi:theme:v1:preset') === 'liquid-glass'
-          ) {
-            theme = localStorage.getItem('newapi:theme:v1:mode') || 'system'
+          if (localStorage.getItem('newapi:theme:v1:preset') === 'default') {
+            theme = 'dark'
+          } else {
+            var mode = localStorage.getItem('newapi:theme:v1:mode')
+            if (mode === 'dark' || mode === 'system') theme = mode
           }
         } catch (e) {}
-        if (theme !== 'dark' && theme !== 'light') {
+        if (theme === 'system') {
           theme = window.matchMedia('(prefers-color-scheme: dark)').matches
             ? 'dark'
             : 'light'

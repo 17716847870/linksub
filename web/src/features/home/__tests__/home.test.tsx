@@ -94,37 +94,37 @@ async function renderHome() {
 }
 
 describe('LinkSub hardcoded homepage', () => {
-  it('switches the glass artwork with the keyboard and remembers the chosen view after reload', async () => {
+  it('starts with DeepSeek on light glass and remembers switching to the ring after reload', async () => {
     const user = userEvent.setup()
-    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
     const first = await renderHome()
-    const ring = screen.getByRole('button', {
-      name: 'Glass ring',
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
+    expect(document.documentElement).toHaveClass('light')
+    const character = screen.getByRole('button', {
+      name: 'DeepSeek',
       pressed: true,
     })
-    ring.focus()
-    await user.keyboard('{ArrowRight}{Enter}')
     expect(
       screen.getByRole('img', { name: 'DeepSeek 3D character' })
     ).toBeVisible()
-    expect(ring).toHaveAttribute('aria-pressed', 'false')
     expect(document.querySelector('.linksub-core')).not.toBeInTheDocument()
+    character.focus()
+    await user.keyboard('{ArrowLeft}{Enter}')
+    expect(character).toHaveAttribute('aria-pressed', 'false')
     first.unmount()
     await renderHome()
     expect(
-      screen.getByRole('button', { name: 'DeepSeek', pressed: true })
+      screen.getByRole('button', { name: 'Glass ring', pressed: true })
     ).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Glass ring' }))
     expect(document.querySelector('.linksub-core img')).toBeVisible()
   })
 
-  it('falls back to the glass ring for an unknown artwork and can still switch if saving fails', async () => {
+  it('falls back to DeepSeek for an unknown artwork and can still switch if saving fails', async () => {
     const user = userEvent.setup()
     localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
     localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'unknown')
     await renderHome()
     expect(
-      screen.getByRole('button', { name: 'Glass ring', pressed: true })
+      screen.getByRole('button', { name: 'DeepSeek', pressed: true })
     ).toBeVisible()
     const setItem = Storage.prototype.setItem
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
@@ -135,10 +135,8 @@ describe('LinkSub hardcoded homepage', () => {
       if (key === THEME_STORAGE_KEYS.artwork) throw new Error('Storage full')
       setItem.call(this, key, value)
     })
-    await user.click(screen.getByRole('button', { name: 'DeepSeek' }))
-    expect(
-      screen.getByRole('img', { name: 'DeepSeek 3D character' })
-    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Glass ring' }))
+    expect(document.querySelector('.linksub-core img')).toBeVisible()
   })
 
   it('rotates the character with the keyboard and returns to the front with Home', async () => {
@@ -155,6 +153,7 @@ describe('LinkSub hardcoded homepage', () => {
   })
 
   it('keeps the tech scene independent of the saved glass artwork', async () => {
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'default')
     localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'deepseek')
     await renderHome()
     expect(
@@ -165,7 +164,9 @@ describe('LinkSub hardcoded homepage', () => {
 
   it('keeps the glass preset across reloads and restores the tech scene without changing dark mode', async () => {
     const user = userEvent.setup()
-    window.localStorage.setItem('newapi:theme:v1:mode', 'dark')
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'default')
+    localStorage.setItem(THEME_STORAGE_KEYS.mode, 'dark')
+    localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'ring')
     const first = await renderHome()
     const toggle = () =>
       screen.getAllByRole('button', { name: 'Toggle theme' })[0]
@@ -316,6 +317,7 @@ describe('LinkSub hardcoded homepage', () => {
   })
 
   it('removes animation controls when the system requests reduced motion', async () => {
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'default')
     await renderHome()
     expect(document.querySelector('.linksub-live')).not.toBeInTheDocument()
     expect(document.querySelector('.linksub-core img')).toBeVisible()

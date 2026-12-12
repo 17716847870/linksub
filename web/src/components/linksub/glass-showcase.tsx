@@ -34,7 +34,7 @@ const artworkOptions = new Set(['ring', 'deepseek'])
 export function GlassShowcase(props: { paused: boolean; children: ReactNode }) {
   const { t } = useTranslation()
   const [artwork, setArtwork] = useState(() =>
-    readThemePreference(THEME_STORAGE_KEYS.artwork, artworkOptions, 'ring')
+    readThemePreference(THEME_STORAGE_KEYS.artwork, artworkOptions, 'deepseek')
   )
   return (
     <div className='linksub-showcase'>

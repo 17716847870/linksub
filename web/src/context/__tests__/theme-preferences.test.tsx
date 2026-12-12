@@ -90,18 +90,18 @@ describe('theme preferences', () => {
   })
 
   it.each(['', 'unknown', 'rose-garden', 'anthropic'])(
-    'uses dark Tech when the previous preset is %j and ignores retired options',
+    'uses light glass when the previous preset is %j and ignores retired options',
     (preset) => {
       localStorage.setItem(keys.preset, preset)
-      localStorage.setItem(keys.mode, 'light')
+      localStorage.setItem(keys.mode, 'invalid')
       localStorage.setItem(keys.font, 'serif')
       localStorage.setItem(keys.radius, 'none')
       localStorage.setItem(keys.scale, 'xl')
       localStorage.setItem(keys.contentLayout, 'centered')
       render(<ThemeFixture />)
-      expect(document.documentElement).toHaveClass('dark')
-      expect(screen.getByLabelText('Rendered mode')).toHaveTextContent('dark')
-      expect(document.body).not.toHaveAttribute('data-theme-preset')
+      expect(document.documentElement).toHaveClass('light')
+      expect(screen.getByLabelText('Rendered mode')).toHaveTextContent('light')
+      expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
       expect(document.body).toHaveAttribute('data-theme-font', 'system')
       expect(document.body).not.toHaveAttribute('data-theme-radius')
       expect(document.body).not.toHaveAttribute('data-theme-scale')
@@ -110,6 +110,7 @@ describe('theme preferences', () => {
   )
 
   it('ignores legacy cookies and only offers two presets on Tech', async () => {
+    localStorage.setItem(keys.preset, 'default')
     document.cookie = 'theme_preset=liquid-glass; path=/'
     document.cookie = 'vite-ui-theme=light; path=/'
     const user = userEvent.setup()
@@ -133,13 +134,12 @@ describe('theme preferences', () => {
     const select = async (name: string) =>
       user.click(await screen.findByRole('menuitemradio', { name }))
 
-    await open()
-    await select('preset.liquid-glass')
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
     expect(document.documentElement).toHaveClass('light')
     await open()
     expect(await screen.findAllByRole('menuitemradio')).toHaveLength(5)
     expect(
-      screen.getByRole('menuitemradio', { name: 'Follow system' })
+      screen.getByRole('menuitemradio', { name: 'Light' })
     ).toHaveAttribute('aria-checked', 'true')
     await select('Dark')
     expect(document.documentElement).toHaveClass('dark')
@@ -150,7 +150,7 @@ describe('theme preferences', () => {
     await select('preset.default')
     expect(document.documentElement).toHaveClass('dark')
     expect(localStorage.getItem(keys.mode)).toBe('light')
-    expect(localStorage.getItem(keys.preset)).toBeNull()
+    expect(localStorage.getItem(keys.preset)).toBe('default')
     first.unmount()
 
     render(<ThemeFixture console />)
@@ -177,16 +177,17 @@ describe('theme preferences', () => {
     expect(localStorage.getItem('stale-ui-cache')).toBeNull()
   })
 
-  it('renders dark Tech when reading local storage fails', () => {
+  it('renders light glass when reading local storage fails', () => {
     vi.spyOn(localStorage, 'getItem').mockImplementation(() => {
       throw new DOMException('Storage unavailable', 'SecurityError')
     })
     render(<ThemeFixture />)
-    expect(document.documentElement).toHaveClass('dark')
-    expect(document.body).not.toHaveAttribute('data-theme-preset')
+    expect(document.documentElement).toHaveClass('light')
+    expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
   })
 
   it('still switches the displayed theme when storage writes fail', async () => {
+    localStorage.setItem(keys.preset, 'default')
     vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
       throw new DOMException('Storage full', 'QuotaExceededError')
     })

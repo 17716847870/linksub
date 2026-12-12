@@ -78,17 +78,18 @@ describe('index.html theme boot script', () => {
     expect(document.documentElement).not.toHaveClass('dark')
   })
 
-  it('follows the system dark mode on glass when no preference is saved', () => {
+  it('follows system dark mode when explicitly selected', () => {
     mockSystemDarkMode(true)
     localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
+    localStorage.setItem(THEME_STORAGE_KEYS.mode, 'system')
 
     runBootScript()
 
     expect(document.documentElement).toHaveClass('dark')
   })
 
-  it('follows the system light mode on glass when the saved value is invalid', () => {
-    mockSystemDarkMode(false)
+  it('falls back to light on glass when the saved value is invalid', () => {
+    mockSystemDarkMode(true)
     localStorage.setItem(THEME_STORAGE_KEYS.preset, 'liquid-glass')
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'sepia')
 
@@ -97,15 +98,23 @@ describe('index.html theme boot script', () => {
     expect(document.documentElement).toHaveClass('light')
   })
 
-  it.each(['default', 'rose-garden', ''])(
-    'starts dark for preset %j on a light system even if glass was light',
+  it.each(['liquid-glass', 'rose-garden', null])(
+    'starts light for preset %j without a saved mode even on a dark system',
     (preset) => {
-      mockSystemDarkMode(false)
+      mockSystemDarkMode(true)
       if (preset) localStorage.setItem(THEME_STORAGE_KEYS.preset, preset)
-      localStorage.setItem(THEME_STORAGE_KEYS.mode, 'light')
       runBootScript()
-      expect(document.documentElement).toHaveClass('dark')
-      expect(document.documentElement).not.toHaveClass('light')
+      expect(document.documentElement).toHaveClass('light')
+      expect(document.documentElement).not.toHaveClass('dark')
     }
   )
+
+  it('starts dark for Tech even when the saved glass mode is light', () => {
+    mockSystemDarkMode(false)
+    localStorage.setItem(THEME_STORAGE_KEYS.preset, 'default')
+    localStorage.setItem(THEME_STORAGE_KEYS.mode, 'light')
+    runBootScript()
+    expect(document.documentElement).toHaveClass('dark')
+    expect(document.documentElement).not.toHaveClass('light')
+  })
 })

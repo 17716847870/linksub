@@ -42,9 +42,11 @@ type ThemeCustomizationContextType = {
   setPreset: (preset: ThemePreset) => void
 }
 
+const DEFAULT_PRESET: ThemePreset = 'liquid-glass'
+
 const ThemeCustomizationContext = createContext<ThemeCustomizationContextType>({
-  customization: { preset: 'default', radius: 'default' },
-  supportsColorModes: false,
+  customization: { preset: DEFAULT_PRESET, radius: 'default' },
+  supportsColorModes: true,
   setPreset: () => {},
 })
 
@@ -55,7 +57,7 @@ export function ThemeCustomizationProvider(props: {
     readThemePreference(
       THEME_STORAGE_KEYS.preset,
       THEME_PRESET_VALUES,
-      'default'
+      DEFAULT_PRESET
     )
   )
 
@@ -73,10 +75,7 @@ export function ThemeCustomizationProvider(props: {
 
   const setPreset = useCallback((value: ThemePreset) => {
     setCurrentPreset(value)
-    writeThemePreference(
-      THEME_STORAGE_KEYS.preset,
-      value === 'default' ? null : value
-    )
+    writeThemePreference(THEME_STORAGE_KEYS.preset, value)
   }, [])
 
   const value = useMemo<ThemeCustomizationContextType>(

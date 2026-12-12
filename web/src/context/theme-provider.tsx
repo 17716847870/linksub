@@ -45,9 +45,11 @@ type ThemeProviderState = {
   setTheme: (theme: Theme) => void
 }
 
+const DEFAULT_MODE = 'light'
+
 const ThemeContext = createContext<ThemeProviderState>({
-  resolvedTheme: 'dark',
-  theme: 'dark',
+  resolvedTheme: DEFAULT_MODE,
+  theme: DEFAULT_MODE,
   setTheme: () => {},
 })
 
@@ -69,7 +71,7 @@ export function ThemeProvider(props: { children: React.ReactNode }) {
   const { supportsColorModes } = useThemeCustomization()
   // Fixed dark themes must not overwrite the user's last glass preference.
   const [preference, setPreference] = useState<Theme>(() =>
-    readThemePreference(THEME_STORAGE_KEYS.mode, THEMES, 'system')
+    readThemePreference(THEME_STORAGE_KEYS.mode, THEMES, DEFAULT_MODE)
   )
   const theme = supportsColorModes ? preference : 'dark'
   const resolvedTheme = useSyncExternalStore(
