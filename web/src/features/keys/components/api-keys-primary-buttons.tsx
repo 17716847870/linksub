@@ -35,7 +35,7 @@ export function ApiKeysPrimaryButtons() {
   const { setOpen } = useApiKeys()
 
   return (
-    <div className='flex flex-wrap gap-2'>
+    <div className='flex flex-wrap gap-2 max-[22.5rem]:[&_svg]:hidden'>
       <Popover>
         <PopoverTrigger render={<Button variant='outline' size='sm' />}>
           <Globe aria-hidden='true' />
@@ -50,9 +50,14 @@ export function ApiKeysPrimaryButtons() {
           <ApiAddresses />
         </PopoverContent>
       </Popover>
-      <Button size='sm' onClick={() => setOpen('create')}>
+      <Button
+        size='sm'
+        aria-label={t('Create API Key')}
+        onClick={() => setOpen('create')}
+      >
         <Plus className='h-4 w-4' />
-        {t('Create API Key')}
+        <span className='min-[26rem]:hidden'>{t('Create')}</span>
+        <span className='max-[26rem]:hidden'>{t('Create API Key')}</span>
       </Button>
     </div>
   )

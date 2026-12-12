@@ -53,6 +53,7 @@ import {
 import { apiKeySchema, type ApiKey } from '../../types'
 import { ApiKeyQuotaCell } from '../api-key-quota-cell'
 import { useApiKeysColumns } from '../api-keys-columns'
+import { ApiKeysPrimaryButtons } from '../api-keys-primary-buttons'
 import { ApiKeysProvider } from '../api-keys-provider'
 import { ApiKeysTable } from '../api-keys-table'
 
@@ -297,6 +298,7 @@ it('keeps a long amount within its column while showing the full amount in detai
 function KeysPage() {
   return (
     <ApiKeysProvider>
+      <ApiKeysPrimaryButtons />
       <ApiKeysTable />
       <Toaster />
     </ApiKeysProvider>
@@ -445,6 +447,49 @@ it.each([true, false])(
     }
   }
 )
+
+it('keeps inline addresses above the desktop table', async () => {
+  await renderKeysPage()
+  expect(screen.getByRole('list', { name: 'API Addresses' })).toBeVisible()
+  expect(screen.getByRole('table')).toBeVisible()
+})
+
+it('scrolls mobile filters and cards together and shows addresses only on demand', async () => {
+  const matchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...matchMedia(query),
+    matches: query === '(max-width: 640px)',
+  }))
+  const user = userEvent.setup()
+  await renderKeysPage()
+
+  const nameFilter = screen.getByPlaceholderText('Filter by name...')
+  const scrollArea = nameFilter.closest('.overflow-y-auto')
+  expect(scrollArea).toHaveClass('h-full', 'overscroll-y-contain')
+  expect(scrollArea).not.toHaveClass('flex-col')
+  expect(scrollArea).toContainElement(
+    screen.getByPlaceholderText('Filter by API key...')
+  )
+  expect(scrollArea).toContainElement(
+    screen.getByRole('button', { name: 'Status' })
+  )
+  expect(scrollArea).toContainElement(screen.getByText(key.name))
+  const maskedKey = screen.getByRole('button', { name: `sk-${key.key}` })
+  expect(maskedKey.closest('.flex-1')).toHaveClass(
+    '[&_button:first-child]:shrink'
+  )
+  expect(
+    screen.queryByRole('list', { name: 'API Addresses' })
+  ).not.toBeInTheDocument()
+
+  const trigger = screen.getByRole('button', { name: 'API Addresses' })
+  expect(scrollArea).not.toContainElement(trigger)
+  await user.click(trigger)
+  const dialog = await screen.findByRole('dialog', { name: 'API Addresses' })
+  expect(
+    within(dialog).getByRole('list', { name: 'API Addresses' })
+  ).toBeVisible()
+})
 
 it('keeps full mobile information without group or quota section headings', async () => {
   const matchMedia = window.matchMedia

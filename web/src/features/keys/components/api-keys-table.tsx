@@ -40,6 +40,7 @@ import {
 } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
@@ -169,8 +170,8 @@ function ApiKeysMobileList({
               )}
             </div>
 
-            <div className='flex min-w-0 items-center justify-between gap-2'>
-              <div className='min-w-0 flex-1 [&_button:first-child]:max-w-full [&_button:first-child]:truncate [&_button:first-child]:px-0'>
+            <div className='flex min-w-0 items-center justify-between gap-3.5'>
+              <div className='min-w-0 flex-1 [&_button:first-child]:shrink'>
                 <ApiKeyCell apiKey={apiKey} />
               </div>
               <DataTableRowActions row={row} />
@@ -218,6 +219,7 @@ function ApiKeysMobileList({
 
 export function ApiKeysTable() {
   const { t } = useTranslation()
+  const isMobile = useMediaQuery('(max-width: 640px)')
   const { refreshTrigger } = useApiKeys()
   const [now, setNow] = useState(() => Date.now())
   const columns = useApiKeysColumns(now)
@@ -343,6 +345,12 @@ export function ApiKeysTable() {
     <DataTablePage
       table={table}
       columns={columns}
+      fixedHeight={!isMobile}
+      className={
+        isMobile
+          ? 'h-full space-y-2 overflow-y-auto overscroll-y-contain'
+          : undefined
+      }
       isLoading={isLoading}
       isFetching={isFetching}
       emptyTitle={t('No API Keys Found')}
@@ -352,7 +360,10 @@ export function ApiKeysTable() {
       skeletonKeyPrefix='api-keys-skeleton'
       applyHeaderSize
       toolbarProps={{
-        leftActions: <ApiAddresses inline />,
+        leftActions: isMobile ? undefined : <ApiAddresses inline />,
+        className: isMobile
+          ? 'sm:gap-2 [&>input]:w-[calc(50%-0.25rem)] [&>input]:text-ellipsis'
+          : undefined,
         searchPlaceholder: t('Filter by name...'),
         searchDebounceMs: 500,
         additionalSearch: (
