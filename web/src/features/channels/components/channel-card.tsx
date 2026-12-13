@@ -22,7 +22,6 @@ import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, StatusBadgeTypeContext } from '@/components/status-badge'
-import { cn } from '@/lib/utils'
 
 import { CHANNEL_STATUS } from '../constants'
 import { isTagAggregateRow, parseGroupsList } from '../lib'
@@ -43,12 +42,16 @@ const SENSITIVE_MASK = '••••'
 function ChannelCardComponent({
   row,
   isSelected,
+  isExpanded = false,
   reorderEnabled = false,
 }: {
   row: Row<Channel>
   isSelected: boolean
+  isExpanded?: boolean
   reorderEnabled?: boolean
 }) {
+  // Prop participates in React.memo comparison so tag cards re-render on expand/collapse.
+  void isExpanded
   const { t } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const isTagRow = isTagAggregateRow(row.original)
@@ -91,10 +94,7 @@ function ChannelCardComponent({
     <ChannelRowActionsLayoutContext.Provider value='card'>
       <div
         data-state={isSelected ? 'selected' : undefined}
-        className={cn(
-          'flex min-w-0 flex-col gap-3',
-          isChildCard && 'border-primary/40 border-l-2 pl-2.5'
-        )}
+        className='flex min-w-0 flex-col gap-3'
       >
         {isChildCard && row.original.tag && (
           <div className='text-muted-foreground flex items-center gap-1.5 text-[11px]'>

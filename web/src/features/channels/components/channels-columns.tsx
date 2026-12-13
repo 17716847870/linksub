@@ -18,11 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 /* eslint-disable react-refresh/only-export-components */
 import { useQueryClient } from '@tanstack/react-query'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef, Row } from '@tanstack/react-table'
 import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Layers,
   ListOrdered,
   Shuffle,
   SlidersHorizontal,
@@ -669,6 +670,164 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   )
 }
 
+function isLastChildRow(row: Row<Channel>): boolean {
+  const siblings = row.getParentRow()?.subRows
+  return Boolean(siblings?.length && siblings.at(-1)?.id === row.id)
+}
+
+function ChannelNameCell(props: {
+  row: Row<Channel>
+  sensitiveVisible: boolean
+}) {
+  const { t } = useTranslation()
+  const layout = useContext(ChannelRowActionsLayoutContext)
+  const isCardLayout = layout === 'card'
+  const isTagRow = isTagAggregateRow(props.row.original)
+  const name = props.row.getValue('name') as string
+  const channel = props.row.original
+
+  if (isTagRow) {
+    const tagRow = props.row.original as TagRow
+    const tag = tagRow.tag || name
+    const childrenCount = tagRow.children?.length || 0
+    const sharedBaseUrl = tagRow.sharedBaseUrl || ''
+    const isExpanded = props.row.getIsExpanded()
+
+    return (
+      <div className='flex min-w-0 items-start gap-2'>
+        {isExpanded && !isCardLayout && (
+          <span
+            aria-hidden='true'
+            className='bg-primary/45 pointer-events-none absolute top-[calc(50%+14px)] bottom-0 left-[19px] w-0.5'
+          />
+        )}
+        <Button
+          variant='ghost'
+          size='sm'
+          aria-expanded={isExpanded}
+          className={cn(
+            'mt-0.5 h-6 w-6 shrink-0 rounded-md p-0 transition-colors',
+            isExpanded && 'bg-primary/12 text-primary hover:bg-primary/20'
+          )}
+          aria-label={
+            isExpanded ? t('Collapse sub-channels') : t('Expand sub-channels')
+          }
+          onClick={props.row.getToggleExpandedHandler()}
+        >
+          {isExpanded ? (
+            <ChevronDown className='h-4 w-4' />
+          ) : (
+            <ChevronRight className='h-4 w-4' />
+          )}
+        </Button>
+        <div className='flex min-w-0 flex-col gap-0.5'>
+          <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+            <TruncatedText
+              text={props.sensitiveVisible ? tag : SENSITIVE_MASK}
+              className='font-semibold'
+              maxWidth='max-w-full'
+            />
+            <StatusBadge
+              label={t('{{count}} groups', { count: childrenCount })}
+              variant='blue'
+              size='sm'
+              copyable={false}
+            />
+          </div>
+          {sharedBaseUrl && (
+            <TruncatedText
+              text={props.sensitiveVisible ? sharedBaseUrl : SENSITIVE_MASK}
+              className='text-muted-foreground font-mono text-xs'
+              maxWidth='max-w-full'
+            />
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  const settings = parseChannelSettings(channel.setting)
+  const isPassThrough = settings.pass_through_body_enabled === true
+  const hasParamOverride = Boolean(channel.param_override?.trim())
+  const isNestedChild = props.row.depth > 0
+  const isLastChild = isNestedChild && isLastChildRow(props.row)
+
+  return (
+    <div className='flex max-w-full min-w-0 items-center gap-2'>
+      {isNestedChild && !isCardLayout && (
+        <span
+          aria-hidden='true'
+          data-tree-branch={isLastChild ? 'last' : 'middle'}
+          className='w-6 shrink-0'
+        >
+          {isLastChild ? (
+            <span className='border-primary/45 pointer-events-none absolute top-0 left-[19px] h-[calc(50%+1px)] w-3.5 rounded-bl-md border-b-2 border-l-2' />
+          ) : (
+            <>
+              <span className='bg-primary/45 pointer-events-none absolute top-0 bottom-0 left-[19px] w-0.5' />
+              <span className='bg-primary/45 pointer-events-none absolute top-1/2 left-[19px] h-0.5 w-3.5 -translate-y-1/2' />
+            </>
+          )}
+        </span>
+      )}
+      <div className='flex max-w-full min-w-0 flex-col gap-1'>
+        <div className='flex max-w-full min-w-0 items-center gap-1.5'>
+          <TruncatedText
+            text={props.sensitiveVisible ? name : SENSITIVE_MASK}
+            className='font-medium'
+            maxWidth='max-w-full'
+          />
+          {isPassThrough && (
+            <TooltipProvider delay={100}>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <AlertTriangle className='h-3.5 w-3.5 flex-shrink-0 text-amber-500' />
+                  }
+                />
+                <TooltipContent side='top'>
+                  {t(
+                    'Request body pass-through is enabled. The request body will be sent directly to the upstream without any conversion.'
+                  )}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
+          {hasParamOverride && (
+            <TooltipProvider delay={100}>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <SlidersHorizontal className='text-info h-3.5 w-3.5 flex-shrink-0' />
+                  }
+                />
+                <TooltipContent side='top'>
+                  {t('Override request parameters')}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
+          <UpstreamUpdateTags channel={channel} />
+        </div>
+        {channel.remark && (
+          <TooltipProvider delay={200}>
+            <Tooltip>
+              <TooltipTrigger
+                render={<span className='text-muted-foreground text-xs' />}
+              >
+                {truncateText(channel.remark, 40)}
+              </TooltipTrigger>
+              <TooltipContent side='bottom' className='max-w-xs'>
+                {channel.remark}
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+        )}
+      </div>
+    </div>
+  )
+}
+
 /**
  * Generate channels columns configuration
  */
@@ -732,7 +891,30 @@ export function useChannelsColumns(
         header: t('ID'),
         meta: { mobileHidden: true },
         cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) {
+            return (
+              <span className='bg-primary/10 text-primary inline-flex items-center justify-center rounded-md p-1'>
+                <Layers className='size-3.5' aria-hidden='true' />
+              </span>
+            )
+          }
           const id = row.getValue('id') as number
+          if (row.depth > 0) {
+            return (
+              <div className='flex items-center gap-0.5 pl-3'>
+                <span
+                  aria-hidden='true'
+                  className='text-primary/55 text-xs select-none'
+                >
+                  #
+                </span>
+                <TableId
+                  value={sensitiveVisible ? id : SENSITIVE_MASK}
+                  className='text-xs'
+                />
+              </div>
+            )
+          }
           return <TableId value={sensitiveVisible ? id : SENSITIVE_MASK} />
         },
         size: 80,
@@ -742,135 +924,9 @@ export function useChannelsColumns(
         accessorKey: 'name',
         header: t('Name'),
         meta: { mobileTitle: true },
-        cell: ({ row }) => {
-          const isTagRow = isTagAggregateRow(row.original)
-          const name = row.getValue('name') as string
-          const channel = row.original
-
-          // Tag row with expand/collapse
-          if (isTagRow) {
-            const tagRow = row.original as TagRow
-            const tag = tagRow.tag || name
-            const childrenCount = tagRow.children?.length || 0
-            const sharedBaseUrl = tagRow.sharedBaseUrl || ''
-
-            return (
-              <div className='flex min-w-0 items-start gap-2'>
-                <Button
-                  variant='ghost'
-                  size='sm'
-                  className='mt-0.5 h-6 w-6 shrink-0 p-0'
-                  aria-label={
-                    row.getIsExpanded()
-                      ? t('Collapse sub-channels')
-                      : t('Expand sub-channels')
-                  }
-                  onClick={row.getToggleExpandedHandler()}
-                >
-                  {row.getIsExpanded() ? (
-                    <ChevronDown className='h-4 w-4' />
-                  ) : (
-                    <ChevronRight className='h-4 w-4' />
-                  )}
-                </Button>
-                <div className='flex min-w-0 flex-col gap-0.5'>
-                  <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
-                    <TruncatedText
-                      text={sensitiveVisible ? tag : SENSITIVE_MASK}
-                      className='font-semibold'
-                      maxWidth='max-w-full'
-                    />
-                    <StatusBadge
-                      label={t('{{count}} groups', { count: childrenCount })}
-                      variant='blue'
-                      size='sm'
-                      copyable={false}
-                    />
-                  </div>
-                  {sharedBaseUrl && (
-                    <TruncatedText
-                      text={sensitiveVisible ? sharedBaseUrl : SENSITIVE_MASK}
-                      className='text-muted-foreground font-mono text-xs'
-                      maxWidth='max-w-full'
-                    />
-                  )}
-                </div>
-              </div>
-            )
-          }
-
-          // Regular channel row
-          const settings = parseChannelSettings(channel.setting)
-          const isPassThrough = settings.pass_through_body_enabled === true
-          const hasParamOverride = Boolean(channel.param_override?.trim())
-          const isNestedChild = row.depth > 0
-
-          return (
-            <div
-              className={cn(
-                'flex max-w-full min-w-0 items-center gap-2',
-                isNestedChild && 'border-primary/30 border-l-2 pl-3'
-              )}
-            >
-              <div className='flex max-w-full min-w-0 flex-col gap-1'>
-                <div className='flex max-w-full min-w-0 items-center gap-1.5'>
-                  <TruncatedText
-                    text={sensitiveVisible ? name : SENSITIVE_MASK}
-                    className='font-medium'
-                    maxWidth='max-w-full'
-                  />
-                  {isPassThrough && (
-                    <TooltipProvider delay={100}>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <AlertTriangle className='h-3.5 w-3.5 flex-shrink-0 text-amber-500' />
-                          }
-                        />
-                        <TooltipContent side='top'>
-                          {t(
-                            'Request body pass-through is enabled. The request body will be sent directly to the upstream without any conversion.'
-                          )}
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
-                  )}
-                  {hasParamOverride && (
-                    <TooltipProvider delay={100}>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <SlidersHorizontal className='text-info h-3.5 w-3.5 flex-shrink-0' />
-                          }
-                        />
-                        <TooltipContent side='top'>
-                          {t('Override request parameters')}
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
-                  )}
-                  <UpstreamUpdateTags channel={channel} />
-                </div>
-                {channel.remark && (
-                  <TooltipProvider delay={200}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span className='text-muted-foreground text-xs' />
-                        }
-                      >
-                        {truncateText(channel.remark, 40)}
-                      </TooltipTrigger>
-                      <TooltipContent side='bottom' className='max-w-xs'>
-                        {channel.remark}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                )}
-              </div>
-            </div>
-          )
-        },
+        cell: ({ row }) => (
+          <ChannelNameCell row={row} sensitiveVisible={sensitiveVisible} />
+        ),
         size: 260,
         minSize: 200,
       },

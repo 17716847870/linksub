@@ -102,6 +102,44 @@ function isDisabledChannelRow(channel: Channel) {
   )
 }
 
+function isLastNestedChildRow(row: Row<Channel>): boolean {
+  const siblings = row.getParentRow()?.subRows
+  return Boolean(siblings?.length && siblings.at(-1)?.id === row.id)
+}
+
+function getChannelRowClassName(
+  row: Row<Channel>,
+  isMobile: boolean,
+  isCardView: boolean
+): string | undefined {
+  let disabledClassName: string | undefined
+  if (isDisabledChannelRow(row.original)) {
+    disabledClassName = isMobile ? DISABLED_ROW_MOBILE : DISABLED_ROW_DESKTOP
+  }
+
+  let hierarchyClassName: string | undefined
+  if (isTagAggregateRow(row.original) && row.getIsExpanded()) {
+    hierarchyClassName = isCardView
+      ? 'border-primary/40 [--data-table-card-bg:color-mix(in_oklch,var(--primary)_6%,var(--table-row))]'
+      : 'bg-primary/[0.06] dark:bg-primary/[0.10] border-b-primary/15 [&>td:first-child]:shadow-[inset_3px_0_0_var(--primary)]'
+  } else if (row.depth > 0) {
+    if (isCardView) {
+      hierarchyClassName =
+        'border-primary/25 border-l-[3px] border-l-primary/60 [--data-table-card-bg:color-mix(in_oklch,var(--primary)_4%,var(--table-row))]'
+    } else {
+      const dividerClassName = isLastNestedChildRow(row)
+        ? 'border-b-2 border-b-primary/25'
+        : 'border-b-primary/10'
+      hierarchyClassName = cn(
+        'bg-primary/[0.035] dark:bg-primary/[0.06] [&>td:first-child]:shadow-[inset_3px_0_0_color-mix(in_oklch,var(--primary)_45%,transparent)]',
+        dividerClassName
+      )
+    }
+  }
+
+  return cn(disabledClassName, hierarchyClassName) || undefined
+}
+
 export function ChannelsTable() {
   const { t } = useTranslation()
   const {
@@ -542,15 +580,19 @@ export function ChannelsTable() {
           enableCardView
           viewMode={viewMode}
           onViewModeChange={setViewMode}
-          renderCard={(row, { isSelected }) => (
+          renderCard={(row, { isSelected, isExpanded }) => (
             <ChannelCard
               row={row}
               isSelected={isSelected}
+              isExpanded={isExpanded}
               reorderEnabled={reorderActive}
             />
           )}
           cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
           applyHeaderSize
+          getColumnClassName={(columnId, kind) =>
+            columnId === 'name' && kind === 'cell' ? 'relative' : undefined
+          }
           afterTable={<ChannelPriorityStatus order={priorityOrder} />}
           toolbarProps={{
             collapsibleOnMobile: true,
@@ -636,15 +678,9 @@ export function ChannelsTable() {
               </>
             ),
           }}
-          getRowClassName={(row, { isMobile }) => {
-            if (!isDisabledChannelRow(row.original)) {
-              return undefined
-            }
-            if (isMobile) {
-              return DISABLED_ROW_MOBILE
-            }
-            return DISABLED_ROW_DESKTOP
-          }}
+          getRowClassName={(row, { isMobile: isMobileRow }) =>
+            getChannelRowClassName(row, isMobileRow, viewMode === 'card')
+          }
           bulkActions={
             batchMode ? <DataTableBulkActions table={table} /> : null
           }

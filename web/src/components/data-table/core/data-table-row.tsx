@@ -39,6 +39,7 @@ type DataTableRowProps<TData> = {
 
 type DataTableRowInnerProps<TData> = DataTableRowProps<TData> & {
   isSelected: boolean
+  isExpanded: boolean
   /**
    * Stable signature of currently visible leaf columns for this row.
    * Captured outside the memo comparator so visibility toggles re-render
@@ -50,6 +51,7 @@ type DataTableRowInnerProps<TData> = DataTableRowProps<TData> & {
 function DataTableRowInner<TData>({
   row,
   isSelected,
+  isExpanded,
   className,
   getColumnClassName,
   cellRenderColumns,
@@ -65,6 +67,8 @@ function DataTableRowInner<TData>({
     <TableRow
       data-sortable-id={row.id}
       data-state={isSelected ? 'selected' : undefined}
+      data-expanded={isExpanded ? 'true' : undefined}
+      data-depth={row.depth > 0 ? row.depth : undefined}
       className={className}
       {...rowProps}
     >
@@ -103,6 +107,7 @@ const MemoizedDataTableRow = React.memo(DataTableRowInner, (prev, next) => {
     prev.row === next.row &&
     prev.className === next.className &&
     prev.isSelected === next.isSelected &&
+    prev.isExpanded === next.isExpanded &&
     prev.visibleColumnIds === next.visibleColumnIds &&
     prev.getColumnClassName === next.getColumnClassName &&
     prev.cellRenderColumns === next.cellRenderColumns
@@ -119,6 +124,7 @@ export function DataTableRow<TData>(props: DataTableRowProps<TData>) {
     <MemoizedDataTableRow
       {...props}
       isSelected={props.row.getIsSelected()}
+      isExpanded={props.row.getIsExpanded()}
       visibleColumnIds={visibleColumnIds}
     />
   )

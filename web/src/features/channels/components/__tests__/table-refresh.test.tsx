@@ -249,3 +249,112 @@ it('folds tagged channels into a parent row while keeping untagged channels stan
   expect('children' in standaloneRow).toBe(false)
   expect(standaloneRow.id).toBe(23)
 })
+
+it('updates parent expand state and renders tree hierarchy cues for multi-group child rows in table view', async () => {
+  localStorage.setItem('channels:view-mode', 'table')
+  localStorage.setItem('enable-tag-mode', 'true')
+
+  const child1: Channel = {
+    ...channel('gpt-013'),
+    id: 162,
+    type: 59,
+    tag: 'upstream-pool',
+    base_url: 'https://api.example.com',
+    group: 'gpt-plus',
+  }
+  const child2: Channel = {
+    ...channel('cc-01'),
+    id: 166,
+    type: 59,
+    tag: 'upstream-pool',
+    base_url: 'https://api.example.com',
+    group: 'claude',
+  }
+  const standalone: Channel = {
+    ...channel('standalone-ch'),
+    id: 200,
+    type: 1,
+    tag: '',
+    base_url: 'https://api.openai.com',
+    group: 'default',
+  }
+
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/channel') {
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [child1, child2, standalone],
+            total: 2,
+            type_counts: { 59: 2, 1: 1 },
+          },
+        },
+      }
+    }
+    return { data: { success: true, data: ['default', 'gpt-plus', 'claude'] } }
+  })
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  const root = createRootRoute()
+  const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
+  const channelsRoute = createRoute({
+    getParentRoute: () => auth,
+    path: 'channels/',
+    component: () => (
+      <ChannelsProvider>
+        <ChannelsTable />
+      </ChannelsProvider>
+    ),
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([auth.addChildren([channelsRoute])]),
+    history: createMemoryHistory({ initialEntries: ['/channels/'] }),
+  })
+  await router.load()
+
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+
+  const expandBtn = await screen.findByRole('button', {
+    name: 'Expand sub-channels',
+  })
+  expect(expandBtn).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.queryByText('gpt-013')).not.toBeInTheDocument()
+
+  await userEvent.setup().click(expandBtn)
+
+  const collapseBtn = await screen.findByRole('button', {
+    name: 'Collapse sub-channels',
+  })
+  expect(collapseBtn).toHaveAttribute('aria-expanded', 'true')
+
+  const parentRow = collapseBtn.closest('tr')
+  expect(parentRow).toHaveAttribute('data-expanded', 'true')
+
+  const firstChildRow = screen.getByText('gpt-013').closest('tr')
+  const lastChildRow = screen.getByText('cc-01').closest('tr')
+  const standaloneRow = screen.getByText('standalone-ch').closest('tr')
+
+  expect(firstChildRow).toHaveAttribute('data-depth', '1')
+  expect(lastChildRow).toHaveAttribute('data-depth', '1')
+  expect(standaloneRow).not.toHaveAttribute('data-depth')
+
+  expect(
+    firstChildRow?.querySelector('[data-tree-branch="middle"]')
+  ).toBeInTheDocument()
+  expect(
+    lastChildRow?.querySelector('[data-tree-branch="last"]')
+  ).toBeInTheDocument()
+  expect(
+    standaloneRow?.querySelector('[data-tree-branch]')
+  ).not.toBeInTheDocument()
+})

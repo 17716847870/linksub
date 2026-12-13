@@ -63,6 +63,10 @@ export type DataTableCardHelpers = {
    * Row selection state captured before entering memoized custom card renderers.
    */
   isSelected: boolean
+  /**
+   * Row expansion state captured before entering memoized custom card renderers.
+   */
+  isExpanded: boolean
 }
 
 export interface DataTableCardGridProps<TData> {
@@ -179,19 +183,22 @@ export function DataTableCardGrid<TData>(props: DataTableCardGridProps<TData>) {
       {rows.map((row) => {
         const key = props.getRowKey ? props.getRowKey(row) : row.id
         const isSelected = row.getIsSelected()
+        const isExpanded = row.getIsExpanded()
         return (
           <div
             key={key}
             data-slot='data-table-card'
             data-sortable-id={row.id}
             data-state={isSelected ? 'selected' : undefined}
+            data-expanded={isExpanded ? 'true' : undefined}
+            data-depth={row.depth > 0 ? row.depth : undefined}
             className={cn(
               'rounded-lg border bg-(--data-table-card-bg,var(--table-row)) px-3 py-2.5 transition-[background-color,border-color] duration-150 data-[state=selected]:[--data-table-card-bg:color-mix(in_oklch,var(--primary)_7%,var(--table-row))] data-[state=selected]:border-primary/40',
               props.getRowClassName?.(row)
             )}
           >
             {props.renderCard ? (
-              props.renderCard(row, { compact, isSelected })
+              props.renderCard(row, { compact, isSelected, isExpanded })
             ) : (
               <CardRowContent row={row} compact={compact} />
             )}
