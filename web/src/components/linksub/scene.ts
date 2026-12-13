@@ -16,38 +16,26 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  OrthographicCamera,
-  type Object3D,
-  PerspectiveCamera,
-  Scene,
-  WebGLRenderer,
-} from 'three'
+import { OrthographicCamera, type Object3D, Scene, WebGLRenderer } from 'three'
 
 import { createBlackHole } from './black-hole'
-import { createGlass } from './glass'
 
-export function mountScene(
-  canvas: HTMLCanvasElement,
-  glass: boolean,
-  dark: boolean
-) {
-  const model = glass ? createGlass(dark) : createBlackHole()
-  const camera = glass
-    ? new PerspectiveCamera(22, 1, 0.1, 30)
-    : new OrthographicCamera(-5, 5, 3.25, -3.25, 0.1, 30)
-  return playScene(canvas, model, camera)
+export function mountScene(canvas: HTMLCanvasElement) {
+  const camera = new OrthographicCamera(-5, 5, 3.25, -3.25, 0.1, 30)
+  return playScene(canvas, createBlackHole(), camera)
 }
 
 export function playScene(
   canvas: HTMLCanvasElement,
   model: {
     object: Object3D
+    minPixelRatio?: number
+    onReady?: () => void
     update: (elapsed: number, x: number, y: number) => void
     dispose: () => void
     resize?: (aspect: number) => void
   },
-  camera: PerspectiveCamera | OrthographicCamera
+  camera: OrthographicCamera
 ) {
   const context = canvas.getContext('webgl2', { alpha: true, antialias: true })
   if (!context) {
@@ -83,7 +71,10 @@ export function playScene(
   function draw() {
     model.update(elapsed, x, y)
     renderer.render(scene, camera)
-    canvas.dataset.ready = 'true'
+    if (!canvas.dataset.ready) {
+      canvas.dataset.ready = 'true'
+      model.onReady?.()
+    }
   }
 
   function animate(now: number) {
@@ -109,16 +100,16 @@ export function playScene(
     const width = canvas.clientWidth
     const height = canvas.clientHeight
     if (!width || !height) return
-    const scale = Math.min(window.devicePixelRatio, 1.75, 1280 / width)
+    const pixelRatio = Math.max(
+      window.devicePixelRatio,
+      model.minPixelRatio ?? 0
+    )
+    const scale = Math.min(pixelRatio, 1.75, 1280 / width)
     renderer.setSize(
       Math.round(width * scale),
       Math.round(height * scale),
       false
     )
-    if (camera instanceof PerspectiveCamera) {
-      camera.aspect = width / height
-      camera.updateProjectionMatrix()
-    }
     model.resize?.(width / height)
     draw()
   }

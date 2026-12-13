@@ -34,13 +34,30 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 
 import { playScene } from './scene'
 
+const characterModels = {
+  deepseek: new URL('../../assets/linksub/deepseek.glb', import.meta.url),
+  gpt: new URL('../../assets/linksub/gpt.glb', import.meta.url),
+  claude: new URL('../../assets/linksub/claude.glb', import.meta.url),
+  gemini: new URL('../../assets/linksub/gemini.glb', import.meta.url),
+}
+
+export type Character = keyof typeof characterModels
+
 export async function mountCharacter(
   canvas: HTMLCanvasElement,
-  signal: AbortSignal
+  signal: AbortSignal,
+  character: Character,
+  onReady: () => void
 ) {
-  const url = new URL('../../assets/linksub/deepseek.glb', import.meta.url)
-  const { scene: figure, animations } = await new GLTFLoader().loadAsync(
-    url.href
+  // Cancel the network transfer too when the user picks another character.
+  const url = characterModels[character]
+  const response = await fetch(url, { signal, priority: 'low' })
+  if (!response.ok) return
+  const data = await response.arrayBuffer()
+  if (signal.aborted) return
+  const { scene: figure, animations } = await new GLTFLoader().parseAsync(
+    data,
+    new URL('.', url).href
   )
   const [greeting] = animations
   const mixer = new AnimationMixer(figure)
@@ -57,13 +74,17 @@ export async function mountCharacter(
   const face = meshes.find((mesh) => mesh.material.name === 'porcelain')
     ?.material.map
 
-  // Draw a fine outline from the same geometry, excluding the open apron panel.
+  // Open fabric panels and wing membranes have their own edge trim.
   const outline = new ShaderMaterial({
     side: BackSide,
+    uniforms: {
+      thickness: { value: character === 'deepseek' ? 0.009 : 0.0055 },
+    },
     vertexShader: `
+      uniform float thickness;
       #include <skinning_pars_vertex>
       void main() {
-        vec3 transformed = position + normal * 0.009;
+        vec3 transformed = position + normal * thickness;
         #include <skinbase_vertex>
         #include <skinning_vertex>
         #include <project_vertex>
@@ -76,7 +97,7 @@ export async function mountCharacter(
     `,
   })
   for (const mesh of meshes) {
-    if (mesh.material.name === 'bib') continue
+    if (mesh.material.name === 'bib' || mesh.material.name === 'veil') continue
     if (mesh instanceof SkinnedMesh) {
       // The sleeve outline must bend with the same elbow and wrist bones.
       const shell = new SkinnedMesh(mesh.geometry, outline)
@@ -98,6 +119,9 @@ export async function mountCharacter(
   let yaw = 0
   const model = {
     object,
+    onReady,
+    // Supersample the fine hair and lace outlines on low-density screens.
+    minPixelRatio: character === 'deepseek' ? undefined : 1.5,
     resize(aspect: number) {
       // Allow for the jump and the tip of the tail throughout a full turn.
       camera.top = Math.max(3.4, 3.9 / aspect)

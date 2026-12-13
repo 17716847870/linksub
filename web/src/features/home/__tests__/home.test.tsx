@@ -28,6 +28,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -73,6 +74,7 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 async function renderHome() {
@@ -94,28 +96,124 @@ async function renderHome() {
 }
 
 describe('LinkSub hardcoded homepage', () => {
-  it('starts with DeepSeek on light glass and remembers switching to the ring after reload', async () => {
+  it('keeps the first view usable before the saved model downloads in idle time', async () => {
+    localStorage.setItem(THEME_STORAGE_KEYS.artwork, 'gemini')
+    vi.stubGlobal('WebGL2RenderingContext', class {})
+    const idle = vi.fn<(start: () => void) => number>().mockReturnValue(1)
+    vi.stubGlobal('requestIdleCallback', idle)
+    vi.stubGlobal('cancelIdleCallback', vi.fn())
+    const download = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', download)
+
+    await renderHome()
+    const poster = screen.getByRole('img', { name: 'Gemini 3D character' })
+    expect(poster).toBeVisible()
+    expect(screen.getByRole('link', { name: 'Open console' })).toHaveAttribute(
+      'href',
+      '/dashboard'
+    )
+    expect(
+      screen.queryByRole('status', { name: 'Gemini 3D character' })
+    ).toBeNull()
+    fireEvent.load(poster)
+    await waitFor(() => expect(idle).toHaveBeenCalled())
+    expect(download).not.toHaveBeenCalled()
+    idle.mock.calls[0][0]()
+    await waitFor(() => expect(download).toHaveBeenCalled())
+    expect(String(download.mock.calls[0][0])).toContain('gemini.glb')
+    expect(poster).toBeVisible()
+  })
+
+  it('shows loading only for the selected character, cancels stale downloads and retains the poster on failure', async () => {
+    vi.stubGlobal('WebGL2RenderingContext', class {})
+    const download = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockRejectedValue(new Error('Offline'))
+    vi.stubGlobal('fetch', download)
     const user = userEvent.setup()
-    const first = await renderHome()
+    await renderHome()
+    await user.click(screen.getByRole('button', { name: 'GPT' }))
+    const loading = screen.getByRole('status', { name: 'GPT 3D character' })
+    expect(loading).toHaveTextContent('Loading')
+    fireEvent.load(screen.getByRole('img', { name: 'GPT 3D character' }))
+    await waitFor(() => expect(download).toHaveBeenCalled())
+    expect(loading).toBeVisible()
+    const signal = download.mock.calls[0][1]?.signal
+
+    await user.click(screen.getByRole('button', { name: 'Claude' }))
+    expect(signal?.aborted).toBe(true)
+    expect(loading).not.toBeInTheDocument()
+    const poster = screen.getByRole('img', { name: 'Claude 3D character' })
+    fireEvent.load(poster)
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('status', { name: 'Claude 3D character' })
+      ).toBeNull()
+    )
+    expect(poster).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Claude', pressed: true })
+    ).toBeEnabled()
+  })
+
+  it('finishes switching when the preview loads without WebGL', async () => {
+    vi.stubGlobal('WebGL2RenderingContext', undefined)
+    const user = userEvent.setup()
+    await renderHome()
+    await user.click(screen.getByRole('button', { name: 'Gemini' }))
+    const loading = screen.getByRole('status', { name: 'Gemini 3D character' })
+    const poster = screen.getByRole('img', { name: 'Gemini 3D character' })
+    fireEvent.load(poster)
+    expect(loading).not.toBeInTheDocument()
+    expect(poster).toBeVisible()
+  })
+
+  it('offers DeepSeek, GPT, Claude and Gemini on light glass and switches with the keyboard', async () => {
+    const user = userEvent.setup()
+    await renderHome()
     expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
     expect(document.documentElement).toHaveClass('light')
-    const character = screen.getByRole('button', {
+    const picker = within(
+      screen.getByRole('group', { name: 'Homepage artwork' })
+    )
+    expect(picker.getAllByRole('button')).toHaveLength(4)
+    const character = picker.getByRole('button', {
       name: 'DeepSeek',
       pressed: true,
     })
+    const gpt = picker.getByRole('button', { name: 'GPT', pressed: false })
     expect(
       screen.getByRole('img', { name: 'DeepSeek 3D character' })
     ).toBeVisible()
     expect(document.querySelector('.linksub-core')).not.toBeInTheDocument()
     character.focus()
-    await user.keyboard('{ArrowLeft}{Enter}')
+    await user.keyboard('{ArrowRight}{Enter}')
     expect(character).toHaveAttribute('aria-pressed', 'false')
-    first.unmount()
-    await renderHome()
+    expect(gpt).toHaveFocus()
+    expect(gpt).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('slider')).toHaveAccessibleName('GPT 3D character')
+    await user.keyboard('{ArrowRight}{Enter}')
     expect(
-      screen.getByRole('button', { name: 'Glass ring', pressed: true })
-    ).toBeVisible()
-    expect(document.querySelector('.linksub-core img')).toBeVisible()
+      picker.getByRole('button', { name: 'Claude', pressed: true })
+    ).toHaveFocus()
+    expect(screen.getByRole('slider')).toHaveAccessibleName(
+      'Claude 3D character'
+    )
+    await user.keyboard('{ArrowRight}{Enter}')
+    expect(
+      picker.getByRole('button', { name: 'Gemini', pressed: true })
+    ).toHaveFocus()
+    expect(screen.getByRole('slider')).toHaveAccessibleName(
+      'Gemini 3D character'
+    )
+    await user.keyboard('{ArrowLeft}{ArrowLeft}{ArrowLeft}{Enter}')
+    expect(character).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('slider')).toHaveAccessibleName(
+      'DeepSeek 3D character'
+    )
   })
 
   it('falls back to DeepSeek for an unknown artwork and can still switch if saving fails', async () => {
@@ -135,9 +233,36 @@ describe('LinkSub hardcoded homepage', () => {
       if (key === THEME_STORAGE_KEYS.artwork) throw new Error('Storage full')
       setItem.call(this, key, value)
     })
-    await user.click(screen.getByRole('button', { name: 'Glass ring' }))
-    expect(document.querySelector('.linksub-core img')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'GPT' }))
+    expect(screen.getByRole('img', { name: 'GPT 3D character' })).toBeVisible()
   })
+
+  it.each(['GPT', 'Claude', 'Gemini'])(
+    'remembers %s and resets rotation when switching characters',
+    async (name) => {
+      const user = userEvent.setup()
+      const first = await renderHome()
+      await user.click(screen.getByRole('button', { name }))
+      expect(
+        screen.getByRole('img', { name: `${name} 3D character` })
+      ).toBeVisible()
+      first.unmount()
+
+      await renderHome()
+      expect(screen.getByRole('button', { name, pressed: true })).toBeVisible()
+      const model = screen.getByRole('slider', { name: `${name} 3D character` })
+      model.focus()
+      await user.keyboard('{ArrowRight}')
+      expect(model).toHaveAttribute('aria-valuenow', '15')
+      await user.click(screen.getByRole('button', { name: 'DeepSeek' }))
+      expect(
+        screen.getByRole('slider', { name: 'DeepSeek 3D character' })
+      ).toHaveAttribute('aria-valuenow', '0')
+      expect(
+        screen.queryByRole('img', { name: `${name} 3D character` })
+      ).not.toBeInTheDocument()
+    }
+  )
 
   it('rotates the character with the keyboard and returns to the front with Home', async () => {
     const user = userEvent.setup()
@@ -162,7 +287,7 @@ describe('LinkSub hardcoded homepage', () => {
     expect(screen.getByRole('main').querySelector('canvas')).toBeVisible()
   })
 
-  it('keeps the glass preset across reloads and restores the tech scene without changing dark mode', async () => {
+  it('falls back to DeepSeek for a saved ring across theme changes and reloads', async () => {
     const user = userEvent.setup()
     localStorage.setItem(THEME_STORAGE_KEYS.preset, 'default')
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'dark')
@@ -170,7 +295,7 @@ describe('LinkSub hardcoded homepage', () => {
     const first = await renderHome()
     const toggle = () =>
       screen.getAllByRole('button', { name: 'Toggle theme' })[0]
-    expect(screen.getByRole('main').querySelector('canvas')).toBeInTheDocument()
+    expect(document.querySelector('.linksub-core img')).toBeVisible()
     await user.click(toggle())
     const glass = await screen.findByRole('menuitemradio', {
       name: 'preset.liquid-glass',
@@ -179,16 +304,17 @@ describe('LinkSub hardcoded homepage', () => {
     await user.keyboard('{Enter}')
     expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
     expect(
-      screen.getByRole('main').querySelector('canvas')
-    ).not.toBeInTheDocument()
+      screen.getByRole('button', { name: 'DeepSeek', pressed: true })
+    ).toBeVisible()
+    expect(document.querySelector('.linksub-core')).not.toBeInTheDocument()
     expect(toggle()).toHaveAttribute('aria-expanded', 'false')
 
     first.unmount()
     await renderHome()
     expect(document.body).toHaveAttribute('data-theme-preset', 'liquid-glass')
     expect(
-      screen.getByRole('main').querySelector('canvas')
-    ).not.toBeInTheDocument()
+      screen.getByRole('img', { name: 'DeepSeek 3D character' })
+    ).toBeVisible()
     await user.click(toggle())
     expect(
       await screen.findByRole('menuitemradio', { name: 'preset.liquid-glass' })
@@ -198,7 +324,7 @@ describe('LinkSub hardcoded homepage', () => {
     )
     expect(document.body).not.toHaveAttribute('data-theme-preset')
     expect(document.documentElement).toHaveClass('dark')
-    expect(screen.getByRole('main').querySelector('canvas')).toBeInTheDocument()
+    expect(document.querySelector('.linksub-core img')).toBeVisible()
   })
 
   it('renders tutorials, recharge shops, 6-step guide, Xianyu notice, redemption path, and QQ group without fetching custom home content', async () => {

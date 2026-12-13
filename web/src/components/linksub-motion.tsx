@@ -32,15 +32,12 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import core from '@/assets/linksub/core.webp'
-import glassDark from '@/assets/linksub/glass-dark.webp'
-import glassLight from '@/assets/linksub/glass.webp'
 import { PublicLayout } from '@/components/layout'
 import { Footer } from '@/components/layout/components/footer'
 import { GlassShowcase } from '@/components/linksub/glass-showcase'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useThemeCustomization } from '@/context/theme-customization-provider'
-import { useTheme } from '@/context/theme-provider'
 
 const MODEL_ECOSYSTEM = [
   { Icon: OpenAI, label: 'OpenAI' },
@@ -89,9 +86,7 @@ export function LinkSubLanding(props: {
   const shouldReduce = useReducedMotion()
   const toggleLabel = paused ? t('Resume animation') : t('Pause animation')
   const [provider, setProvider] = useState('')
-  const stage = (
-    <HeroMotionStage isGlass={isGlass} paused={paused || !!shouldReduce} />
-  )
+  const motionPaused = paused || !!shouldReduce
   const animationToggle = !shouldReduce && (
     <Button
       variant='ghost'
@@ -117,18 +112,16 @@ export function LinkSubLanding(props: {
       <ScrollProgressBar />
       <TooltipProvider>
         <main>
-          <div className='linksub-sky' data-paused={paused || !!shouldReduce}>
+          <div className='linksub-sky' data-paused={motionPaused}>
             <section
               className='linksub-wrap linksub-hero'
               aria-labelledby='landing-title'
             >
               <div className='linksub-intro'>{props.intro}</div>
               {isGlass ? (
-                <GlassShowcase paused={paused || !!shouldReduce}>
-                  {stage}
-                </GlassShowcase>
+                <GlassShowcase paused={motionPaused} />
               ) : (
-                stage
+                <HeroMotionStage paused={motionPaused} />
               )}
               {props.actions}
               <div className='linksub-coordinates' aria-hidden='true'>
@@ -159,14 +152,10 @@ export function LinkSubLanding(props: {
   )
 }
 
-function HeroMotionStage(props: { paused: boolean; isGlass: boolean }) {
-  const { resolvedTheme } = useTheme()
-  const isGlass = props.isGlass
-  const glass = resolvedTheme === 'dark' ? glassDark : glassLight
+function HeroMotionStage(props: { paused: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null)
 
   useEffect(() => {
-    if (isGlass) return
     const stars = canvas.current?.getContext('2d')
     if (!stars) return
     // A single transparent texture moves with the scene, without a per-frame redraw.
@@ -184,14 +173,13 @@ function HeroMotionStage(props: { paused: boolean; isGlass: boolean }) {
       )
       stars.fill()
     }
-  }, [isGlass])
+  }, [])
 
   const liveCanvas = useRef<HTMLCanvasElement>(null)
   const playback =
     useRef<ReturnType<typeof import('./linksub/scene').mountScene>>(undefined)
   const paused = useRef(props.paused)
   const reduced = useReducedMotion()
-  const darkGlass = isGlass && resolvedTheme === 'dark'
 
   useEffect(() => {
     paused.current = props.paused
@@ -205,7 +193,7 @@ function HeroMotionStage(props: { paused: boolean; isGlass: boolean }) {
     void import('./linksub/scene')
       .then(({ mountScene }) => {
         if (!active) return
-        playback.current = mountScene(element, isGlass, darkGlass)
+        playback.current = mountScene(element)
         playback.current?.setPaused(paused.current)
       })
       .catch(() => {
@@ -217,15 +205,15 @@ function HeroMotionStage(props: { paused: boolean; isGlass: boolean }) {
       playback.current?.dispose()
       playback.current = undefined
     }
-  }, [isGlass, darkGlass, reduced])
+  }, [reduced])
 
   return (
     <div className='linksub-stage' aria-hidden='true'>
       <div className='linksub-core'>
-        <img src={isGlass ? glass : core} alt='' fetchPriority='high' />
+        <img src={core} alt='' fetchPriority='high' />
         {!reduced && <canvas className='linksub-live' ref={liveCanvas} />}
       </div>
-      {!isGlass && <canvas ref={canvas} width={1600} height={850} />}
+      <canvas ref={canvas} width={1600} height={850} />
     </div>
   )
 }
