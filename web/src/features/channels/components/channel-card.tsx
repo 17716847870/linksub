@@ -21,7 +21,8 @@ import { memo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
-import { StatusBadgeTypeContext } from '@/components/status-badge'
+import { StatusBadge, StatusBadgeTypeContext } from '@/components/status-badge'
+import { cn } from '@/lib/utils'
 
 import { CHANNEL_STATUS } from '../constants'
 import { isTagAggregateRow, parseGroupsList } from '../lib'
@@ -51,6 +52,7 @@ function ChannelCardComponent({
   const { t } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const isTagRow = isTagAggregateRow(row.original)
+  const isChildCard = !isTagRow && row.depth > 0
   const cells = row.getAllCells()
 
   const renderCell = (id: string) => {
@@ -89,8 +91,21 @@ function ChannelCardComponent({
     <ChannelRowActionsLayoutContext.Provider value='card'>
       <div
         data-state={isSelected ? 'selected' : undefined}
-        className='flex min-w-0 flex-col gap-3'
+        className={cn(
+          'flex min-w-0 flex-col gap-3',
+          isChildCard && 'border-primary/40 border-l-2 pl-2.5'
+        )}
       >
+        {isChildCard && row.original.tag && (
+          <div className='text-muted-foreground flex items-center gap-1.5 text-[11px]'>
+            <StatusBadge
+              label={sensitiveVisible ? row.original.tag : SENSITIVE_MASK}
+              variant='blue'
+              size='sm'
+              copyable={false}
+            />
+          </div>
+        )}
         {/* Row 1: selection + type, with status badge + actions menu */}
         <div className='flex items-center justify-between gap-2'>
           <div className='flex min-w-0 flex-1 items-center gap-2'>

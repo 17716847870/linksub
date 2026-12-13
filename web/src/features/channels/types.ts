@@ -397,3 +397,68 @@ export interface AddChannelRequest {
   batch_add_set_key_prefix_2_name?: boolean
   channel: Partial<Channel>
 }
+
+// ============================================================================
+// Multi-Group Upstream Channel Types
+// ============================================================================
+
+export interface ChannelGroupShared {
+  type: number
+  base_url?: string | null
+  openai_organization?: string | null
+  auto_ban?: number | null
+  status_code_mapping?: string | null
+  param_override?: string | null
+  header_override?: string | null
+  setting?: string | null
+  other?: string
+  settings?: string
+}
+
+export interface ChannelGroupItemPayload {
+  id?: number
+  name: string
+  group: string
+  key: string
+  multi_key_mode?: 'random' | 'polling'
+  models: string
+  model_mapping?: string | null
+  priority?: number | null
+  weight?: number | null
+  test_model?: string | null
+  status?: number | null
+  remark?: string | null
+}
+
+export interface ChannelGroupData {
+  tag: string
+  shared?: ChannelGroupShared
+  shared_consistent: boolean
+  items: Channel[]
+}
+
+export interface ChannelGroupResponse {
+  success: boolean
+  message?: string
+  data?: ChannelGroupData
+}
+
+export interface SaveChannelGroupPayload {
+  original_tag?: string
+  tag: string
+  shared: ChannelGroupShared
+  items: ChannelGroupItemPayload[]
+  delete_ids?: number[]
+}
+
+export interface SaveChannelGroupResponse {
+  success: boolean
+  message?: string
+  data?: {
+    tag: string
+    ids: number[]
+    created: number
+    updated: number
+    deleted: number
+  }
+}

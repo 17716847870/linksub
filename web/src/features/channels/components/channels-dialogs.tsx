@@ -28,10 +28,11 @@ import { MultiKeyManageDialog } from './dialogs/multi-key-manage-dialog'
 import { OllamaModelsDialog } from './dialogs/ollama-models-dialog'
 import { TagBatchEditDialog } from './dialogs/tag-batch-edit-dialog'
 import { UpstreamUpdateDialog } from './dialogs/upstream-update-dialog'
+import { ChannelGroupDrawer } from './drawers/channel-group-drawer'
 import { ChannelMutateDrawer } from './drawers/channel-mutate-drawer'
 
 export function ChannelsDialogs() {
-  const { open, setOpen, currentRow, upstream } = useChannels()
+  const { open, setOpen, currentRow, currentTag, upstream } = useChannels()
 
   return (
     <>
@@ -55,6 +56,14 @@ export function ChannelsDialogs() {
         open={open === 'create-channel' || open === 'update-channel'}
         onOpenChange={(v) => !v && setOpen(null)}
         currentRow={open === 'update-channel' ? currentRow : null}
+      />
+
+      {/* Unified Multi-Group Upstream Channel Drawer */}
+      <ChannelGroupDrawer
+        open={open === 'create-channel-group' || open === 'edit-channel-group'}
+        onOpenChange={(v) => !v && setOpen(null)}
+        mode={open === 'edit-channel-group' ? 'edit' : 'create'}
+        tag={open === 'edit-channel-group' ? currentTag : null}
       />
 
       {/* Test Channel Dialog */}

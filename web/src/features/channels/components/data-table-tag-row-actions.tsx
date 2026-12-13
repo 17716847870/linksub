@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
-import { Power, PowerOff, Pencil, Edit } from 'lucide-react'
+import { Power, PowerOff, Pencil, Edit, Layers } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
@@ -58,6 +58,11 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
     handleDisableTagChannels(tag, queryClient)
   }
 
+  const handleManageGroup = () => {
+    setCurrentTag(tag)
+    setOpen('edit-channel-group')
+  }
+
   const handleBatchEdit = () => {
     setCurrentTag(tag)
     setOpen('tag-batch-edit')
@@ -76,17 +81,33 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
             <Button
               variant='ghost'
               size='icon-sm'
-              onClick={handleEditTag}
-              aria-label={t('Edit Tag')}
+              onClick={handleManageGroup}
+              aria-label={t('Manage Multi-Group Channel')}
             />
           }
         >
-          <Edit />
+          <Layers />
         </TooltipTrigger>
-        <TooltipContent>{t('Edit Tag')}</TooltipContent>
+        <TooltipContent>{t('Manage Multi-Group Channel')}</TooltipContent>
       </Tooltip>
 
       <DataTableRowActionMenu ariaLabel={t('Open menu')}>
+        {/* Manage Multi-Group Channel */}
+        <DropdownMenuItem onClick={handleManageGroup}>
+          {t('Manage Multi-Group Channel')}
+          <DropdownMenuShortcut>
+            <Layers size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
+        {/* Quick Edit Tag */}
+        <DropdownMenuItem onClick={handleEditTag}>
+          {t('Edit Tag')}
+          <DropdownMenuShortcut>
+            <Edit size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
         {/* Batch Edit */}
         <DropdownMenuItem onClick={handleBatchEdit}>
           {t('Batch Edit')}

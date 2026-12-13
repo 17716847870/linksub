@@ -30,6 +30,7 @@ import {
   Power,
   PowerOff,
   Key,
+  Layers,
   Trash2,
   RefreshCw,
   Loader2,
@@ -80,7 +81,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const layout = useContext(ChannelRowActionsLayoutContext)
   const channel = row.original
-  const { setOpen, setCurrentRow, upstream } = useChannels()
+  const { setOpen, setCurrentRow, setCurrentTag, upstream } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -98,6 +99,12 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const handleEdit = () => {
     setCurrentRow(channel)
     setOpen('update-channel')
+  }
+
+  const handleManageUpstreamGroup = () => {
+    if (!channel.tag?.trim()) return
+    setCurrentTag(channel.tag.trim())
+    setOpen('edit-channel-group')
   }
 
   const handleTest = () => {
@@ -268,6 +275,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               {t('Edit')}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
+
+          {Boolean(channel.tag?.trim()) && (
+            <DropdownMenuItem onClick={handleManageUpstreamGroup}>
+              {t('Manage Multi-Group Channel')}
+              <DropdownMenuShortcut>
+                <Layers size={16} />
               </DropdownMenuShortcut>
             </DropdownMenuItem>
           )}

@@ -20,6 +20,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import {
   Plus,
+  Layers,
   MoreHorizontal,
   Settings2,
   Trash2,
@@ -77,6 +78,7 @@ export function ChannelsPrimaryButtons() {
   const {
     setOpen,
     setCurrentRow,
+    setCurrentTag,
     enableTagMode,
     setEnableTagMode,
     sorting,
@@ -156,6 +158,30 @@ export function ChannelsPrimaryButtons() {
             })
           }}
         />
+
+        {/* Create Multi-Group Channel */}
+        <Tooltip>
+          <TooltipTrigger render={<span className='inline-flex' />}>
+            <Button
+              variant='outline'
+              onClick={() => {
+                if (!canEditSensitive) return
+                setCurrentRow(null)
+                setCurrentTag(null)
+                setOpen('create-channel-group')
+              }}
+              disabled={!canEditSensitive}
+            >
+              <Layers className='h-4 w-4' />
+              <span className='max-md:hidden'>{t('Multi-Group Channel')}</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {canEditSensitive
+              ? t('Create Multi-Group Channel')
+              : t('No permission to perform this action')}
+          </TooltipContent>
+        </Tooltip>
 
         {/* Create Channel */}
         <Tooltip>

@@ -28,6 +28,7 @@ import type {
   BatchSetTagParams,
   Channel,
   ChannelBalanceResponse,
+  ChannelGroupResponse,
   ChannelOpsResponse,
   ChannelTestResponse,
   CopyChannelParams,
@@ -38,6 +39,8 @@ import type {
   GetChannelsResponse,
   MultiKeyManageParams,
   MultiKeyStatusResponse,
+  SaveChannelGroupPayload,
+  SaveChannelGroupResponse,
   SearchChannelsParams,
   SearchChannelsResponse,
   TagOperationParams,
@@ -590,6 +593,50 @@ export async function getTagModels(
   tag: string
 ): Promise<{ success: boolean; message?: string; data?: string }> {
   const res = await api.get('/api/channel/tag/models', { params: { tag } })
+  return res.data
+}
+
+// ============================================================================
+// Multi-Group Upstream Channel Management
+// ============================================================================
+
+/**
+ * Get a unified multi-group channel by tag (or empty tag for ratio metadata)
+ */
+export async function getChannelGroup(
+  tag?: string
+): Promise<ChannelGroupResponse> {
+  const res = await api.get('/api/channel/group', {
+    params: tag ? { tag } : undefined,
+  })
+  return res.data
+}
+
+/**
+ * Create a unified multi-group channel
+ */
+export async function createChannelGroup(
+  payload: SaveChannelGroupPayload
+): Promise<SaveChannelGroupResponse> {
+  const res = await api.post(
+    '/api/channel/group',
+    payload,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+/**
+ * Update an existing unified multi-group channel
+ */
+export async function updateChannelGroup(
+  payload: SaveChannelGroupPayload
+): Promise<SaveChannelGroupResponse> {
+  const res = await api.put(
+    '/api/channel/group',
+    payload,
+    channelActionConfig()
+  )
   return res.data
 }
 

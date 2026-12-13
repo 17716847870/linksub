@@ -611,6 +611,9 @@ export function getAttentionReason(channel: Channel): string | null {
  */
 export type TagRow = Channel & {
   children: Channel[]
+  sharedType?: number | null
+  sharedBaseUrl?: string
+  enabledCount?: number
 }
 
 /**
@@ -629,28 +632,41 @@ export function getChannelTableRowId(row: Channel | TagRow): string {
 }
 
 /**
- * Aggregate channels by tag for tag mode display
- * Converts flat array into tree structure grouped by tag
+ * Aggregate channels by tag for merged/tag mode display.
+ * Channels sharing a non-empty tag fold into a collapsible TagRow while
+ * untagged standalone channels remain top-level Channel rows.
  */
 export function aggregateChannelsByTag(
   channels: Channel[]
 ): (Channel | TagRow)[] {
   const tagMap = new Map<string, TagRow>()
+  const tagModelSets = new Map<string, Set<string>>()
+  const tagGroupSets = new Map<string, Set<string>>()
+  const tagBaseUrlMixed = new Set<string>()
   const result: (Channel | TagRow)[] = []
 
   for (const channel of channels) {
-    const tag = channel.tag || ''
+    const tag = channel.tag?.trim() || ''
+
+    if (!tag) {
+      result.push(channel)
+      continue
+    }
 
     if (!tagMap.has(tag)) {
-      // Create tag aggregate row
+      const normalizedBaseUrl = channel.base_url?.trim() || ''
       const tagRow = {
         ...channel,
         key: tag,
         id: tag as unknown as number,
         tag,
         name: tag,
-        type: 0,
+        type: channel.type,
+        sharedType: channel.type,
+        sharedBaseUrl: normalizedBaseUrl,
+        base_url: normalizedBaseUrl,
         status: undefined as unknown as number,
+        enabledCount: 0,
         group: '',
         used_quota: 0,
         today_used_quota: 0,
@@ -665,6 +681,8 @@ export function aggregateChannelsByTag(
         children: [],
       } as TagRow
       tagMap.set(tag, tagRow)
+      tagModelSets.set(tag, new Set())
+      tagGroupSets.set(tag, new Set())
       result.push(tagRow)
     }
 
@@ -673,49 +691,69 @@ export function aggregateChannelsByTag(
       continue
     }
 
-    // Add to children
     tagRow.children.push(channel)
     const childCount = tagRow.children.length
 
-    // Aggregate used_quota and today_used_quota (sum)
+    if (tagRow.sharedType !== null && tagRow.sharedType !== channel.type) {
+      tagRow.sharedType = null
+      tagRow.type = 0
+    }
+
+    const childBaseUrl = channel.base_url?.trim() || ''
+    if (!tagBaseUrlMixed.has(tag) && childBaseUrl !== tagRow.sharedBaseUrl) {
+      tagBaseUrlMixed.add(tag)
+      tagRow.sharedBaseUrl = ''
+      tagRow.base_url = ''
+    }
+
     tagRow.used_quota += channel.used_quota
     tagRow.today_used_quota =
       (tagRow.today_used_quota || 0) + (channel.today_used_quota || 0)
 
-    // Aggregate response_time (average)
+    if (channel.balance > 0) {
+      tagRow.balance += channel.balance
+    }
+
+    if (channel.test_time > tagRow.test_time) {
+      tagRow.test_time = channel.test_time
+    }
+
     tagRow.response_time =
       (tagRow.response_time * (childCount - 1) + channel.response_time) /
       childCount
 
-    // Aggregate priority (same value or null if different)
     if (tagRow.priority === -1) {
       tagRow.priority = channel.priority
     } else if (tagRow.priority !== channel.priority) {
       tagRow.priority = null
     }
 
-    // Aggregate weight (same value or null if different)
     if (tagRow.weight === -1) {
       tagRow.weight = channel.weight
     } else if (tagRow.weight !== channel.weight) {
       tagRow.weight = null
     }
 
-    // Aggregate group (concatenate and deduplicate)
-    if (tagRow.group === '') {
-      tagRow.group = channel.group
-    } else {
-      const existingGroups = new Set(tagRow.group.split(',').filter(Boolean))
-      const newGroups = channel.group.split(',').filter(Boolean)
-      newGroups.forEach((g) => {
-        if (!existingGroups.has(g)) {
-          tagRow.group += `,${g}`
-        }
-      })
+    const groupSet = tagGroupSets.get(tag)
+    if (groupSet) {
+      for (const g of channel.group.split(',')) {
+        const trimmed = g.trim()
+        if (trimmed) groupSet.add(trimmed)
+      }
+      tagRow.group = [...groupSet].join(',')
     }
 
-    // Aggregate status (enabled if any child is enabled)
+    const modelSet = tagModelSets.get(tag)
+    if (modelSet) {
+      for (const m of channel.models.split(',')) {
+        const trimmed = m.trim()
+        if (trimmed) modelSet.add(trimmed)
+      }
+      tagRow.models = [...modelSet].join(',')
+    }
+
     if (channel.status === 1) {
+      tagRow.enabledCount = (tagRow.enabledCount || 0) + 1
       tagRow.status = 1
     } else if (tagRow.status === undefined) {
       tagRow.status = channel.status

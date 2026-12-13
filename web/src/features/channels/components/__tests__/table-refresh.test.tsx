@@ -199,3 +199,53 @@ it('displays today used quota in BalanceCell and aggregates it for tag rows', ()
   expect(screen.getByText('$3')).toBeInTheDocument()
   expect(screen.getByText('$4')).toBeInTheDocument()
 })
+
+it('folds tagged channels into a parent row while keeping untagged channels standalone', () => {
+  const chA: Channel = {
+    ...channel('upstream-default'),
+    id: 21,
+    type: 60,
+    tag: 'upstream-a',
+    base_url: 'https://upstream-a.example',
+    group: 'default',
+    models: 'gpt-4o,gpt-4o-mini',
+    balance: 12.5,
+    status: 1,
+  }
+  const chB: Channel = {
+    ...channel('upstream-vip'),
+    id: 22,
+    type: 60,
+    tag: 'upstream-a',
+    base_url: 'https://upstream-a.example',
+    group: 'vip',
+    models: 'claude-sonnet-4,gpt-4o',
+    balance: 7.5,
+    status: 2,
+  }
+  const standalone: Channel = {
+    ...channel('direct-openai'),
+    id: 23,
+    type: 1,
+    tag: '',
+    base_url: 'https://api.openai.com',
+    group: 'default',
+    models: 'o3-mini',
+  }
+
+  const aggregated = aggregateChannelsByTag([chA, chB, standalone])
+  expect(aggregated).toHaveLength(2)
+
+  const [tagRow, standaloneRow] = aggregated
+  expect('children' in tagRow && tagRow.children).toHaveLength(2)
+  if ('children' in tagRow) {
+    expect(tagRow.sharedType).toBe(60)
+    expect(tagRow.sharedBaseUrl).toBe('https://upstream-a.example')
+    expect(tagRow.enabledCount).toBe(1)
+    expect(tagRow.balance).toBe(20)
+    expect(tagRow.group).toBe('default,vip')
+    expect(tagRow.models).toBe('gpt-4o,gpt-4o-mini,claude-sonnet-4')
+  }
+  expect('children' in standaloneRow).toBe(false)
+  expect(standaloneRow.id).toBe(23)
+})

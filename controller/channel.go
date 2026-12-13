@@ -296,32 +296,32 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
-		if err != nil {
-			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
+		var summaryRows []channelTagSummaryRow
+		if err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
+			Select("id, tag, name, priority, balance, response_time, test_time").
+			Find(&summaryRows).Error; err != nil {
+			common.SysError(common.LogText("failed to fetch channel summaries for merged view: %s", err.Error()))
+			common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 			return
 		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
-		if err != nil {
-			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to count tags. Please try again later")
-			return
-		}
-		for _, tag := range tags {
-			if tag == nil || *tag == "" {
-				continue
-			}
-			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
-				Omit("key").
-				Find(&tagChannels).Error
-			if err != nil {
-				common.SysError(common.LogText("failed to get channels by tag: %s", err.Error()))
-				common.ApiErrorT(c, "Failed to fetch channels with this tag. Please try again later")
+		var selectedIDs []int
+		selectedIDs, total = paginateMergedTagChannels(summaryRows, sortOptions, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		if len(selectedIDs) > 0 {
+			var fetched []*model.Channel
+			if err := model.DB.Where("id IN ?", selectedIDs).Omit("key").Find(&fetched).Error; err != nil {
+				common.SysError(common.LogText("failed to fetch channels for merged view: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 				return
 			}
-			channelData = append(channelData, tagChannels...)
+			byID := make(map[int]*model.Channel, len(fetched))
+			for _, ch := range fetched {
+				byID[ch.Id] = ch
+			}
+			for _, id := range selectedIDs {
+				if ch, ok := byID[id]; ok {
+					channelData = append(channelData, ch)
+				}
+			}
 		}
 	} else {
 		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
@@ -458,22 +458,41 @@ func SearchChannels(c *gin.Context) {
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
 	channelData := make([]*model.Channel, 0)
 	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
+		matchedChannels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		for _, tag := range tags {
-			if tag != nil && *tag != "" {
-				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
-					Omit("key").
-					Find(&tagChannels).Error
-				if err != nil {
-					common.ApiError(c, err)
-					return
+		seenIDs := make(map[int]struct{}, len(matchedChannels))
+		seenTags := make(map[string]struct{})
+		matchedTags := make([]string, 0)
+		for _, ch := range matchedChannels {
+			tag := strings.TrimSpace(ch.GetTag())
+			if tag != "" {
+				if _, ok := seenTags[tag]; !ok {
+					seenTags[tag] = struct{}{}
+					matchedTags = append(matchedTags, tag)
 				}
-				channelData = append(channelData, tagChannels...)
+				continue
+			}
+			if _, ok := seenIDs[ch.Id]; !ok {
+				seenIDs[ch.Id] = struct{}{}
+				channelData = append(channelData, ch)
+			}
+		}
+		if len(matchedTags) > 0 {
+			var tagChannels []*model.Channel
+			if err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag IN ?", matchedTags)).
+				Omit("key").
+				Find(&tagChannels).Error; err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			for _, ch := range tagChannels {
+				if _, ok := seenIDs[ch.Id]; !ok {
+					seenIDs[ch.Id] = struct{}{}
+					channelData = append(channelData, ch)
+				}
 			}
 		}
 	} else {
@@ -532,11 +551,37 @@ func SearchChannels(c *gin.Context) {
 		pageSize = 20
 	}
 
-	total := len(channelData)
-	startIdx := min((page-1)*pageSize, total)
-	endIdx := min(startIdx+pageSize, total)
-
-	pagedData := channelData[startIdx:endIdx]
+	var total int
+	var pagedData []*model.Channel
+	if enableTagMode {
+		summaryRows := make([]channelTagSummaryRow, len(channelData))
+		byID := make(map[int]*model.Channel, len(channelData))
+		for i, ch := range channelData {
+			byID[ch.Id] = ch
+			summaryRows[i] = channelTagSummaryRow{
+				Id:           ch.Id,
+				Tag:          ch.Tag,
+				Name:         ch.Name,
+				Priority:     ch.Priority,
+				Balance:      ch.Balance,
+				ResponseTime: ch.ResponseTime,
+				TestTime:     ch.TestTime,
+			}
+		}
+		selectedIDs, logicalTotal := paginateMergedTagChannels(summaryRows, sortOptions, (page-1)*pageSize, pageSize)
+		total = int(logicalTotal)
+		pagedData = make([]*model.Channel, 0, len(selectedIDs))
+		for _, id := range selectedIDs {
+			if ch, ok := byID[id]; ok {
+				pagedData = append(pagedData, ch)
+			}
+		}
+	} else {
+		total = len(channelData)
+		startIdx := min((page-1)*pageSize, total)
+		endIdx := min(startIdx+pageSize, total)
+		pagedData = channelData[startIdx:endIdx]
+	}
 
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
@@ -1558,7 +1603,7 @@ func FetchModels(c *gin.Context) {
 	}
 
 	var channel *model.Channel
-	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
+	if req.Type == constant.ChannelTypeAdvancedCustom || (req.ChannelID > 0 && req.Type == 0) {
 		var err error
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
 		if err != nil {
@@ -1575,6 +1620,14 @@ func FetchModels(c *gin.Context) {
 		}
 
 		key := strings.TrimSpace(req.Key)
+		if key == "" && req.ChannelID > 0 {
+			savedKey, err := fetchChannelGroupPreviewKey(req.ChannelID)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			key = savedKey
+		}
 		if req.Type != constant.ChannelTypeCodex {
 			key = strings.Split(key, "\n")[0]
 		}
@@ -1583,26 +1636,24 @@ func FetchModels(c *gin.Context) {
 			Key:     key,
 			BaseURL: &baseURL,
 		}
-		if req.Type == constant.ChannelTypeTaskPlugin {
-			channelSettings := channel.GetSetting()
-			if req.TaskPluginKey != nil {
-				channelSettings.TaskPluginKey = strings.TrimSpace(*req.TaskPluginKey)
-			}
-			if req.Proxy != nil {
-				channelSettings.Proxy = strings.TrimSpace(*req.Proxy)
-			}
-			channel.SetSetting(channelSettings)
-			if req.HeaderOverride != nil {
-				rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
-				if rawHeaderOverride != "" {
-					var headerOverride map[string]any
-					if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
-						common.ApiError(c, fmt.Errorf("header_override must be a JSON object: %w", err))
-						return
-					}
+		channelSettings := channel.GetSetting()
+		if req.Type == constant.ChannelTypeTaskPlugin && req.TaskPluginKey != nil {
+			channelSettings.TaskPluginKey = strings.TrimSpace(*req.TaskPluginKey)
+		}
+		if req.Proxy != nil {
+			channelSettings.Proxy = strings.TrimSpace(*req.Proxy)
+		}
+		channel.SetSetting(channelSettings)
+		if req.HeaderOverride != nil {
+			rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
+			if rawHeaderOverride != "" {
+				var headerOverride map[string]any
+				if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
+					common.ApiError(c, fmt.Errorf("header_override must be a JSON object: %w", err))
+					return
 				}
-				channel.HeaderOverride = &rawHeaderOverride
 			}
+			channel.HeaderOverride = &rawHeaderOverride
 		}
 	}
 

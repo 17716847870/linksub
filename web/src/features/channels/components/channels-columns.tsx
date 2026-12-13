@@ -749,15 +749,22 @@ export function useChannelsColumns(
 
           // Tag row with expand/collapse
           if (isTagRow) {
-            const tag = (row.original as TagRow).tag || name
-            const childrenCount = (row.original as TagRow).children?.length || 0
+            const tagRow = row.original as TagRow
+            const tag = tagRow.tag || name
+            const childrenCount = tagRow.children?.length || 0
+            const sharedBaseUrl = tagRow.sharedBaseUrl || ''
 
             return (
-              <div className='flex items-center gap-2'>
+              <div className='flex min-w-0 items-start gap-2'>
                 <Button
                   variant='ghost'
                   size='sm'
-                  className='h-6 w-6 p-0'
+                  className='mt-0.5 h-6 w-6 shrink-0 p-0'
+                  aria-label={
+                    row.getIsExpanded()
+                      ? t('Collapse sub-channels')
+                      : t('Expand sub-channels')
+                  }
                   onClick={row.getToggleExpandedHandler()}
                 >
                   {row.getIsExpanded() ? (
@@ -766,14 +773,27 @@ export function useChannelsColumns(
                     <ChevronRight className='h-4 w-4' />
                   )}
                 </Button>
-                <div className='flex items-center gap-1.5'>
-                  <span className='font-semibold'>Tag：{tag}</span>
-                  <StatusBadge
-                    label={`${childrenCount} channels`}
-                    variant='blue'
-                    size='sm'
-                    copyable={false}
-                  />
+                <div className='flex min-w-0 flex-col gap-0.5'>
+                  <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+                    <TruncatedText
+                      text={sensitiveVisible ? tag : SENSITIVE_MASK}
+                      className='font-semibold'
+                      maxWidth='max-w-full'
+                    />
+                    <StatusBadge
+                      label={t('{{count}} groups', { count: childrenCount })}
+                      variant='blue'
+                      size='sm'
+                      copyable={false}
+                    />
+                  </div>
+                  {sharedBaseUrl && (
+                    <TruncatedText
+                      text={sensitiveVisible ? sharedBaseUrl : SENSITIVE_MASK}
+                      className='text-muted-foreground font-mono text-xs'
+                      maxWidth='max-w-full'
+                    />
+                  )}
                 </div>
               </div>
             )
@@ -783,9 +803,15 @@ export function useChannelsColumns(
           const settings = parseChannelSettings(channel.setting)
           const isPassThrough = settings.pass_through_body_enabled === true
           const hasParamOverride = Boolean(channel.param_override?.trim())
+          const isNestedChild = row.depth > 0
 
           return (
-            <div className='flex max-w-full min-w-0 items-center gap-2'>
+            <div
+              className={cn(
+                'flex max-w-full min-w-0 items-center gap-2',
+                isNestedChild && 'border-primary/30 border-l-2 pl-3'
+              )}
+            >
               <div className='flex max-w-full min-w-0 flex-col gap-1'>
                 <div className='flex max-w-full min-w-0 items-center gap-1.5'>
                   <TruncatedText
@@ -857,9 +883,28 @@ export function useChannelsColumns(
           const isTagRow = isTagAggregateRow(row.original)
 
           if (isTagRow) {
+            const tagRow = row.original as TagRow
+            const sharedType = tagRow.sharedType
+            if (sharedType && sharedType > 0) {
+              const typeName = t(getChannelTypeLabel(sharedType))
+              const iconName = getChannelTypeIcon(sharedType)
+              return (
+                <div className='flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden'>
+                  <ProviderBadge
+                    iconKey={`${iconName}.Color`}
+                    iconSize={18}
+                    label={typeName}
+                    colorText={false}
+                    copyable={false}
+                    showDot={false}
+                    className='max-w-full min-w-0 overflow-hidden'
+                  />
+                </div>
+              )
+            }
             return (
               <StatusBadge
-                label={t('Tag Aggregate')}
+                label={t('Multi-Group Channel')}
                 variant='blue'
                 size='sm'
                 copyable={false}
@@ -1004,30 +1049,29 @@ export function useChannelsColumns(
 
           // Tag row: show aggregated status
           if (isTagRow) {
-            const childrenCount = (row.original as TagRow).children?.length || 0
-            const hasEnabled = status === 1
-
-            if (hasEnabled) {
-              return (
-                <StatusBadge
-                  label={`Active (${childrenCount})`}
-                  variant='success'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            } else {
-              return (
-                <StatusBadge
-                  label={`Inactive (${childrenCount})`}
-                  variant='neutral'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
+            const tagRow = row.original as TagRow
+            const childrenCount = tagRow.children?.length || 0
+            const enabledCount =
+              tagRow.enabledCount ?? (status === 1 ? childrenCount : 0)
+            let variant: StatusBadgeProps['variant'] = 'neutral'
+            if (enabledCount > 0 && enabledCount === childrenCount) {
+              variant = 'success'
+            } else if (enabledCount > 0) {
+              variant = 'warning'
             }
+
+            return (
+              <StatusBadge
+                label={t('{{enabled}}/{{total}} Active', {
+                  enabled: enabledCount,
+                  total: childrenCount,
+                })}
+                variant={variant}
+                size='sm'
+                copyable={false}
+                className='-ml-1.5'
+              />
+            )
           }
 
           // Regular channel row
