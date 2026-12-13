@@ -22,7 +22,97 @@ var (
 	maskBracketedIPv6Pattern = regexp.MustCompile(`\[([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(%[^\]\s]*)?\]`)
 	// maskApiKeyPattern matches patterns like 'api_key:xxx' or "api_key:xxx" to mask the API key value
 	maskApiKeyPattern = regexp.MustCompile(`(['"]?)api_key:([^\s'"]+)(['"]?)`)
+	// maskUpstreamDetailsHintPattern matches parenthetical "view error details"
+	// tails pointing to an upstream URL (e.g. "(View error details at https://example.com.)").
+	// A match is stripped only when its URL belongs to a configured upstream host.
+	maskUpstreamDetailsHintPattern = regexp.MustCompile(
+		`(?i)\s*[(（]\s*(?:(?:view|see|check|for\s+more|more)\s+(?:error\s+)?details(?:\s+(?:at|on|in|visit))?|查看(?:错误)?详情|详情(?:请见|见|请访问))\s*[:：]?\s*((?:https?|wss?)://[^\s"<>{})）]+)\s*[)）]`,
+	)
+	// sharedHostingSuffixes are multi-tenant hosting suffixes whose subdomains
+	// belong to independent tenants and must not be widened to the parent suffix.
+	sharedHostingSuffixes = map[string]struct{}{
+		"amazonaws.com":               {},
+		"azurewebsites.net":           {},
+		"cloudfunctions.net":          {},
+		"cloudfront.net":              {},
+		"cognitiveservices.azure.com": {},
+		"fly.dev":                     {},
+		"github.io":                   {},
+		"gitlab.io":                   {},
+		"googleapis.com":              {},
+		"herokuapp.com":               {},
+		"hf.space":                    {},
+		"netlify.app":                 {},
+		"onrender.com":                {},
+		"openai.azure.com":            {},
+		"pages.dev":                   {},
+		"railway.app":                 {},
+		"run.app":                     {},
+		"services.ai.azure.com":       {},
+		"vercel.app":                  {},
+		"workers.dev":                 {},
+	}
 )
+
+type upstreamMaskScope struct {
+	host string
+	root string
+	isIP bool
+}
+
+func registrableDomain(host string) string {
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	lower := strings.ToLower(strings.TrimSuffix(host, "."))
+	parts := strings.Split(lower, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	for i := 1; i < len(parts); i++ {
+		if _, shared := sharedHostingSuffixes[strings.Join(parts[i:], ".")]; shared {
+			return ""
+		}
+	}
+	tail := maskHostTail(parts)
+	rootLen := len(tail) + 1
+	if len(parts) < rootLen {
+		return ""
+	}
+	root := strings.Join(parts[len(parts)-rootLen:], ".")
+	if _, shared := sharedHostingSuffixes[root]; shared {
+		return ""
+	}
+	return root
+}
+
+func hasDomainSuffix(host, domain string) bool {
+	return len(host) > len(domain) &&
+		host[len(host)-len(domain)-1] == '.' &&
+		strings.EqualFold(host[len(host)-len(domain):], domain)
+}
+
+func matchesUpstreamHost(host string, scopes []upstreamMaskScope) bool {
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return false
+	}
+	for _, scope := range scopes {
+		if strings.EqualFold(host, scope.host) {
+			return true
+		}
+		if scope.isIP {
+			continue
+		}
+		if hasDomainSuffix(host, scope.host) {
+			return true
+		}
+		if scope.root != "" && (strings.EqualFold(host, scope.root) || hasDomainSuffix(host, scope.root)) {
+			return true
+		}
+	}
+	return false
+}
 
 // maskHostTail returns the tail parts of a domain/host that should be preserved.
 // It keeps 2 parts for likely country-code TLDs (e.g., co.uk, com.cn), otherwise keeps only the TLD.
@@ -102,7 +192,7 @@ func MaskSensitiveInfo(str string, upstreamURLs ...string) string {
 	// Mask API keys (e.g., "api_key:AIzaSyAAAaUooTUni8AdaOkSRMda30n_Q4vrV70" -> "api_key:***")
 	str = maskApiKeyPattern.ReplaceAllString(str, "${1}api_key:***${3}")
 
-	upstreamHosts := make([]string, 0, len(upstreamURLs))
+	scopes := make([]upstreamMaskScope, 0, len(upstreamURLs))
 	for _, upstreamURL := range upstreamURLs {
 		upstreamURL = strings.TrimSpace(upstreamURL)
 		if upstreamURL == "" {
@@ -118,10 +208,40 @@ func MaskSensitiveInfo(str string, upstreamURLs ...string) string {
 		}
 		// A fully qualified host keeps its trailing root dot; errors may omit it.
 		if host := strings.TrimSuffix(parsed.Hostname(), "."); host != "" {
-			upstreamHosts = append(upstreamHosts, host)
+			isIP := net.ParseIP(host) != nil
+			scopes = append(scopes, upstreamMaskScope{
+				host: host,
+				root: registrableDomain(host),
+				isIP: isIP,
+			})
 		}
 	}
-	// Mask URLs on an upstream host, and the query values of every other URL
+
+	// Strip parenthetical "view error details" tails that point to a configured
+	// upstream host or its registrable root domain, preserving the underlying
+	// error message cleanly.
+	if len(scopes) > 0 {
+		stripped := maskUpstreamDetailsHintPattern.ReplaceAllStringFunc(str, func(match string) string {
+			submatches := maskUpstreamDetailsHintPattern.FindStringSubmatch(match)
+			if len(submatches) < 2 {
+				return match
+			}
+			urlStr := strings.TrimRight(submatches[1], ".,;:!?')")
+			u, err := url.Parse(urlStr)
+			if err != nil {
+				return match
+			}
+			if !matchesUpstreamHost(u.Hostname(), scopes) {
+				return match
+			}
+			return ""
+		})
+		if trimmed := strings.TrimSpace(stripped); trimmed != "" {
+			str = trimmed
+		}
+	}
+
+	// Mask URLs on an upstream host (or same registrable domain), and the query values of every other URL
 	str = maskURLPattern.ReplaceAllStringFunc(str, func(match string) string {
 		// Trailing punctuation belongs to the surrounding text and is kept
 		// outside the masked URL.
@@ -132,7 +252,7 @@ func MaskSensitiveInfo(str string, upstreamURLs ...string) string {
 			return match
 		}
 		host := strings.TrimSuffix(u.Hostname(), ".")
-		if !slices.ContainsFunc(upstreamHosts, func(upstreamHost string) bool { return strings.EqualFold(upstreamHost, host) }) {
+		if !matchesUpstreamHost(host, scopes) {
 			if u.RawQuery == "" && u.User == nil {
 				return match
 			}
@@ -196,19 +316,33 @@ func MaskSensitiveInfo(str string, upstreamURLs ...string) string {
 		return "[***]"
 	})
 	str = maskIPPattern.ReplaceAllString(str, "***.***.***.***")
-	if len(upstreamHosts) == 0 {
+	if len(scopes) == 0 {
 		return str
 	}
 
-	// Mask an upstream host where it appears without a scheme, as in
-	// "dial tcp: lookup api.example.com: no such host". Longer hosts go first
-	// so a subdomain upstream is masked whole before its parent base host.
-	slices.SortFunc(upstreamHosts, func(a, b string) int { return len(b) - len(a) })
-	for _, host := range upstreamHosts {
-		if net.ParseIP(host) != nil {
+	// Mask an upstream host (and its registrable root domain / sibling subdomains)
+	// where it appears without a scheme, as in "dial tcp: lookup api.example.com: no such host".
+	// Longer targets go first so narrower domains are matched before broader ones.
+	plainTargets := make([]string, 0, len(scopes))
+	seenTargets := make(map[string]struct{}, len(scopes))
+	for _, scope := range scopes {
+		if scope.isIP {
 			continue
 		}
-		hostPattern := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(host) + `\b`)
+		target := scope.root
+		if target == "" {
+			target = scope.host
+		}
+		lowerTarget := strings.ToLower(target)
+		if _, exists := seenTargets[lowerTarget]; exists {
+			continue
+		}
+		seenTargets[lowerTarget] = struct{}{}
+		plainTargets = append(plainTargets, lowerTarget)
+	}
+	slices.SortFunc(plainTargets, func(a, b string) int { return len(b) - len(a) })
+	for _, target := range plainTargets {
+		hostPattern := regexp.MustCompile(`(?i)\b(?:[a-z0-9-]+\.)*` + regexp.QuoteMeta(target) + `\b`)
 		str = hostPattern.ReplaceAllStringFunc(str, maskHostForPlainDomain)
 	}
 

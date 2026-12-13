@@ -145,6 +145,48 @@ func TestMaskSensitiveInfoMasksOnlyTheUpstreamAddress(t *testing.T) {
 			input:        `Unknown event response.output_text.delta from model gpt-4.1, contact support@example.org`,
 			want:         `Unknown event response.output_text.delta from model gpt-4.1, contact support@example.org`,
 		},
+		{
+			name:         "strips upstream view error details hint pointing to root domain of subdomain upstream",
+			upstreamURLs: []string{"https://z.tasksetly.com"},
+			input:        `gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max (View error details at https://tasksetly.com.)`,
+			want:         `gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max`,
+		},
+		{
+			name:         "strips upstream error details hint before request id suffix",
+			upstreamURLs: []string{"https://z.tasksetly.com"},
+			input:        `请求被拒绝 (View error details at https://tasksetly.com.) (request id: 20261213110750)`,
+			want:         `请求被拒绝 (request id: 20261213110750)`,
+		},
+		{
+			name:         "strips Chinese error details hint pointing to upstream domain",
+			upstreamURLs: []string{"https://api.vendor.example.com"},
+			input:        `上游拒绝请求（查看错误详情：https://vendor.example.com/status）`,
+			want:         `上游拒绝请求`,
+		},
+		{
+			name:         "masks root domain, sibling subdomains, and bare domain outside hint",
+			upstreamURLs: []string{"https://z.tasksetly.com"},
+			input:        `quota exceeded on https://tasksetly.com/console and https://docs.tasksetly.com/faq; contact support@tasksetly.com`,
+			want:         `quota exceeded on https://***.com/*** and https://***.com/***; contact support@***.com`,
+		},
+		{
+			name:         "keeps error details hint when URL belongs to an unrelated public domain",
+			upstreamURLs: []string{"https://z.tasksetly.com"},
+			input:        `invalid parameter (View error details at https://platform.openai.com/docs/errors.)`,
+			want:         `invalid parameter (View error details at https://platform.openai.com/docs/errors.)`,
+		},
+		{
+			name:         "does not widen multi-tenant shared hosting suffixes to unrelated tenants",
+			upstreamURLs: []string{"https://my-gateway.workers.dev"},
+			input:        `failed at https://my-gateway.workers.dev/v1/chat; docs at https://other-tenant.workers.dev/help`,
+			want:         `failed at https://***.dev/***/***; docs at https://other-tenant.workers.dev/help`,
+		},
+		{
+			name:         "falls back to masking instead of returning empty when message is only an upstream hint",
+			upstreamURLs: []string{"https://z.tasksetly.com"},
+			input:        `(View error details at https://tasksetly.com.)`,
+			want:         `(View error details at https://***.com.)`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

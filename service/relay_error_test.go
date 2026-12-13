@@ -177,6 +177,14 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			message:     "proxyconnect tcp: dial tcp: lookup egress.private.invalid: no such host",
 			want:        "proxyconnect tcp: dial tcp: lookup ***.***.invalid: no such host",
 		},
+		{
+			name:        "subdomain custom upstream strips apex domain error details hint",
+			channelType: constant.ChannelTypeSub2API,
+			baseURL:     "https://z.tasksetly.com",
+			origin:      "https://z.tasksetly.com",
+			message:     `gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max (View error details at https://tasksetly.com.)`,
+			want:        `gpt-6.3-astra does not support reasoning effort "none"; use low, medium, high, xhigh or max`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HTTPS_PROXY", tc.proxyEnv)
