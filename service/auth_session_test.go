@@ -486,6 +486,15 @@ func TestLoginGuardRedisLuaAndFallback(t *testing.T) {
 	require.True(t, beforeProbe.Locked)
 	require.LessOrEqual(t, beforeProbe.RetryAfter, 35*time.Second)
 
+	batchRedis := CheckLoginAllowedBatch(ctx, [][]string{
+		UserLoginGuardKeys(42, "alice", "alice@example.com"),
+		UserLoginGuardKeys(99, "bob", "bob@example.com"),
+	})
+	require.Len(t, batchRedis, 2)
+	assert.True(t, batchRedis[0].Locked)
+	assert.Greater(t, batchRedis[0].RetryAfter, time.Duration(0))
+	assert.False(t, batchRedis[1].Locked)
+
 	duringLock := RecordLoginFailure(ctx, idKey, uidKey)
 	assert.True(t, duringLock.Locked)
 	assert.False(t, duringLock.NewlyLocked)
@@ -508,4 +517,21 @@ func TestLoginGuardRedisLuaAndFallback(t *testing.T) {
 		assert.Equal(t, attempt == 3, status.Locked)
 	}
 	assert.True(t, CheckLoginAllowed(ctx, uidKey).Locked)
+
+	batchMemory := CheckLoginAllowedBatch(ctx, [][]string{
+		UserLoginGuardKeys(42, "alice", "alice@example.com"),
+		UserLoginGuardKeys(99, "bob", "bob@example.com"),
+	})
+	require.Len(t, batchMemory, 2)
+	assert.True(t, batchMemory[0].Locked)
+	assert.False(t, batchMemory[1].Locked)
+
+	common.LoginLockoutDurationSeconds = 900
+	assert.Equal(t, 15, LoginLockoutDurationMinutes())
+	common.LoginLockoutDurationSeconds = 60
+	assert.Equal(t, 1, LoginLockoutDurationMinutes())
+	common.LoginLockoutDurationSeconds = 901
+	assert.Equal(t, 16, LoginLockoutDurationMinutes())
+	common.LoginLockoutDurationSeconds = 0
+	assert.Equal(t, 15, LoginLockoutDurationMinutes())
 }

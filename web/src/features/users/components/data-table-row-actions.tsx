@@ -26,6 +26,7 @@ import {
   ArrowDown,
   KeyRound,
   ShieldAlert,
+  Unlock,
   Link2,
   CreditCard,
 } from 'lucide-react'
@@ -68,6 +69,7 @@ const MANAGE_ACTION_TITLES: Record<AdminUserManageAction, string> = {
   enable: 'Verify to enable user',
   promote: 'Verify to promote user',
   demote: 'Verify to demote user',
+  unlock_login: 'Verify to clear login lockout',
 }
 
 interface DataTableRowActionsProps {
@@ -86,6 +88,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   } = useUsers()
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
+  const [unlockLoginOpen, setUnlockLoginOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
   const [subscriptionsDialogOpen, setSubscriptionsDialogOpen] = useState(false)
 
@@ -181,6 +184,39 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
       )
     } finally {
       setResetTwoFAOpen(false)
+    }
+  }
+
+  const handleUnlockLogin = async () => {
+    try {
+      const proof = await requestVerification({
+        scope: 'admin.user.manage',
+        context: { user_id: user.id, action: 'unlock_login' },
+        title: t(MANAGE_ACTION_TITLES.unlock_login),
+        description: t(
+          'Confirm your identity before clearing the login lockout for {{username}}.',
+          { username: user.username }
+        ),
+      })
+      if (!proof) return
+      const result = await manageUser(
+        user.id,
+        'unlock_login',
+        proof.proof_token
+      )
+      if (result.success) {
+        toast.success(t(getUserActionMessage('unlock_login')))
+        triggerRefresh()
+      } else {
+        handleServerError(result, t('Failed to clear login lockout'))
+      }
+    } catch (error) {
+      handleServerError(
+        AuthOperationError.from(error),
+        t(ERROR_MESSAGES.UNEXPECTED)
+      )
+    } finally {
+      setUnlockLoginOpen(false)
     }
   }
 
@@ -280,6 +316,18 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         <DropdownMenuItem
           onSelect={(event) => {
             event.preventDefault()
+            setUnlockLoginOpen(true)
+          }}
+        >
+          {t('Clear Login Lockout')}
+          <DropdownMenuShortcut>
+            <Unlock size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
+        <DropdownMenuItem
+          onSelect={(event) => {
+            event.preventDefault()
             setResetPasskeyOpen(true)
           }}
           disabled={isRoot}
@@ -316,6 +364,18 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuShortcut>
         </DropdownMenuItem>
       </DataTableRowActionMenu>
+
+      <ConfirmDialog
+        open={unlockLoginOpen && !verificationActive}
+        onOpenChange={setUnlockLoginOpen}
+        title={t('Clear Login Lockout')}
+        desc={t(
+          'Clear the temporary login lockout for {{username}}? The user will be able to sign in again immediately.',
+          { username: user.username }
+        )}
+        confirmText={t('Clear Login Lockout')}
+        handleConfirm={handleUnlockLogin}
+      />
 
       <ConfirmDialog
         open={resetPasskeyOpen && !verificationActive}

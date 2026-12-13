@@ -27,6 +27,7 @@ import { api } from '@/lib/api'
 
 import type { User } from '../../types'
 import { DataTableRowActions } from '../data-table-row-actions'
+import { useUsersColumns } from '../users-columns'
 import { UsersDeleteDialog } from '../users-delete-dialog'
 import { UsersProvider, useUsers } from '../users-provider'
 
@@ -197,4 +198,82 @@ it('disabling a user from the row menu binds the proof to the user and action', 
     }),
     expect.anything()
   )
+})
+
+it('clearing a login lockout confirms and sends a single-use proof bound to unlock_login', async () => {
+  const proof = mockVerification('admin.user.manage', 'unlock-proof')
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    if (url === '/api/user/manage') {
+      return { data: { success: true, message: 'Login lockout cleared' } }
+    }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  renderInProvider(
+    <DataTableRowActions
+      row={{ original: { ...target, login_locked: true } } as Row<User>}
+    />
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  await userEvent.click(
+    await screen.findByRole('menuitem', { name: 'Clear Login Lockout' })
+  )
+  expect(
+    await screen.findByText(
+      'Clear the temporary login lockout for managed-user? The user will be able to sign in again immediately.'
+    )
+  ).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Clear Login Lockout' })
+  )
+  await completeTwoFactorVerification()
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/manage',
+      { id: 2, action: 'unlock_login' },
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'unlock-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/verify',
+    expect.objectContaining({
+      scope: 'admin.user.manage',
+      context: { user_id: 2, action: 'unlock_login' },
+    }),
+    expect.anything()
+  )
+})
+
+it('displays a Login Locked badge in the status column only when login_locked is set', () => {
+  function StatusCellPreview(props: { user: User }) {
+    const columns = useUsersColumns()
+    const statusCol = columns.find(
+      (col) => 'accessorKey' in col && col.accessorKey === 'status'
+    )
+    const cell = statusCol?.cell
+    if (typeof cell !== 'function') return null
+    return (
+      <>
+        {cell({
+          row: { original: props.user } as Row<User>,
+        } as Parameters<typeof cell>[0])}
+      </>
+    )
+  }
+
+  const { rerender } = renderInProvider(
+    <StatusCellPreview
+      user={{ ...target, login_locked: true, login_lockout_seconds: 720 }}
+    />
+  )
+  expect(screen.getByText('Enabled')).toBeVisible()
+  expect(screen.getByText('Login Locked')).toBeVisible()
+
+  rerender(<StatusCellPreview user={{ ...target, login_locked: false }} />)
+  expect(screen.getByText('Enabled')).toBeVisible()
+  expect(screen.queryByText('Login Locked')).not.toBeInTheDocument()
 })

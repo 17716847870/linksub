@@ -1,8 +1,21 @@
 {
   "Billing method": "課金方式",
+  "Clear Login Lockout": "ログインロックを解除",
+  "Clear the temporary login lockout for {{username}}? The user will be able to sign in again immediately.": "{{username}} の一時的なログインロックを解除しますか？解除後、ユーザーはすぐに再ログインできます。",
+  "Cleared login lockout for user {{username}} (ID: {{id}})": "ユーザー {{username}}（ID: {{id}}）のログインロックを解除しました",
   "Combined": "組み合わせ課金",
-  "Per {{unit}}": "{{unit}}単位で課金",
+  "Confirm your identity before clearing the login lockout for {{username}}.": "{{username}} のログインロックを解除する前に本人確認を行ってください。",
+  "Failed to clear login lockout": "ログインロックの解除に失敗しました",
+  "Login Locked": "ログインロック中",
+  "Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator.": "ブルートフォース対策によりログインが一時的にロックされています。{{minutes}} 分後に再試行するか、管理者にお問い合わせください。",
+  "Login lockout cleared": "ログインロックを解除しました",
   "Per second": "秒単位で課金",
+  "Per {{unit}}": "{{unit}}単位で課金",
+  "Temporarily locked for brute-force protection": "ブルートフォース対策により一時的にロックされています",
+  "Temporarily locked for brute-force protection (about {{minutes}} min remaining)": "ブルートフォース対策により一時的にロック中（残り約 {{minutes}} 分）",
+  "Temporary Login Lockout": "一時的なログインロック",
+  "Using built-in plugin default pricing": "プラグイン組み込みのデフォルト価格を使用中",
+  "Verify to clear login lockout": "ログインロック解除のための認証",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -8169,6 +8182,5 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
     "Zoom": "ズーム"
-  },
-  "Using built-in plugin default pricing": "プラグイン組み込みのデフォルト価格を使用中"
+  }
 }

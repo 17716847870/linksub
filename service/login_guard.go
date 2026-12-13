@@ -31,6 +31,15 @@ end
 return max_ttl
 `
 
+	// Check remaining lock TTL per key in one round trip for batch admin views.
+	loginGuardRedisBatchCheckScript = `
+local results = {}
+for i = 1, #KEYS do
+  results[i] = redis.call('PTTL', KEYS[i])
+end
+return results
+`
+
 	// Atomically record a login failure for one key (KEYS[1]=fail, KEYS[2]=lock).
 	// If already locked, return the remaining TTL without extending the lockout window.
 	loginGuardRedisRecordFailureScript = `
@@ -151,6 +160,24 @@ func LoginUserKey(userID int) string {
 	return "uid:" + strconv.Itoa(userID)
 }
 
+// UserLoginGuardKeys returns all lockout keys associated with a user account
+// (canonical user ID plus username and email identifier keys).
+func UserLoginGuardKeys(userID int, username, email string) []string {
+	return normalizeLoginGuardKeys([]string{
+		LoginUserKey(userID),
+		LoginIdentifierKey(username),
+		LoginIdentifierKey(email),
+	})
+}
+
+// LoginLockoutDurationMinutes returns the configured lockout duration rounded
+// up to whole minutes (at least 1) for user-facing lockout notices.
+func LoginLockoutDurationMinutes() int {
+	_, _, lockDuration := loginGuardPolicy()
+	lockSeconds := int(lockDuration / time.Second)
+	return max(1, (lockSeconds+59)/60)
+}
+
 func loginGuardPolicy() (int, time.Duration, time.Duration) {
 	maxAttempts := common.LoginLockoutMaxAttempts
 	if maxAttempts <= 0 {
@@ -206,6 +233,56 @@ func CheckLoginAllowed(ctx context.Context, keys ...string) LoginGuardStatus {
 	return memoryLoginGuard.check(normalized)
 }
 
+// CheckLoginAllowedBatch checks lockout state for multiple key sets in one
+// Redis round trip (or one memory lock acquisition) without mutating TTLs.
+func CheckLoginAllowedBatch(ctx context.Context, keySets [][]string) []LoginGuardStatus {
+	results := make([]LoginGuardStatus, len(keySets))
+	if len(keySets) == 0 {
+		return results
+	}
+	normalizedSets := make([][]string, len(keySets))
+	uniqueKeys := make([]string, 0, len(keySets)*2)
+	keyIndex := make(map[string]int, len(keySets)*2)
+	for i, keys := range keySets {
+		normalized := normalizeLoginGuardKeys(keys)
+		normalizedSets[i] = normalized
+		for _, key := range normalized {
+			if _, ok := keyIndex[key]; !ok {
+				keyIndex[key] = len(uniqueKeys)
+				uniqueKeys = append(uniqueKeys, key)
+			}
+		}
+	}
+	if len(uniqueKeys) == 0 {
+		return results
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if common.RedisEnabled && common.RDB != nil {
+		ttls, err := checkLoginGuardRedisBatch(ctx, uniqueKeys)
+		if err == nil {
+			for i, keys := range normalizedSets {
+				var maxTTLMs int64
+				for _, key := range keys {
+					if ttlMs := ttls[keyIndex[key]]; ttlMs > maxTTLMs {
+						maxTTLMs = ttlMs
+					}
+				}
+				if maxTTLMs > 0 {
+					results[i] = LoginGuardStatus{
+						Locked:     true,
+						RetryAfter: time.Duration(maxTTLMs) * time.Millisecond,
+					}
+				}
+			}
+			return results
+		}
+		logger.LogError(ctx, common.LogText("login lockout Redis batch check failed, falling back to memory store: %v", err))
+	}
+	return memoryLoginGuard.checkBatch(normalizedSets)
+}
+
 // RecordLoginFailure increments failure counters for all provided lockout keys
 // and locks them when the configured attempt threshold is reached.
 func RecordLoginFailure(ctx context.Context, keys ...string) LoginGuardStatus {
@@ -253,7 +330,21 @@ func (s *memoryLoginGuardStore) check(keys []string) LoginGuardStatus {
 	now := loginGuardNow()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.checkLocked(now, keys)
+}
 
+func (s *memoryLoginGuardStore) checkBatch(keySets [][]string) []LoginGuardStatus {
+	now := loginGuardNow()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	results := make([]LoginGuardStatus, len(keySets))
+	for i, keys := range keySets {
+		results[i] = s.checkLocked(now, keys)
+	}
+	return results
+}
+
+func (s *memoryLoginGuardStore) checkLocked(now time.Time, keys []string) LoginGuardStatus {
 	var status LoginGuardStatus
 	for _, key := range keys {
 		entry, ok := s.entries[key]
@@ -393,6 +484,32 @@ func checkLoginGuardRedis(ctx context.Context, keys []string) (LoginGuardStatus,
 		Locked:     true,
 		RetryAfter: time.Duration(ttlMs) * time.Millisecond,
 	}, nil
+}
+
+func checkLoginGuardRedisBatch(ctx context.Context, keys []string) ([]int64, error) {
+	if common.RDB == nil {
+		return nil, errors.New("Redis client is not initialized")
+	}
+	lockKeys := make([]string, len(keys))
+	for i, key := range keys {
+		lockKeys[i] = loginGuardRedisLockKey(key)
+	}
+	values, err := common.RDB.Eval(ctx, loginGuardRedisBatchCheckScript, lockKeys).Slice()
+	if err != nil {
+		return nil, err
+	}
+	if len(values) != len(keys) {
+		return nil, fmt.Errorf("unexpected Redis login guard batch reply length %d (want %d)", len(values), len(keys))
+	}
+	ttls := make([]int64, len(keys))
+	for i, raw := range values {
+		ttlMs, err := loginGuardRedisInt(raw)
+		if err != nil {
+			return nil, err
+		}
+		ttls[i] = ttlMs
+	}
+	return ttls, nil
 }
 
 func recordLoginFailureRedis(ctx context.Context, keys []string, maxAttempts int, window, lockDuration time.Duration) (LoginGuardStatus, error) {

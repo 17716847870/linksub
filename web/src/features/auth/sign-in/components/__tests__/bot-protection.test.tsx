@@ -129,3 +129,48 @@ it('asks for verification instead of claiming it is initializing when submission
   )
   expect(api.post).not.toHaveBeenCalled()
 })
+
+it('shows the temporary brute-force lockout alert and toast instead of generic credential errors', async () => {
+  const lockedKey =
+    'Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator.'
+  const lockedMessage =
+    'Login is temporarily locked for brute-force protection. Please try again in 15 minutes or contact an administrator.'
+  const toastError = vi.spyOn(toast, 'error')
+  client.setQueryData(['status'], {
+    turnstile_check: false,
+    password_login_enabled: true,
+  })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: false,
+      code: 'LOGIN_LOCKED',
+      message: lockedMessage,
+      message_key: lockedKey,
+      message_params: { minutes: 15 },
+    },
+  })
+
+  await renderLogin()
+  fireEvent.change(screen.getByLabelText('Username or Email'), {
+    target: { value: 'locked-user' },
+  })
+  fireEvent.change(screen.getByLabelText('Password'), {
+    target: { value: 'password' },
+  })
+  const form = screen.getByRole('button', { name: 'Sign in' }).closest('form')
+  if (!form) throw new Error('Expected login form')
+  await act(async () => {
+    fireEvent.submit(form)
+    await Promise.resolve()
+  })
+
+  expect(toastError).toHaveBeenCalledWith(lockedMessage)
+  expect(screen.getByRole('alert')).toHaveTextContent('Temporary Login Lockout')
+  expect(screen.getByRole('alert')).toHaveTextContent(lockedMessage)
+  expect(screen.queryByText(/incorrect|banned/i)).not.toBeInTheDocument()
+
+  fireEvent.change(screen.getByLabelText('Username or Email'), {
+    target: { value: 'other-user' },
+  })
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})

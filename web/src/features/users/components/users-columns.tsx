@@ -155,24 +155,52 @@ export function useUsersColumns(): ColumnDef<User>[] {
             return null
           }
 
+          const isDeleted = isUserDeleted(user)
+          const isLoginLocked = !isDeleted && Boolean(user.login_locked)
+          const lockoutMinutes = user.login_lockout_seconds
+            ? Math.max(1, Math.ceil(user.login_lockout_seconds / 60))
+            : 0
+
           return (
-            <Tooltip>
-              <TooltipTrigger render={<div className='-ml-1.5 cursor-help' />}>
-                <StatusBadge
-                  label={t(statusConfig.labelKey)}
-                  variant={
-                    isUserDeleted(user) ? 'neutral' : statusConfig.variant
-                  }
-                  copyable={false}
-                  className='font-normal'
-                />
-              </TooltipTrigger>
-              <TooltipContent>
-                <p className='text-xs'>
-                  {t('Requests:')} {requestCount.toLocaleString()}
-                </p>
-              </TooltipContent>
-            </Tooltip>
+            <div className='-ml-1.5 flex flex-wrap items-center gap-1.5'>
+              <Tooltip>
+                <TooltipTrigger render={<div className='cursor-help' />}>
+                  <StatusBadge
+                    label={t(statusConfig.labelKey)}
+                    variant={isDeleted ? 'neutral' : statusConfig.variant}
+                    copyable={false}
+                    className='font-normal'
+                  />
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p className='text-xs'>
+                    {t('Requests:')} {requestCount.toLocaleString()}
+                  </p>
+                </TooltipContent>
+              </Tooltip>
+              {isLoginLocked && (
+                <Tooltip>
+                  <TooltipTrigger render={<div className='cursor-help' />}>
+                    <StatusBadge
+                      label={t('Login Locked')}
+                      variant='warning'
+                      copyable={false}
+                      className='font-normal'
+                    />
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p className='text-xs'>
+                      {lockoutMinutes > 0
+                        ? t(
+                            'Temporarily locked for brute-force protection (about {{minutes}} min remaining)',
+                            { minutes: lockoutMinutes }
+                          )
+                        : t('Temporarily locked for brute-force protection')}
+                    </p>
+                  </TooltipContent>
+                </Tooltip>
+              )}
+            </div>
           )
         },
         filterFn: (row, id, value) => {

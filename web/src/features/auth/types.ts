@@ -68,6 +68,9 @@ export interface BindEmailPayload {
 export interface LoginResponse {
   success: boolean
   message: string
+  code?: string
+  message_key?: string
+  message_params?: Record<string, unknown>
   data?: LoginResult
 }
 

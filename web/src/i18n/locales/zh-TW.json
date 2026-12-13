@@ -1,8 +1,21 @@
 {
   "Billing method": "計費方式",
+  "Clear Login Lockout": "解除登入鎖定",
+  "Clear the temporary login lockout for {{username}}? The user will be able to sign in again immediately.": "確定要解除 {{username}} 的臨時登入鎖定嗎？解除後該使用者可立即重新登入。",
+  "Cleared login lockout for user {{username}} (ID: {{id}})": "已解除使用者 {{username}}（ID: {{id}}）的登入鎖定",
   "Combined": "組合計費",
-  "Per {{unit}}": "按{{unit}}計費",
+  "Confirm your identity before clearing the login lockout for {{username}}.": "在解除使用者 {{username}} 的登入鎖定前，請先確認您的身分。",
+  "Failed to clear login lockout": "解除登入鎖定失敗",
+  "Login Locked": "登入已鎖定",
+  "Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator.": "登入已觸發臨時防爆破鎖定，請在 {{minutes}} 分鐘後重試或聯絡管理員。",
+  "Login lockout cleared": "登入鎖定已解除",
   "Per second": "按秒計費",
+  "Per {{unit}}": "按{{unit}}計費",
+  "Temporarily locked for brute-force protection": "觸發臨時防爆破鎖定",
+  "Temporarily locked for brute-force protection (about {{minutes}} min remaining)": "觸發臨時防爆破鎖定（剩餘約 {{minutes}} 分鐘）",
+  "Temporary Login Lockout": "臨時防爆破鎖定",
+  "Using built-in plugin default pricing": "使用外掛內建預設定價",
+  "Verify to clear login lockout": "驗證以解除登入鎖定",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -8169,6 +8182,5 @@
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
     "Zoom": "縮放"
-  },
-  "Using built-in plugin default pricing": "使用外掛內建預設定價"
+  }
 }

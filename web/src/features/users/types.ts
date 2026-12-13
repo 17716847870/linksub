@@ -62,6 +62,8 @@ export const userSchema = z.object({
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
+  login_locked: z.boolean().optional(),
+  login_lockout_seconds: z.number().optional(),
 })
 export type User = z.infer<typeof userSchema>
 
@@ -133,6 +135,7 @@ export type ManageUserAction =
   | 'demote'
   | 'enable'
   | 'disable'
+  | 'unlock_login'
   | 'delete'
   | 'add_quota'
 

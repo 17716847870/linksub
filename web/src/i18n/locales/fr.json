@@ -1,8 +1,21 @@
 {
   "Billing method": "Mode de facturation",
+  "Clear Login Lockout": "Lever le verrouillage de connexion",
+  "Clear the temporary login lockout for {{username}}? The user will be able to sign in again immediately.": "Lever le verrouillage temporaire de connexion pour {{username}} ? L'utilisateur pourra se reconnecter immédiatement.",
+  "Cleared login lockout for user {{username}} (ID: {{id}})": "Verrouillage de connexion levé pour l'utilisateur {{username}} (ID : {{id}})",
   "Combined": "Combiné",
-  "Per {{unit}}": "Par {{unit}}",
+  "Confirm your identity before clearing the login lockout for {{username}}.": "Confirmez votre identité avant de lever le verrouillage de connexion de {{username}}.",
+  "Failed to clear login lockout": "Échec de la levée du verrouillage de connexion",
+  "Login Locked": "Connexion verrouillée",
+  "Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator.": "La connexion est temporairement verrouillée par la protection contre la force brute. Veuillez réessayer dans {{minutes}} minutes ou contacter un administrateur.",
+  "Login lockout cleared": "Verrouillage de connexion levé",
   "Per second": "À la seconde",
+  "Per {{unit}}": "Par {{unit}}",
+  "Temporarily locked for brute-force protection": "Verrouillé temporairement par la protection contre la force brute",
+  "Temporarily locked for brute-force protection (about {{minutes}} min remaining)": "Verrouillé temporairement par la protection contre la force brute (environ {{minutes}} min restantes)",
+  "Temporary Login Lockout": "Verrouillage temporaire de connexion",
+  "Using built-in plugin default pricing": "Utilisation de la tarification par défaut intégrée au plugin",
+  "Verify to clear login lockout": "Vérifier pour lever le verrouillage de connexion",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -8169,6 +8182,5 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
     "Zoom": "Zoom"
-  },
-  "Using built-in plugin default pricing": "Utilisation de la tarification par défaut intégrée au plugin"
+  }
 }

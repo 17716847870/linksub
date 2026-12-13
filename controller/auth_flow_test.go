@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gin-gonic/gin"
@@ -1210,6 +1211,7 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 		router := gin.New()
 		router.POST("/api/user/login", Login)
 
+		expectedLockedMessage := "Login is temporarily locked for brute-force protection. Please try again in 15 minutes or contact an administrator."
 		identifiers := []string{
 			"enrollment-user",
 			"enrollment@example.com",
@@ -1221,16 +1223,25 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 			rec, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+1), id, fmt.Sprintf("wrong-secret-pass-%d", i+1))
 			assert.Equal(t, http.StatusOK, rec.Code)
 			assert.False(t, resp.Success)
-			assert.Equal(t, genericLoginErrorMessage, resp.Message)
+			if i < 4 {
+				assert.Equal(t, genericLoginErrorMessage, resp.Message)
+				assert.Empty(t, resp.Code)
+			} else {
+				assert.Equal(t, loginLockedErrorCode, resp.Code)
+				assert.Equal(t, loginLockedErrorMessage, resp.MessageKey)
+				assert.Equal(t, expectedLockedMessage, resp.Message)
+			}
 			assert.Empty(t, rec.Header().Values("Set-Cookie"))
 		}
 
-		// Valid credentials from a fresh IP must still be rejected during lockout with identical response.
+		// Valid credentials from a fresh IP must still be rejected during lockout with lockout notice.
 		for _, id := range []string{"enrollment-user", "enrollment@example.com"} {
 			rec, resp := postLogin(t, router, "203.0.113.99", id, "enrollment-password")
 			assert.Equal(t, http.StatusOK, rec.Code)
 			assert.False(t, resp.Success)
-			assert.Equal(t, genericLoginErrorMessage, resp.Message)
+			assert.Equal(t, loginLockedErrorCode, resp.Code)
+			assert.Equal(t, loginLockedErrorMessage, resp.MessageKey)
+			assert.Equal(t, expectedLockedMessage, resp.Message)
 			assert.Empty(t, rec.Header().Values("Set-Cookie"))
 		}
 
@@ -1239,7 +1250,9 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 		rec, resp := postLogin(t, router, "203.0.113.100", "enrollment-user", "wrong-secret-during-lock")
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.False(t, resp.Success)
-		assert.Equal(t, genericLoginErrorMessage, resp.Message)
+		assert.Equal(t, loginLockedErrorCode, resp.Code)
+		assert.Equal(t, loginLockedErrorMessage, resp.MessageKey)
+		assert.Equal(t, expectedLockedMessage, resp.Message)
 
 		// 2 minutes later (16 minutes after initial lockout), lockout expires and valid login succeeds.
 		now = now.Add(2 * time.Minute)
@@ -1282,11 +1295,19 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 			unknownIdentifier,
 			strings.ToUpper(unknownIdentifier),
 		}
+		expectedLockedMessage := "Login is temporarily locked for brute-force protection. Please try again in 15 minutes or contact an administrator."
 		for i, id := range variants {
 			rec, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+20), id, unknownPassword)
 			assert.Equal(t, http.StatusOK, rec.Code)
 			assert.False(t, resp.Success)
-			assert.Equal(t, genericLoginErrorMessage, resp.Message)
+			if i < 4 {
+				assert.Equal(t, genericLoginErrorMessage, resp.Message)
+				assert.Empty(t, resp.Code)
+			} else {
+				assert.Equal(t, loginLockedErrorCode, resp.Code)
+				assert.Equal(t, loginLockedErrorMessage, resp.MessageKey)
+				assert.Equal(t, expectedLockedMessage, resp.Message)
+			}
 			assert.Empty(t, rec.Header().Values("Set-Cookie"))
 		}
 
@@ -1357,5 +1378,197 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 		encoded, err := common.Marshal(audit)
 		require.NoError(t, err)
 		assert.NotContains(t, string(encoded), "enrollment-password")
+	})
+
+	t.Run("admin unlock clears lockout and exposes lock state without revoking sessions", func(t *testing.T) {
+		_, identity, target := setupAdminUserTest(t)
+		require.NoError(t, model.DB.Model(target).Update("email", "managed-target@example.com").Error)
+		otherAdmin := &model.User{
+			Username: "peer-admin", Password: target.Password, Role: common.RoleAdminUser,
+			Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "peer-adm",
+		}
+		require.NoError(t, model.DB.Create(otherAdmin).Error)
+		nowUnix := time.Now().Unix()
+		require.NoError(t, model.DB.Create(&model.UserSession{
+			SID: "target-active-session", UserID: target.Id, Version: 1, UserAuthVersion: 1,
+			Status: model.UserSessionStatusActive, RefreshHash: "target-refresh-hash", LoginMethod: "password",
+			LastActiveAt: nowUnix, ExpiresAt: nowUnix + 3600,
+		}).Error)
+		service.ResetLoginGuard()
+
+		router := gin.New()
+		router.POST("/api/user/login", Login)
+
+		// Trigger brute-force lockout for both target and peer admin.
+		for i := range 5 {
+			_, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+80), target.Username, "wrong-password")
+			assert.False(t, resp.Success)
+		}
+		for i := range 5 {
+			_, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+90), otherAdmin.Username, "wrong-password")
+			assert.False(t, resp.Success)
+		}
+
+		// Admin GetUser and GetAllUsers expose login_locked and login_lockout_seconds.
+		getUserRec := adminUserRequest(http.MethodGet, fmt.Sprintf("/api/user/%d", target.Id), "", "", identity, common.RoleRootUser, gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}, GetUser)
+		var getUserResp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Id                  int   `json:"id"`
+				LoginLocked         bool  `json:"login_locked"`
+				LoginLockoutSeconds int64 `json:"login_lockout_seconds"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(getUserRec.Body.Bytes(), &getUserResp))
+		require.True(t, getUserResp.Success)
+		assert.True(t, getUserResp.Data.LoginLocked)
+		assert.Greater(t, getUserResp.Data.LoginLockoutSeconds, int64(0))
+
+		listRec := adminUserRequest(http.MethodGet, "/api/user/?p=1&page_size=20", "", "", identity, common.RoleRootUser, nil, GetAllUsers)
+		var listResp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Items []struct {
+					Id          int  `json:"id"`
+					LoginLocked bool `json:"login_locked"`
+				} `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(listRec.Body.Bytes(), &listResp))
+		require.True(t, listResp.Success)
+		lockedByID := make(map[int]bool, len(listResp.Data.Items))
+		for _, item := range listResp.Data.Items {
+			lockedByID[item.Id] = item.LoginLocked
+		}
+		assert.True(t, lockedByID[target.Id])
+
+		searchRec := adminUserRequest(http.MethodGet, "/api/user/search?keyword="+target.Username, "", "", identity, common.RoleRootUser, nil, SearchUsers)
+		var searchResp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Items []struct {
+					Id          int  `json:"id"`
+					LoginLocked bool `json:"login_locked"`
+				} `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(searchRec.Body.Bytes(), &searchResp))
+		require.True(t, searchResp.Success)
+		require.Len(t, searchResp.Data.Items, 1)
+		assert.Equal(t, target.Id, searchResp.Data.Items[0].Id)
+		assert.True(t, searchResp.Data.Items[0].LoginLocked)
+
+		// Regular admin cannot unlock same-level admin user.
+		regularAdmin := &model.User{
+			Username: "regular-admin", Password: target.Password, Role: common.RoleAdminUser,
+			Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "reg-adm",
+		}
+		require.NoError(t, model.DB.Create(regularAdmin).Error)
+		require.NoError(t, model.PublishUserAuthCache(regularAdmin.Id))
+		regularBundle, err := service.CreateLoginSession(regularAdmin.Id, "password", "127.0.0.1", "regular-admin-test")
+		require.NoError(t, err)
+		regularIdentity, err := service.ParseAccessToken(regularBundle.AccessToken)
+		require.NoError(t, err)
+		regularProof := issueSecurityEnrollmentProof(t, regularIdentity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAdminUserManage,
+			Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"unlock_login"}`, otherAdmin.Id)),
+		}, service.VerificationMethodPassword)
+		deniedRec := adminUserRequest(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"unlock_login"}`, otherAdmin.Id), regularProof, regularIdentity, common.RoleAdminUser, nil, ManageUser)
+		var deniedResp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(deniedRec.Body.Bytes(), &deniedResp))
+		assert.False(t, deniedResp.Success)
+		assert.True(t, service.CheckLoginAllowed(t.Context(), service.UserLoginGuardKeys(otherAdmin.Id, otherAdmin.Username, otherAdmin.Email)...).Locked)
+
+		// Missing proof is rejected and leaves target locked.
+		noProofRec := adminUserRequest(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"unlock_login"}`, target.Id), "", identity, common.RoleRootUser, nil, ManageUser)
+		var noProofResp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(noProofRec.Body.Bytes(), &noProofResp))
+		assert.Equal(t, http.StatusForbidden, noProofRec.Code)
+		assert.Equal(t, "SECURITY_PROOF_REQUIRED", noProofResp.Code)
+		assert.True(t, service.CheckLoginAllowed(t.Context(), service.UserLoginGuardKeys(target.Id, target.Username, "managed-target@example.com")...).Locked)
+
+		// Proof bound to a different action is rejected.
+		wrongActionProof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAdminUserManage,
+			Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"enable"}`, target.Id)),
+		}, service.VerificationMethodPassword)
+		mismatchRec := adminUserRequest(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"unlock_login"}`, target.Id), wrongActionProof, identity, common.RoleRootUser, nil, ManageUser)
+		var mismatchResp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(mismatchRec.Body.Bytes(), &mismatchResp))
+		assert.Equal(t, http.StatusForbidden, mismatchRec.Code)
+		assert.Equal(t, "SECURITY_PROOF_CONTEXT_MISMATCH", mismatchResp.Code)
+
+		// Valid single-use proof unlocks login without bumping auth_version or revoking sessions.
+		unlockProof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAdminUserManage,
+			Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"unlock_login"}`, target.Id)),
+		}, service.VerificationMethodPassword)
+		unlockRec := adminUserRequest(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"unlock_login"}`, target.Id), unlockProof, identity, common.RoleRootUser, nil, ManageUser)
+		var unlockResp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(unlockRec.Body.Bytes(), &unlockResp))
+		require.True(t, unlockResp.Success, unlockRec.Body.String())
+		assert.Equal(t, "Login lockout cleared", unlockResp.MessageKey)
+
+		// Replay of the same proof is rejected.
+		replayRec := adminUserRequest(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"unlock_login"}`, target.Id), unlockProof, identity, common.RoleRootUser, nil, ManageUser)
+		var replayResp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(replayRec.Body.Bytes(), &replayResp))
+		assert.Equal(t, http.StatusForbidden, replayRec.Code)
+		assert.Equal(t, "SECURITY_PROOF_CONSUMED", replayResp.Code)
+
+		// AuthVersion and active session stay untouched.
+		storedTarget, err := model.GetUserById(target.Id, false)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, storedTarget.AuthVersion)
+		var activeSession model.UserSession
+		require.NoError(t, model.DB.First(&activeSession, "sid = ?", "target-active-session").Error)
+		assert.Equal(t, model.UserSessionStatusActive, activeSession.Status)
+
+		// Target can immediately log in using both username and email.
+		for _, identifier := range []string{target.Username, "managed-target@example.com"} {
+			rec, resp := postLogin(t, router, "203.0.113.150", identifier, "managed-password")
+			assert.Equal(t, http.StatusOK, rec.Code)
+			require.True(t, resp.Success, rec.Body.String())
+		}
+
+		// Audit log records user.unlock_login without leaking secrets or proof tokens.
+		var unlockAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "user.unlock_login").Last(&unlockAudit).Error)
+		require.NotNil(t, unlockAudit.Other.Op)
+		encodedAudit, err := common.Marshal(unlockAudit)
+		require.NoError(t, err)
+		assert.NotContains(t, string(encodedAudit), unlockProof)
+		assert.NotContains(t, string(encodedAudit), "managed-password")
+	})
+
+	t.Run("admin password reset via UpdateUser clears active login lockout", func(t *testing.T) {
+		_, identity, target := setupAdminUserTest(t)
+		require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+		require.NoError(t, authz.Init(model.DB))
+		require.NoError(t, model.DB.Model(target).Update("email", "reset-locked@example.com").Error)
+		service.ResetLoginGuard()
+
+		router := gin.New()
+		router.POST("/api/user/login", Login)
+		for i := range 5 {
+			_, resp := postLogin(t, router, fmt.Sprintf("198.51.100.%d", i+110), target.Username, "wrong-password")
+			assert.False(t, resp.Success)
+		}
+		_, lockedResp := postLogin(t, router, "198.51.100.120", "reset-locked@example.com", "managed-password")
+		assert.Equal(t, loginLockedErrorCode, lockedResp.Code)
+
+		updateProof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAdminUserUpdate,
+			Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id)),
+		}, service.VerificationMethodPassword)
+		updateBody := fmt.Sprintf(`{"id":%d,"username":%q,"display_name":%q,"password":"new-admin-password-123","group":"default","quota":0}`, target.Id, target.Username, target.DisplayName)
+		updateRec := adminUserRequest(http.MethodPut, "/api/user/", updateBody, updateProof, identity, common.RoleRootUser, nil, UpdateUser)
+		var updateResp securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(updateRec.Body.Bytes(), &updateResp))
+		require.True(t, updateResp.Success, updateRec.Body.String())
+
+		rec, resp := postLogin(t, router, "198.51.100.121", "reset-locked@example.com", "new-admin-password-123")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.True(t, resp.Success, rec.Body.String())
 	})
 }

@@ -1,8 +1,21 @@
 {
   "Billing method": "计费方式",
+  "Clear Login Lockout": "解除登录锁定",
+  "Clear the temporary login lockout for {{username}}? The user will be able to sign in again immediately.": "确定要解除 {{username}} 的临时登录锁定吗？解除后该用户可立即重新登录。",
+  "Cleared login lockout for user {{username}} (ID: {{id}})": "已解除用户 {{username}}（ID: {{id}}）的登录锁定",
   "Combined": "组合计费",
-  "Per {{unit}}": "按{{unit}}计费",
+  "Confirm your identity before clearing the login lockout for {{username}}.": "在解除用户 {{username}} 的登录锁定前，请先确认您的身份。",
+  "Failed to clear login lockout": "解除登录锁定失败",
+  "Login Locked": "登录已锁定",
+  "Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator.": "登录已触发临时防爆破锁定，请在 {{minutes}} 分钟后重试或联系管理员。",
+  "Login lockout cleared": "登录锁定已解除",
   "Per second": "按秒计费",
+  "Per {{unit}}": "按{{unit}}计费",
+  "Temporarily locked for brute-force protection": "触发临时防爆破锁定",
+  "Temporarily locked for brute-force protection (about {{minutes}} min remaining)": "触发临时防爆破锁定（剩余约 {{minutes}} 分钟）",
+  "Temporary Login Lockout": "临时防爆破锁定",
+  "Using built-in plugin default pricing": "使用插件内置默认定价",
+  "Verify to clear login lockout": "验证以解除登录锁定",
   "translation": {
     "360": "360",
     "1000": "1000",
@@ -8169,6 +8182,5 @@
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
     "Zoom": "缩放"
-  },
-  "Using built-in plugin default pricing": "使用插件内置默认定价"
+  }
 }

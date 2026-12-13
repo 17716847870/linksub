@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Link } from '@tanstack/react-router'
-import { Loader2, LogIn, KeyRound } from 'lucide-react'
+import { Loader2, LogIn, KeyRound, ShieldAlert } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -28,6 +28,7 @@ import type { z } from 'zod'
 import { Dialog } from '@/components/dialog'
 import { PasswordInput } from '@/components/password-input'
 import { Turnstile } from '@/components/turnstile'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -57,7 +58,10 @@ import { useStatus } from '@/hooks/use-status'
 import { handleServerError } from '@/lib/handle-server-error'
 import { isPasskeySupported as detectPasskeySupport } from '@/lib/passkey'
 import { AuthOperationError } from '@/lib/secure-verification'
-import { createServerError } from '@/lib/server-error-message'
+import {
+  createServerError,
+  getServerErrorMessage,
+} from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 export function UserAuthForm({
@@ -80,6 +84,7 @@ export function UserAuthForm({
   const [isWeChatDialogOpen, setIsWeChatDialogOpen] = useState(false)
   const [isWeChatSubmitting, setIsWeChatSubmitting] = useState(false)
   const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
+  const [lockoutMessage, setLockoutMessage] = useState<string | null>(null)
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
   const loginFailedMessage = t('Login failed')
 
@@ -173,6 +178,7 @@ export function UserAuthForm({
       setTurnstileWidgetKey((current) => current + 1)
     }
 
+    setLockoutMessage(null)
     setIsLoading(true)
     try {
       const res = await login({
@@ -188,6 +194,9 @@ export function UserAuthForm({
           toast.success(t('Welcome back!'))
         }
       } else {
+        if (res.code === 'LOGIN_LOCKED') {
+          setLockoutMessage(getServerErrorMessage(res, loginFailedMessage))
+        }
         handleServerError(createServerError(res, loginFailedMessage))
       }
     } catch (error: unknown) {
@@ -364,6 +373,10 @@ export function UserAuthForm({
                     <Input
                       placeholder={t('Enter your username or email')}
                       {...field}
+                      onChange={(event) => {
+                        if (lockoutMessage) setLockoutMessage(null)
+                        field.onChange(event)
+                      }}
                     />
                   </FormControl>
                   <FormMessage />
@@ -405,6 +418,14 @@ export function UserAuthForm({
                   onExpire={() => setTurnstileToken('')}
                 />
               </div>
+            )}
+
+            {lockoutMessage && (
+              <Alert variant='destructive'>
+                <ShieldAlert />
+                <AlertTitle>{t('Temporary Login Lockout')}</AlertTitle>
+                <AlertDescription>{lockoutMessage}</AlertDescription>
+              </Alert>
             )}
 
             {/* Submit Button */}

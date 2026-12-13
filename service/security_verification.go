@@ -49,8 +49,9 @@ const (
 )
 
 // adminUserManageActions are the ManageUser actions that change a user's
-// status or role. Quota adjustments are not gated and deletion has its own scope.
-var adminUserManageActions = []string{"disable", "enable", "promote", "demote"}
+// status, role, or login lockout state. Quota adjustments are not gated and
+// deletion has its own scope.
+var adminUserManageActions = []string{"disable", "enable", "promote", "demote", "unlock_login"}
 
 var (
 	ErrVerificationFailed         = errors.New("Verification failed. Please try again.")

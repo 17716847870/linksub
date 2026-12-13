@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -51,7 +52,22 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 	})
 }
 
-const genericLoginErrorMessage = "Username or password is incorrect, or user has been banned"
+const (
+	genericLoginErrorMessage = "Username or password is incorrect, or user has been banned"
+	loginLockedErrorMessage  = "Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator."
+	loginLockedErrorCode     = "LOGIN_LOCKED"
+)
+
+func respondLoginLocked(c *gin.Context) {
+	common.ApiErrorStatus(
+		c,
+		http.StatusOK,
+		common.NewMessage(loginLockedErrorMessage, map[string]any{
+			"minutes": service.LoginLockoutDurationMinutes(),
+		}),
+		gin.H{"code": loginLockedErrorCode},
+	)
+}
 
 func Login(c *gin.Context) {
 	if !common.PasswordLoginEnabled {
@@ -104,7 +120,7 @@ func Login(c *gin.Context) {
 		common.DummyPasswordVerify(password)
 		recordLoginFailureAudit(c, foundUser, username, "login.locked", "account_locked", lockStatus)
 		logger.LogWarn(reqCtx, common.LogText("login blocked by account lockout (user_id=%d, ip=%s)", userId, c.ClientIP()))
-		common.ApiErrorT(c, genericLoginErrorMessage)
+		respondLoginLocked(c)
 		return
 	}
 
@@ -117,7 +133,11 @@ func Login(c *gin.Context) {
 			logger.LogWarn(reqCtx, common.LogText("account temporarily locked after repeated login failures (user_id=%d, ip=%s, attempts=%d)", userId, c.ClientIP(), failStatus.Attempts))
 		}
 		recordLoginFailureAudit(c, foundUser, username, action, "invalid_credentials", failStatus)
-		common.ApiErrorT(c, genericLoginErrorMessage)
+		if failStatus.NewlyLocked {
+			respondLoginLocked(c)
+		} else {
+			common.ApiErrorT(c, genericLoginErrorMessage)
+		}
 		return
 	}
 
@@ -139,14 +159,15 @@ func Login(c *gin.Context) {
 			logger.LogWarn(reqCtx, common.LogText("account temporarily locked after repeated login failures (user_id=%d, ip=%s, attempts=%d)", userId, c.ClientIP(), failStatus.Attempts))
 		}
 		recordLoginFailureAudit(c, foundUser, username, action, reason, failStatus)
-		common.ApiErrorT(c, genericLoginErrorMessage)
+		if failStatus.NewlyLocked {
+			respondLoginLocked(c)
+		} else {
+			common.ApiErrorT(c, genericLoginErrorMessage)
+		}
 		return
 	}
 
-	clearKeys := append(guardKeys, service.LoginIdentifierKey(foundUser.Username))
-	if foundUser.Email != "" {
-		clearKeys = append(clearKeys, service.LoginIdentifierKey(foundUser.Email))
-	}
+	clearKeys := append(guardKeys, service.UserLoginGuardKeys(foundUser.Id, foundUser.Username, foundUser.Email)...)
 	service.ClearLoginFailures(reqCtx, clearKeys...)
 
 	setupLogin(foundUser, nil, c)
@@ -425,6 +446,29 @@ func Register(c *gin.Context) {
 	return
 }
 
+func populateUsersLoginLockout(ctx context.Context, users []*model.User) {
+	if len(users) == 0 {
+		return
+	}
+	keySets := make([][]string, len(users))
+	for i, user := range users {
+		if user == nil || user.Id <= 0 || user.DeletedAt.Valid {
+			continue
+		}
+		keySets[i] = service.UserLoginGuardKeys(user.Id, user.Username, user.Email)
+	}
+	statuses := service.CheckLoginAllowedBatch(ctx, keySets)
+	for i, status := range statuses {
+		if users[i] == nil || !status.Locked {
+			continue
+		}
+		users[i].LoginLocked = true
+		if status.RetryAfter > 0 {
+			users[i].LoginLockoutSeconds = max(int64(status.RetryAfter/time.Second), 1)
+		}
+	}
+}
+
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
@@ -433,6 +477,7 @@ func GetAllUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	populateUsersLoginLockout(c.Request.Context(), users)
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -463,6 +508,7 @@ func SearchUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	populateUsersLoginLockout(c.Request.Context(), users)
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -490,6 +536,7 @@ func GetUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to access users of same or higher level")
 		return
 	}
+	populateUsersLoginLockout(c.Request.Context(), []*model.User{user})
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -813,6 +860,13 @@ func UpdateUser(c *gin.Context) {
 	if err := model.PublishUserAuthCache(updatedUser.Id); err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if updatePassword {
+		clearKeys := append(
+			service.UserLoginGuardKeys(originUser.Id, originUser.Username, originUser.Email),
+			service.UserLoginGuardKeys(updatedUser.Id, updatedUser.Username, updatedUser.Email)...,
+		)
+		service.ClearLoginFailures(c.Request.Context(), clearKeys...)
 	}
 	recordManageAuditFor(c, updatedUser.Id, "user.update", auditParams)
 	c.JSON(http.StatusOK, gin.H{
@@ -1196,7 +1250,14 @@ func ManageUser(c *gin.Context) {
 		Id: req.Id,
 	}
 	// Fill attributes
-	model.DB.Unscoped().Where(&user).First(&user)
+	if err := model.DB.Unscoped().Where(&user).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "User does not exist")
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
 	if user.Id == 0 {
 		common.ApiErrorT(c, "User does not exist")
 		return
@@ -1207,6 +1268,23 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 	switch req.Action {
+	case "unlock_login":
+		if user.DeletedAt.Valid {
+			common.ApiErrorT(c, "User does not exist")
+			return
+		}
+		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserManage, service.AdminUserManageContext{UserID: user.Id, Action: req.Action})
+		if authorization == nil {
+			return
+		}
+		service.ClearLoginFailures(c.Request.Context(), service.UserLoginGuardKeys(user.Id, user.Username, user.Email)...)
+		recordManageAuditFor(c, user.Id, "user.unlock_login", map[string]any{
+			"username":            user.Username,
+			"id":                  user.Id,
+			"verification_method": authorization.Method,
+		})
+		common.ApiSuccessT(c, "Login lockout cleared", nil)
+		return
 	case "disable":
 		user.Status = common.UserStatusDisabled
 		if user.Role == common.RoleRootUser {
