@@ -394,6 +394,9 @@ func migrateDB() error {
 		&UserAccessToken{},
 		&StudioGroup{},
 		&StudioItem{},
+		&ChatRecord{},
+		&ChatRecordTarget{},
+		&ChatRecordVault{},
 	)
 	if err != nil {
 		return err

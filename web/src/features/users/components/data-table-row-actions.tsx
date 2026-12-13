@@ -25,6 +25,7 @@ import {
   ArrowUp,
   ArrowDown,
   KeyRound,
+  MessageSquareText,
   ShieldAlert,
   Unlock,
   Link2,
@@ -74,9 +75,15 @@ const MANAGE_ACTION_TITLES: Record<AdminUserManageAction, string> = {
 
 interface DataTableRowActionsProps {
   row: Row<User>
+  isChatRecordEnabled?: boolean
+  onToggleChatRecord?: (user: User, nextEnabled: boolean) => Promise<void>
 }
 
-export function DataTableRowActions({ row }: DataTableRowActionsProps) {
+export function DataTableRowActions({
+  row,
+  isChatRecordEnabled = false,
+  onToggleChatRecord,
+}: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const user = row.original
   const {
@@ -91,6 +98,17 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const [unlockLoginOpen, setUnlockLoginOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
   const [subscriptionsDialogOpen, setSubscriptionsDialogOpen] = useState(false)
+  const [togglingChatRecord, setTogglingChatRecord] = useState(false)
+
+  const handleToggleChatRecording = async () => {
+    if (!onToggleChatRecord) return
+    setTogglingChatRecord(true)
+    try {
+      await onToggleChatRecord(user, !isChatRecordEnabled)
+    } finally {
+      setTogglingChatRecord(false)
+    }
+  }
 
   const handleEdit = () => {
     setCurrentRow(user)
@@ -310,6 +328,22 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             <CreditCard size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
+
+        {onToggleChatRecord && (
+          <DropdownMenuItem
+            disabled={togglingChatRecord}
+            onClick={() => {
+              void handleToggleChatRecording()
+            }}
+          >
+            {isChatRecordEnabled
+              ? t('Disable Chat Recording')
+              : t('Enable Chat Recording')}
+            <DropdownMenuShortcut>
+              <MessageSquareText size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
 
         <DropdownMenuSeparator />
 

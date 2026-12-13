@@ -351,6 +351,19 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"HEAD /api/studio/plaza/:id/content": accessTokenSessionRule,
 	"POST /api/studio/plaza/:id/unshare": accessTokenSessionRule,
 
+	// router/api-router.go: /api/chat_records (admin session only)
+	"GET /api/chat_records/vault/status":     accessTokenSessionRule,
+	"POST /api/chat_records/vault/challenge": accessTokenSessionRule,
+	"POST /api/chat_records/vault/setup":     accessTokenSessionRule,
+	"POST /api/chat_records/vault/unlock":    accessTokenSessionRule,
+	"POST /api/chat_records/vault/lock":      accessTokenSessionRule,
+	"GET /api/chat_records/":                 accessTokenSessionRule,
+	"GET /api/chat_records/targets":          accessTokenSessionRule,
+	"PUT /api/chat_records/targets/:user_id": accessTokenSessionRule,
+	"GET /api/chat_records/:id":              accessTokenSessionRule,
+	"POST /api/chat_records/export":          accessTokenSessionRule,
+	"POST /api/chat_records/delete":          accessTokenSessionRule,
+
 	// router/relay-router.go
 	"POST /pg/chat/completions": accessTokenSessionRule,
 }

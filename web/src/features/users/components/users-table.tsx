@@ -16,11 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { OnChangeFn, SortingState } from '@tanstack/react-table'
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import {
   DISABLED_ROW_DESKTOP,
@@ -28,8 +29,14 @@ import {
   DataTablePage,
   useDataTable,
 } from '@/components/data-table'
+import {
+  chatRecordsQueryKeys,
+  getChatRecordTargets,
+  setChatRecordTarget,
+} from '@/features/chat-records/api'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
+import { handleServerError } from '@/lib/handle-server-error'
 import {
   createServerError,
   requireServerSuccess,
@@ -64,10 +71,57 @@ function isDisabledUserRow(user: User) {
 
 export function UsersTable() {
   const { t } = useTranslation()
-  const columns = useUsersColumns()
+  const queryClient = useQueryClient()
   const { refreshTrigger } = useUsers()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const [sorting, setSorting] = useState<SortingState>([])
+
+  const chatTargetsQuery = useQuery({
+    queryKey: chatRecordsQueryKeys.targets(),
+    queryFn: async () => requireServerSuccess(await getChatRecordTargets()),
+    staleTime: 30_000,
+    retry: false,
+    meta: { errorToast: false },
+  })
+  const recordedUserIds = useMemo(
+    () =>
+      new Set(
+        (chatTargetsQuery.data?.data.targets ?? []).map((x) => x.user_id)
+      ),
+    [chatTargetsQuery.data]
+  )
+  const handleToggleChatRecord = useCallback(
+    async (user: User, nextEnabled: boolean) => {
+      try {
+        const res = await setChatRecordTarget(user.id, nextEnabled)
+        if (!res.success) {
+          throw createServerError(
+            res,
+            t('Failed to update chat recording state')
+          )
+        }
+        await queryClient.invalidateQueries({
+          queryKey: chatRecordsQueryKeys.all,
+        })
+        toast.success(
+          nextEnabled
+            ? t('Enabled chat recording for {{username}}', {
+                username: user.username,
+              })
+            : t('Disabled chat recording for {{username}}', {
+                username: user.username,
+              })
+        )
+      } catch (error) {
+        handleServerError(error, t('Failed to update chat recording state'))
+      }
+    },
+    [queryClient, t]
+  )
+  const columns = useUsersColumns({
+    recordedUserIds,
+    onToggleChatRecord: handleToggleChatRecord,
+  })
 
   const {
     globalFilter,

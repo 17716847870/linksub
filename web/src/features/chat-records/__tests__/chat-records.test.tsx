@@ -1,0 +1,385 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { createInstance } from 'i18next'
+import { I18nextProvider } from 'react-i18next'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+import { api } from '@/lib/api'
+
+import { ChatRecords } from '../index'
+import {
+  base64UrlToBytes,
+  decryptChatRecordWireItem,
+  generateLocalVaultKeyFile,
+  parseLocalVaultKeyFile,
+  signVaultChallenge,
+} from '../lib/vault-crypto'
+import type { ChatRecordWireItem } from '../types'
+
+// Real test vector encrypted by Go's service.EncryptChatRecordPayload to prove
+// byte-for-byte Go <-> Browser WebCrypto wire interoperability.
+const GO_VECTOR_KEY_FILE = {
+  version: 1 as const,
+  algorithm: 'P-256-ECDSA+ECDH-HKDF-AES256GCM' as const,
+  fingerprint:
+    '4b0d34ab286cb16245dc58896fa0a9a00cb47030241b3546c7ebe2d3c7783624',
+  created_at: '2026-12-13T14:00:00.000Z',
+  sign_public_key_pem:
+    '-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVBvzaXts1g1m/kgRfSXl+M25BoOJ\nCUMEIaVT0koa/+kJ8upOM3rwwIUY6rj3X38kuT32ENUiT9il6ij2rC7uVQ==\n-----END PUBLIC KEY-----\n',
+  sign_private_key_pem:
+    '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPvjZAtupM2ubE0yV\nvkyxESwbEtZGpoG7wFFmV2koQfahRANCAARUG/Npe2zWDWb+SBF9JeX4zbkGg4kJ\nQwQhpVPSShr/6Qny6k4zevDAhRjquPdffyS5PfYQ1SJP2KXqKPasLu5V\n-----END PRIVATE KEY-----\n',
+  encrypt_public_key_pem:
+    '-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy3ZU5FdGJIlxY5cLq07W2jfG//Me\nUnkd6e+zbshosmvgfqey40srJfqkZH9DaIr1wyGZhzWx1VE9tr7CfKdCaQ==\n-----END PUBLIC KEY-----\n',
+  encrypt_private_key_pem:
+    '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgLSCxe2ndxbq6Ooxm\nXshW3IgKLXnkV/TxaUUFprpYB5ShRANCAATLdlTkV0YkiXFjlwurTtbaN8b/8x5S\neR3p77NuyGiya+B+p7LjSysl+qRkf0NoivXDIZmHNbHVUT22vsJ8p0Jp\n-----END PRIVATE KEY-----\n',
+}
+
+const GO_VECTOR_WIRE_RECORD: ChatRecordWireItem = {
+  id: 42,
+  user_id: 2,
+  username: 'alice',
+  token_id: 7,
+  token_name: 'alice-token',
+  channel_id: 3,
+  model_name: 'gpt-6-astra',
+  source: 'api',
+  format: 'openai_chat',
+  request_path: '/v1/chat/completions',
+  request_id: 'req-42',
+  is_stream: true,
+  status_code: 200,
+  prompt_tokens: 120,
+  completion_tokens: 45,
+  encrypted_payload:
+    '{"v":1,"epk":"BBYwrwz3gJTIPpG4jhwrflikmf331iEuoGtQyWOsQ_gg61vhr0FE9L7Tdr2qQsGcYyHqw4ZpyLFW2e-bvDkkMl0","salt":"nhgMynzwlOSIcJxdzdHBtdLwSZRk0v2zG3kFkdjCcs0","iv":"bOFcN5WqSBNA7tt-","ct":"F0x3mq7smf6R9tRXUZMlcnywCshlPVxCy7YxNjnrZZMKhoCG-ZfatKWfrUvaCpFJPhbNjb0p_Hfs3vDpGceganFZqTGJFvPQKhlRnx14XTWVPGhFZNXyoT3KA01MU3lhkn9qMvwmGt0BLmKR4pP9_HcaCO1Gd2da3QicltvKHz8FWcFPnWk-9-27ZKsQFo4IsttWtGlTwEit9J6xohVm8_a1QuEV2RtR8US6TnXnSnBT2-EYluKtWXumPtdcM2ekMhag1U_GWYTgx0sMkCWNlfHcxGCAMVchko4eOymxruDlVxoV1y2QhN3h5pBt-L5S3XuVjxIRAC1pR-iQYMaS2odlwYD2c0LiCMtH2JWQ3grX8OKh6bAMnZGp0LDQC83AuxjT7UMNcz3pKWhI_09Kib7-cBdG_Oj2Shb7sgnVRNkpZGYo7kNyjiZi-F94NopSKOMblcGdHwrmvD73cjadrfgT9q0Y5DbyG1332LEKEhfqBSXH3zAGJLia_wA6H4I46-FP6xd_SsbkYtiEJW1M6xfH-zT80NdACpf3An35kqCE30kxkGoreKni"}',
+  key_fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+  truncated: false,
+  created_at: 1797160000,
+}
+
+const i18n = createInstance()
+await i18n.init({
+  lng: 'en',
+  resources: { en: { translation: {} } },
+  initAsync: false,
+})
+
+function renderChatRecords() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <ChatRecords />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+}
+
+function makeJsonFile(obj: unknown, name: string): File {
+  const json = JSON.stringify(obj)
+  const file = new File([json], name, { type: 'application/json' })
+  if (typeof file.text !== 'function') {
+    Object.defineProperty(file, 'text', {
+      value: async () => json,
+    })
+  }
+  return file
+}
+
+beforeEach(() => {
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-chat-export')
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+it('decrypts Go-encrypted E2EE payloads and enforces GCM AAD and keygen/signing format', async () => {
+  const loaded = await parseLocalVaultKeyFile(
+    JSON.stringify(GO_VECTOR_KEY_FILE),
+    'go-key.json'
+  )
+  expect(loaded.fingerprint).toBe(GO_VECTOR_KEY_FILE.fingerprint)
+
+  const decrypted = await decryptChatRecordWireItem(
+    loaded.encryptPrivateKey,
+    GO_VECTOR_WIRE_RECORD
+  )
+  expect(decrypted.decryption_error).toBeUndefined()
+  expect(decrypted.messages).toEqual([
+    { role: 'system', content: 'You are concise.' },
+    { role: 'user', content: 'Explain how caching works' },
+  ])
+  expect(decrypted.response_content).toBe(
+    'Caching stores frequently accessed data in fast memory.'
+  )
+  expect(decrypted.reasoning_content).toBe('Break down the definition simply.')
+
+  // Tampering bound metadata (user_id) must fail AES-256-GCM AAD verification.
+  const tampered = await decryptChatRecordWireItem(loaded.encryptPrivateKey, {
+    ...GO_VECTOR_WIRE_RECORD,
+    user_id: 999,
+  })
+  expect(tampered.decryption_error).toBeTruthy()
+  expect(tampered.response_content).toBe('')
+
+  // Freshly generated keypair parses cleanly and produces 64-byte IEEE P1363 ECDSA signatures.
+  const generated = await generateLocalVaultKeyFile()
+  const parsed = await parseLocalVaultKeyFile(
+    JSON.stringify(generated.keyFile),
+    generated.fileName
+  )
+  expect(parsed.fingerprint).toBe(generated.keyFile.fingerprint)
+
+  const sig = await signVaultChallenge(parsed.signPrivateKey, {
+    purpose: 'unlock',
+    userId: 1,
+    sessionId: 'sid-1',
+    challenge: 'nonce-1',
+    contextHash: 'e3b0c44298fc1c149afbf4c8996fb924',
+  })
+  expect(base64UrlToBytes(sig).byteLength).toBe(64)
+})
+
+it('locks page behind local private key, decrypts in browser, requires fresh private key for export, and locks cleanly', async () => {
+  let unlocked = false
+  let records: ChatRecordWireItem[] = [GO_VECTOR_WIRE_RECORD]
+  const wrongKey = await generateLocalVaultKeyFile()
+
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/chat_records/vault/status') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            configured: true,
+            fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+            unlocked,
+            unlock_expires_at: unlocked ? 1797170000 : 0,
+          },
+        },
+      }
+    }
+    if (!unlocked) {
+      throw new Error(`Locked endpoint ${url} must not be called while locked`)
+    }
+    if (url === '/api/chat_records/') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            items: records,
+            total: records.length,
+            page: 1,
+            page_size: 20,
+            stats: {
+              stored_total: records.length,
+              enabled_user_count: 1,
+            },
+          },
+        },
+      }
+    }
+    if (url === '/api/chat_records/targets') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            targets: [
+              {
+                user_id: 2,
+                username: 'alice',
+                display_name: 'Alice',
+                group: 'default',
+                status: 1,
+                role: 1,
+                record_count: records.length,
+                updated_at: 1797160000,
+              },
+            ],
+            stats: {
+              stored_total: records.length,
+              enabled_user_count: 1,
+            },
+          },
+        },
+      }
+    }
+    if (url === '/api/chat_records/42') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: GO_VECTOR_WIRE_RECORD,
+        },
+      }
+    }
+    throw new Error(`Unexpected GET ${url}`)
+  })
+
+  const postSpy = vi
+    .spyOn(api, 'post')
+    .mockImplementation(async (url, body) => {
+      if (url === '/api/chat_records/vault/challenge') {
+        const payload = body as { purpose: string }
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: {
+              flow_token: `flow-${payload.purpose}-1`,
+              challenge: `chal-${payload.purpose}-1`,
+              context_hash: 'ctx-hash-1',
+              user_id: 1,
+              session_id: 'sid-admin',
+              expires_at: 1797160600,
+            },
+          },
+        }
+      }
+      if (url === '/api/chat_records/vault/unlock') {
+        unlocked = true
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: {
+              configured: true,
+              fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+              unlocked: true,
+              unlock_expires_at: 1797170000,
+            },
+          },
+        }
+      }
+      if (url === '/api/chat_records/vault/lock') {
+        unlocked = false
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: { unlocked: false },
+          },
+        }
+      }
+      if (url === '/api/chat_records/export') {
+        const exported = [...records]
+        records = []
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: {
+              format: 'markdown',
+              exported_count: exported.length,
+              deleted_count: exported.length,
+              items: exported,
+            },
+          },
+        }
+      }
+      throw new Error(`Unexpected POST ${url}`)
+    })
+
+  renderChatRecords()
+
+  // 1. Vault starts locked; records are never displayed.
+  expect(await screen.findByText('Chat Records Vault Locked')).toBeVisible()
+  expect(screen.queryByText('Explain how caching works')).toBeNull()
+
+  // 2. Wrong local private key is rejected locally before hitting server.
+  const gateInput = screen.getByLabelText(
+    'Select Local Private Key File'
+  ) as HTMLInputElement
+  await userEvent.upload(
+    gateInput,
+    makeJsonFile(wrongKey.keyFile, 'wrong-key.json')
+  )
+  expect(
+    await screen.findByText(
+      'This private key file does not match the fingerprint configured on this server.'
+    )
+  ).toBeVisible()
+  expect(postSpy).not.toHaveBeenCalled()
+
+  // 3. Valid local private key unlocks the vault and decrypts Go-encrypted records locally.
+  await userEvent.upload(
+    gateInput,
+    makeJsonFile(GO_VECTOR_KEY_FILE, 'vault-key.json')
+  )
+  const previewBtn = await screen.findByText('Explain how caching works')
+  expect(previewBtn).toBeVisible()
+
+  await userEvent.click(previewBtn)
+  expect(await screen.findByText('Conversation Detail #42')).toBeVisible()
+  expect(await screen.findByText('You are concise.')).toBeVisible()
+
+  // 4. Export dialog MUST require re-selecting the local private key before Export button enables.
+  const exportButtons = screen.getAllByRole('button', {
+    name: 'Export & Delete',
+  })
+  await userEvent.click(exportButtons.at(-1) as HTMLElement)
+
+  const confirmExportBtn = await screen.findByRole('button', {
+    name: 'Export & Delete',
+  })
+  expect(confirmExportBtn).toBeDisabled()
+
+  const exportKeyInput = screen.getByLabelText(
+    'Verify Local Private Key for Export'
+  ) as HTMLInputElement
+  await userEvent.upload(
+    exportKeyInput,
+    makeJsonFile(GO_VECTOR_KEY_FILE, 'vault-key.json')
+  )
+
+  await waitFor(() => expect(confirmExportBtn).toBeEnabled())
+  await userEvent.click(confirmExportBtn)
+
+  await waitFor(() =>
+    expect(postSpy).toHaveBeenCalledWith(
+      '/api/chat_records/export',
+      expect.objectContaining({
+        format: 'markdown',
+        delete_after_export: true,
+        ids: [42],
+        vault_flow_token: 'flow-export-1',
+        vault_signature: expect.any(String),
+      }),
+      expect.anything()
+    )
+  )
+
+  expect(await screen.findByText('No Chat Records')).toBeVisible()
+
+  // 5. Clicking Lock Vault locks the server session and immediately clears local key state.
+  await userEvent.click(screen.getByRole('button', { name: 'Lock Vault' }))
+  expect(await screen.findByText('Chat Records Vault Locked')).toBeVisible()
+})

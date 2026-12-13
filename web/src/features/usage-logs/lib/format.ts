@@ -528,6 +528,23 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   // Prefill groups
   'prefill_group.create': 'Created a prefill group',
   'prefill_group.update': 'Updated a prefill group',
+  // Chat records
+  'chat_record.vault_setup':
+    'Configured chat records encryption key ({{fingerprint}})',
+  'chat_record.vault_unlock': 'Unlocked chat records vault ({{fingerprint}})',
+  'chat_record.vault_unlock_failed':
+    'Failed to verify chat records private key ({{fingerprint}})',
+  'chat_record.vault_export_verify_failed':
+    'Failed to verify private key for chat record export ({{fingerprint}})',
+  'chat_record.vault_lock': 'Locked chat records vault',
+  'chat_record.target_enable':
+    'Enabled chat recording for user {{username}} (ID: {{user_id}})',
+  'chat_record.target_disable':
+    'Disabled chat recording for user {{username}} (ID: {{user_id}})',
+  'chat_record.export': 'Exported {{exported}} chat records ({{format}})',
+  'chat_record.export_delete':
+    'Exported {{exported}} chat records ({{format}}) and deleted {{deleted}} from server',
+  'chat_record.delete': 'Deleted {{deleted}} chat records from server',
   'prefill_group.delete': 'Deleted a prefill group',
   // Vendors
   'vendor.create': 'Created a vendor',

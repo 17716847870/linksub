@@ -80,6 +80,17 @@ var auditContentTemplates = map[string]string{
 	"subscription.plan_reset":       "Reset active subscriptions for plan ${plan_id}",
 	"subscription.user_plan_reset":  "Reset active plan ${plan_id} subscriptions for user ${target_user_id}",
 	"subscription.user_quota_reset": "Administrator reset the quota of subscription plan ${plan_title} (ID: ${plan_id})",
+
+	"chat_record.target_enable":              "Enabled chat recording for user ${username} (ID: ${user_id})",
+	"chat_record.target_disable":             "Disabled chat recording for user ${username} (ID: ${user_id})",
+	"chat_record.export":                     "Exported ${exported} chat records (${format})",
+	"chat_record.export_delete":              "Exported ${exported} chat records (${format}) and deleted ${deleted} from server",
+	"chat_record.delete":                     "Deleted ${deleted} chat records from server",
+	"chat_record.vault_setup":                "Initialized chat records E2EE vault key (${fingerprint})",
+	"chat_record.vault_unlock":               "Unlocked chat records vault with local private key (${fingerprint})",
+	"chat_record.vault_unlock_failed":        "Failed to unlock chat records vault (${fingerprint})",
+	"chat_record.vault_export_verify_failed": "Failed private key verification when exporting chat records (${fingerprint})",
+	"chat_record.vault_lock":                 "Locked chat records vault",
 }
 
 func recordPasskeyDomainAudit(c *gin.Context, change *model.PasskeyDomainChange, confirmed bool, err error) {

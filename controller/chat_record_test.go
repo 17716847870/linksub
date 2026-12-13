@@ -1,0 +1,828 @@
+package controller
+
+import (
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+type testVaultKeyBundle struct {
+	signPriv    *ecdsa.PrivateKey
+	signPubPEM  string
+	encPriv     *ecdh.PrivateKey
+	encPubPEM   string
+	fingerprint string
+}
+
+func generateTestVaultKeyBundle(t *testing.T) *testVaultKeyBundle {
+	t.Helper()
+	signPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	signDER, err := x509.MarshalPKIXPublicKey(&signPriv.PublicKey)
+	require.NoError(t, err)
+	signPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: signDER}))
+
+	encECDSA, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	encDER, err := x509.MarshalPKIXPublicKey(&encECDSA.PublicKey)
+	require.NoError(t, err)
+	encPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: encDER}))
+	encPriv, err := encECDSA.ECDH()
+	require.NoError(t, err)
+
+	return &testVaultKeyBundle{
+		signPriv:    signPriv,
+		signPubPEM:  signPubPEM,
+		encPriv:     encPriv,
+		encPubPEM:   encPubPEM,
+		fingerprint: service.ComputeChatVaultFingerprint(signDER, encDER),
+	}
+}
+
+func (b *testVaultKeyBundle) signP1363(t *testing.T, msg []byte) string {
+	t.Helper()
+	digest := sha256.Sum256(msg)
+	r, s, err := ecdsa.Sign(rand.Reader, b.signPriv, digest[:])
+	require.NoError(t, err)
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func setupChatRecordTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	dialect := strings.ToLower(strings.TrimSpace(os.Getenv("TEST_CHAT_RECORD_DIALECT")))
+	if dialect == "" {
+		dialect = "sqlite"
+	}
+	databaseTypes := map[string]common.DatabaseType{
+		"sqlite":   common.DatabaseTypeSQLite,
+		"mysql":    common.DatabaseTypeMySQL,
+		"postgres": common.DatabaseTypePostgreSQL,
+	}
+	dbType, ok := databaseTypes[dialect]
+	require.True(t, ok, "unsupported dialect %q", dialect)
+
+	dsn := os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
+	db, _ := newAuditTestDatabase(t, dialect, dsn)
+
+	previousDB := model.DB
+	previousLogDB := model.LOG_DB
+	previousMainType := common.MainDatabaseType()
+	previousLogType := common.LogDatabaseType()
+	previousRedisEnabled := common.RedisEnabled
+	previousMemoryCache := common.MemoryCacheEnabled
+
+	model.DB = db
+	model.LOG_DB = db
+	common.SetDatabaseTypes(dbType, dbType)
+	model.InitDialectColumns()
+	common.RedisEnabled = false
+	common.MemoryCacheEnabled = false
+
+	modelsToMigrate := []any{
+		&model.User{},
+		&model.UserSession{},
+		&model.AuthFlow{},
+		&model.Log{},
+		&model.AuditLog{},
+		&model.ChatRecord{},
+		&model.ChatRecordTarget{},
+		&model.ChatRecordVault{},
+	}
+	require.NoError(t, db.AutoMigrate(modelsToMigrate...))
+	// Second AutoMigrate verifies idempotency across SQLite, MySQL, and PostgreSQL.
+	require.NoError(t, db.AutoMigrate(modelsToMigrate...))
+	model.SyncChatRecordTargetCache()
+
+	versionQuery := "SELECT version()"
+	if dialect == "sqlite" {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	var version string
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database: %s %s", dialect, version)
+
+	t.Cleanup(func() {
+		model.DB = previousDB
+		model.LOG_DB = previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		common.RedisEnabled = previousRedisEnabled
+		common.MemoryCacheEnabled = previousMemoryCache
+		model.InitDialectColumns()
+		model.SyncChatRecordTargetCache()
+	})
+
+	return db
+}
+
+type chatRecordAdminSession struct {
+	userID          int
+	username        string
+	role            int
+	sessionID       string
+	userAuthVersion int64
+	sessionVersion  int64
+	vaultCookie     *http.Cookie
+}
+
+func performChatRecordAdminReq(
+	t *testing.T,
+	method string,
+	path string,
+	body string,
+	sess *chatRecordAdminSession,
+	handler gin.HandlerFunc,
+	params gin.Params,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if sess != nil && sess.vaultCookie != nil {
+		req.AddCookie(sess.vaultCookie)
+	}
+	c.Request = req
+	c.Params = params
+	if sess != nil {
+		c.Set("id", sess.userID)
+		c.Set("username", sess.username)
+		c.Set("role", sess.role)
+		if sess.sessionID != "" {
+			c.Set("session_id", sess.sessionID)
+			c.Set("auth_version", sess.userAuthVersion)
+			c.Set("session_version", sess.sessionVersion)
+		}
+	}
+	handler(c)
+	return w
+}
+
+func findVaultCookie(w *httptest.ResponseRecorder) *http.Cookie {
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == service.ChatVaultCookieName {
+			return cookie
+		}
+	}
+	return nil
+}
+
+type chatVaultChallengeResp struct {
+	Success bool `json:"success"`
+	Data    struct {
+		FlowToken   string `json:"flow_token"`
+		Challenge   string `json:"challenge"`
+		ContextHash string `json:"context_hash"`
+		UserID      int    `json:"user_id"`
+		SessionID   string `json:"session_id"`
+		ExpiresAt   int64  `json:"expires_at"`
+	} `json:"data"`
+}
+
+func requestChatVaultChallenge(t *testing.T, sess *chatRecordAdminSession, body any) chatVaultChallengeResp {
+	t.Helper()
+	raw, err := common.Marshal(body)
+	require.NoError(t, err)
+	w := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/challenge", string(raw), sess, CreateChatVaultChallenge, nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp chatVaultChallengeResp
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &resp))
+	require.True(t, resp.Success)
+	require.NotEmpty(t, resp.Data.FlowToken)
+	require.NotEmpty(t, resp.Data.Challenge)
+	return resp
+}
+
+func TestChatRecordCaptureAndExportDeleteLifecycle(t *testing.T) {
+	db := setupChatRecordTestDB(t)
+
+	admin := model.User{
+		Username: "chat-admin", Password: "hash", Role: common.RoleAdminUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "cadm",
+	}
+	alice := model.User{
+		Username: "alice", Password: "hash", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "cal1",
+	}
+	bob := model.User{
+		Username: "bob", Password: "hash", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "cbob",
+	}
+	require.NoError(t, db.Create(&admin).Error)
+	require.NoError(t, db.Create(&alice).Error)
+	require.NoError(t, db.Create(&bob).Error)
+
+	now := time.Now().Unix()
+	primaryDBSession := model.UserSession{
+		SID:             "sid-chat-admin-primary",
+		UserID:          admin.Id,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          model.UserSessionStatusActive,
+		RefreshHash:     strings.Repeat("a", 64),
+		LoginMethod:     "password",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	secondaryDBSession := model.UserSession{
+		SID:             "sid-chat-admin-secondary",
+		UserID:          admin.Id,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          model.UserSessionStatusActive,
+		RefreshHash:     strings.Repeat("b", 64),
+		LoginMethod:     "password",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	require.NoError(t, db.Create(&primaryDBSession).Error)
+	require.NoError(t, db.Create(&secondaryDBSession).Error)
+
+	adminSess := &chatRecordAdminSession{
+		userID:          admin.Id,
+		username:        admin.Username,
+		role:            common.RoleAdminUser,
+		sessionID:       primaryDBSession.SID,
+		userAuthVersion: 1,
+		sessionVersion:  1,
+	}
+	secondarySess := &chatRecordAdminSession{
+		userID:          admin.Id,
+		username:        admin.Username,
+		role:            common.RoleAdminUser,
+		sessionID:       secondaryDBSession.SID,
+		userAuthVersion: 1,
+		sessionVersion:  1,
+	}
+
+	// Seed an unrelated consume log to verify chat record deletes never touch logs.
+	unrelatedLog := model.Log{
+		UserId: alice.Id, Username: alice.Username, Type: model.LogTypeConsume,
+		ModelName: "gpt-4o", Content: "existing consume log", CreatedAt: common.GetTimestamp(),
+	}
+	require.NoError(t, db.Create(&unrelatedLog).Error)
+
+	// 1. Pre-setup fail-closed checks: PAT-like request without session rejected; vault unconfigured blocks data & capture.
+	patOnlySess := &chatRecordAdminSession{userID: admin.Id, username: admin.Username, role: common.RoleAdminUser}
+	patW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/vault/status", "", patOnlySess, GetChatVaultStatus, nil)
+	assert.Equal(t, http.StatusForbidden, patW.Code)
+
+	statusBeforeW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/vault/status", "", adminSess, GetChatVaultStatus, nil)
+	require.Equal(t, http.StatusOK, statusBeforeW.Code)
+	assert.Contains(t, statusBeforeW.Body.String(), `"configured":false`)
+
+	unconfiguredListW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/", "", adminSess, GetChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, unconfiguredListW.Code)
+	assert.Contains(t, unconfiguredListW.Body.String(), "CHAT_VAULT_NOT_CONFIGURED")
+
+	// Even if a target exists directly in DB before setup, capture MUST fail closed and never store plaintext.
+	require.NoError(t, model.SetChatRecordTargetEnabled(alice.Id, true, admin.Id))
+	preSetupW := httptest.NewRecorder()
+	preSetupCtx, _ := gin.CreateTestContext(preSetupW)
+	preSetupCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"must not store"}]}`))
+	preSetupCtx.Set("id", alice.Id)
+	assert.Nil(t, service.StartChatRecordCapture(preSetupCtx, types.RelayFormatOpenAI))
+
+	// 2. Setup vault: reject identical signing/encryption keys, reject wrong signature, accept valid proof-of-possession.
+	vaultKeys := generateTestVaultKeyBundle(t)
+	wrongKeys := generateTestVaultKeyBundle(t)
+
+	_, _, _, sameKeyErr := service.ParseAndValidateVaultPublicKeys(vaultKeys.signPubPEM, vaultKeys.signPubPEM)
+	assert.ErrorIs(t, sameKeyErr, service.ErrChatVaultInvalidKey)
+
+	badSetupChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeSetup,
+		SetupContext: &ChatVaultSetupChallengeContext{
+			SignPublicKey:    vaultKeys.signPubPEM,
+			EncryptPublicKey: vaultKeys.encPubPEM,
+		},
+	})
+	badSetupMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeSetup, badSetupChal.Data.UserID, badSetupChal.Data.SessionID,
+		badSetupChal.Data.Challenge, badSetupChal.Data.ContextHash,
+	)
+	badSetupBody, err := common.Marshal(ChatVaultSetupRequest{
+		SignPublicKey:    vaultKeys.signPubPEM,
+		EncryptPublicKey: vaultKeys.encPubPEM,
+		FlowToken:        badSetupChal.Data.FlowToken,
+		Signature:        wrongKeys.signP1363(t, badSetupMsg),
+	})
+	require.NoError(t, err)
+	badSetupW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/setup", string(badSetupBody), adminSess, SetupChatVault, nil)
+	assert.Equal(t, http.StatusForbidden, badSetupW.Code)
+
+	// Replaying the failed setup flow_token with the correct key must still fail (single-use consumed).
+	replaySetupBody, err := common.Marshal(ChatVaultSetupRequest{
+		SignPublicKey:    vaultKeys.signPubPEM,
+		EncryptPublicKey: vaultKeys.encPubPEM,
+		FlowToken:        badSetupChal.Data.FlowToken,
+		Signature:        vaultKeys.signP1363(t, badSetupMsg),
+	})
+	require.NoError(t, err)
+	replaySetupW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/setup", string(replaySetupBody), adminSess, SetupChatVault, nil)
+	assert.Equal(t, http.StatusForbidden, replaySetupW.Code)
+
+	// Valid setup succeeds and issues HttpOnly SameSite=Strict unlock cookie.
+	setupChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeSetup,
+		SetupContext: &ChatVaultSetupChallengeContext{
+			SignPublicKey:    vaultKeys.signPubPEM,
+			EncryptPublicKey: vaultKeys.encPubPEM,
+		},
+	})
+	setupMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeSetup, setupChal.Data.UserID, setupChal.Data.SessionID,
+		setupChal.Data.Challenge, setupChal.Data.ContextHash,
+	)
+	setupBody, err := common.Marshal(ChatVaultSetupRequest{
+		SignPublicKey:    vaultKeys.signPubPEM,
+		EncryptPublicKey: vaultKeys.encPubPEM,
+		FlowToken:        setupChal.Data.FlowToken,
+		Signature:        vaultKeys.signP1363(t, setupMsg),
+	})
+	require.NoError(t, err)
+	setupW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/setup", string(setupBody), adminSess, SetupChatVault, nil)
+	require.Equal(t, http.StatusOK, setupW.Code, setupW.Body.String())
+	assert.Contains(t, setupW.Body.String(), vaultKeys.fingerprint)
+
+	vaultCookie := findVaultCookie(setupW)
+	require.NotNil(t, vaultCookie)
+	assert.True(t, vaultCookie.HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, vaultCookie.SameSite)
+	assert.Equal(t, "/api/chat_records", vaultCookie.Path)
+	adminSess.vaultCookie = vaultCookie
+
+	// Second setup attempt must fail with 409 Conflict.
+	dupChalBody, err := common.Marshal(ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeSetup,
+		SetupContext: &ChatVaultSetupChallengeContext{
+			SignPublicKey:    wrongKeys.signPubPEM,
+			EncryptPublicKey: wrongKeys.encPubPEM,
+		},
+	})
+	require.NoError(t, err)
+	dupChalW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/challenge", string(dupChalBody), adminSess, CreateChatVaultChallenge, nil)
+	assert.Equal(t, http.StatusConflict, dupChalW.Code)
+
+	// 3. Re-enabling alice via admin API must be idempotent across all 3 DBs; bob stays disabled.
+	enableAgainW := performChatRecordAdminReq(
+		t, http.MethodPut, fmt.Sprintf("/api/chat_records/targets/%d", alice.Id),
+		`{"enabled":true}`, adminSess, UpdateChatRecordTarget,
+		gin.Params{{Key: "user_id", Value: fmt.Sprintf("%d", alice.Id)}},
+	)
+	require.Equal(t, http.StatusOK, enableAgainW.Code, enableAgainW.Body.String())
+	assert.True(t, model.IsChatRecordEnabledForUser(alice.Id))
+	assert.False(t, model.IsChatRecordEnabledForUser(bob.Id))
+
+	// Unmonitored user bob produces nil capture session (zero overhead).
+	bobW := httptest.NewRecorder()
+	bobCtx, _ := gin.CreateTestContext(bobW)
+	bobCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"secret"}]}`))
+	bobCtx.Set("id", bob.Id)
+	assert.Nil(t, service.StartChatRecordCapture(bobCtx, types.RelayFormatOpenAI))
+
+	// 4. Capture OpenAI stream + base64 redaction + Playground chat for alice (encrypted at rest!).
+	b64Payload := "data:image/png;base64," + strings.Repeat("QUFB", 40)
+	reqBody := fmt.Sprintf(`{"model":"gpt-6-astra","stream":true,"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":[{"type":"text","text":"Check this %s"},{"type":"image_url","image_url":{"url":"%s"}}]}]}`, b64Payload, b64Payload)
+	streamW := httptest.NewRecorder()
+	streamCtx, _ := gin.CreateTestContext(streamW)
+	streamCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+	streamCtx.Set("id", alice.Id)
+	streamCtx.Set("username", alice.Username)
+	streamCtx.Set("token_id", 9)
+	streamCtx.Set("token_name", "alice-key")
+	streamCtx.Set("channel_id", 3)
+	streamCtx.Set("original_model", "gpt-6-astra")
+	streamCtx.Set(common.RequestIdKey, "req-stream-1")
+
+	capSession := service.StartChatRecordCapture(streamCtx, types.RelayFormatOpenAI)
+	require.NotNil(t, capSession)
+	streamCtx.Writer.Header().Set("Content-Type", "text/event-stream")
+	_, _ = streamCtx.Writer.WriteString("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think...\"}}]}\n\n")
+	_, _ = streamCtx.Writer.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n")
+	_, _ = streamCtx.Writer.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"Alice!\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n")
+	_, _ = streamCtx.Writer.WriteString("data: [DONE]\n\n")
+	capSession.Finish(streamCtx, nil, nil)
+
+	pgW := httptest.NewRecorder()
+	pgCtx, _ := gin.CreateTestContext(pgW)
+	pgCtx.Request = httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"claude-sonnet-4","messages":[{"role":"user","content":"Playground hi"}]}`))
+	pgCtx.Set("id", alice.Id)
+	pgCtx.Set("username", alice.Username)
+	pgCtx.Set("original_model", "claude-sonnet-4")
+	pgCap := service.StartChatRecordCapture(pgCtx, types.RelayFormatOpenAI)
+	require.NotNil(t, pgCap)
+	_, _ = pgCtx.Writer.WriteString(`{"choices":[{"message":{"role":"assistant","content":"Playground reply"}}],"usage":{"prompt_tokens":8,"completion_tokens":3}}`)
+	pgCap.Finish(pgCtx, nil, nil)
+
+	// Verify ZERO plaintext stored in DB columns and full E2EE + AAD integrity!
+	var storedRecords []model.ChatRecord
+	require.NoError(t, db.Order("id asc").Find(&storedRecords).Error)
+	require.Len(t, storedRecords, 2)
+	for i := range storedRecords {
+		rec := &storedRecords[i]
+		assert.Empty(t, string(rec.RequestMessages), "plaintext request_messages must be empty")
+		assert.Empty(t, string(rec.ResponseContent), "plaintext response_content must be empty")
+		assert.Empty(t, string(rec.ReasoningContent), "plaintext reasoning_content must be empty")
+		assert.NotEmpty(t, string(rec.EncryptedPayload))
+		assert.Equal(t, vaultKeys.fingerprint, rec.KeyFingerprint)
+		assert.NotContains(t, string(rec.EncryptedPayload), "Hello Alice!")
+		assert.NotContains(t, string(rec.EncryptedPayload), "Playground reply")
+
+		// Wrong private key cannot decrypt.
+		_, wrongDecErr := service.DecryptChatRecordPayload(wrongKeys.encPriv, rec)
+		assert.Error(t, wrongDecErr)
+
+		// Tampering bound AAD metadata (UserId or ModelName) fails GCM verification.
+		tampered := *rec
+		tampered.UserId = rec.UserId + 1
+		_, aadErr := service.DecryptChatRecordPayload(vaultKeys.encPriv, &tampered)
+		assert.Error(t, aadErr)
+	}
+
+	// Verify decrypted content of the stream record.
+	streamRecID := storedRecords[0].Id
+	ptBytes, err := service.DecryptChatRecordPayload(vaultKeys.encPriv, &storedRecords[0])
+	require.NoError(t, err)
+	var decryptedStream service.ChatRecordDecryptedPayload
+	require.NoError(t, common.Unmarshal(ptBytes, &decryptedStream))
+	require.Len(t, decryptedStream.Messages, 2)
+	assert.Contains(t, decryptedStream.Messages[1].Content, "[base64 data omitted]")
+	assert.Contains(t, decryptedStream.Messages[1].Content, "[image]")
+	assert.Equal(t, "think...", decryptedStream.ReasoningContent)
+	assert.Equal(t, "Hello Alice!", decryptedStream.ResponseContent)
+	assert.True(t, decryptedStream.HasReasoning)
+
+	// 5. Verify Responses, Claude, and Gemini parsers remain intact.
+	respMsgs, _ := service.ParseChatRecordRequestMessages(model.ChatRecordFormatOpenAIResponses, []byte(`{"instructions":"Sys","input":"Ask responses"}`))
+	require.Len(t, respMsgs, 2)
+	assert.Equal(t, "system", respMsgs[0].Role)
+	assert.Equal(t, "Ask responses", respMsgs[1].Content)
+	respOut, respThink, respInTok, respOutTok, _ := service.ParseChatRecordResponse(model.ChatRecordFormatOpenAIResponses, true, []byte(
+		"event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}\n\n"+
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\n"+
+			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+	))
+	assert.Equal(t, "Done", respOut)
+	assert.Equal(t, "plan", respThink)
+	assert.Equal(t, 10, respInTok)
+	assert.Equal(t, 2, respOutTok)
+
+	claudeOut, claudeThink, claudeIn, claudeOutTok, _ := service.ParseChatRecordResponse(model.ChatRecordFormatClaude, true, []byte(
+		"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n"+
+			"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step1\"}}\n\n"+
+			"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\n"+
+			"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+	))
+	assert.Equal(t, "Answer", claudeOut)
+	assert.Equal(t, "step1", claudeThink)
+	assert.Equal(t, 20, claudeIn)
+	assert.Equal(t, 7, claudeOutTok)
+
+	geminiOut, geminiThink, gemIn, gemOut, _ := service.ParseChatRecordResponse(model.ChatRecordFormatGemini, false, []byte(
+		`{"candidates":[{"content":{"parts":[{"text":"gem-think","thought":true},{"text":"gem-reply"}]}}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":6}}`,
+	))
+	assert.Equal(t, "gem-reply", geminiOut)
+	assert.Equal(t, "gem-think", geminiThink)
+	assert.Equal(t, 15, gemIn)
+	assert.Equal(t, 6, gemOut)
+
+	// 6. Lock / Unlock / Expiry / Replay / Session Revocation security checks.
+	// Without cookie -> 403 CHAT_VAULT_LOCKED.
+	noCookieSess := *adminSess
+	noCookieSess.vaultCookie = nil
+	lockedListW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/", "", &noCookieSess, GetChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, lockedListW.Code)
+	assert.Contains(t, lockedListW.Body.String(), "CHAT_VAULT_LOCKED")
+
+	// Lock endpoint revokes server-side vault session; reusing old cookie must fail.
+	oldCookie := adminSess.vaultCookie
+	lockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/lock", "", adminSess, LockChatVault, nil)
+	require.Equal(t, http.StatusOK, lockW.Code)
+	clearedCookie := findVaultCookie(lockW)
+	require.NotNil(t, clearedCookie)
+	assert.Equal(t, -1, clearedCookie.MaxAge)
+
+	reusedCookieSess := *adminSess
+	reusedCookieSess.vaultCookie = oldCookie
+	afterLockListW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/", "", &reusedCookieSess, GetChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, afterLockListW.Code)
+	adminSess.vaultCookie = nil
+
+	// Unlock with wrong key -> 403; replaying same challenge with right key -> 403 (single-use).
+	badUnlockChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{Purpose: service.ChatVaultPurposeUnlock})
+	badUnlockMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeUnlock, badUnlockChal.Data.UserID, badUnlockChal.Data.SessionID,
+		badUnlockChal.Data.Challenge, badUnlockChal.Data.ContextHash,
+	)
+	badUnlockBody, _ := common.Marshal(ChatVaultUnlockRequest{
+		FlowToken: badUnlockChal.Data.FlowToken,
+		Signature: wrongKeys.signP1363(t, badUnlockMsg),
+	})
+	badUnlockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/unlock", string(badUnlockBody), adminSess, UnlockChatVault, nil)
+	assert.Equal(t, http.StatusForbidden, badUnlockW.Code)
+
+	replayUnlockBody, _ := common.Marshal(ChatVaultUnlockRequest{
+		FlowToken: badUnlockChal.Data.FlowToken,
+		Signature: vaultKeys.signP1363(t, badUnlockMsg),
+	})
+	replayUnlockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/unlock", string(replayUnlockBody), adminSess, UnlockChatVault, nil)
+	assert.Equal(t, http.StatusForbidden, replayUnlockW.Code)
+
+	// Expired challenge must fail.
+	expUnlockChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{Purpose: service.ChatVaultPurposeUnlock})
+	require.NoError(t, db.Model(&model.AuthFlow{}).
+		Where("purpose = ? AND user_id = ?", model.AuthFlowPurposeChatVaultChallenge, admin.Id).
+		Update("expires_at", time.Now().Add(-time.Minute)).Error)
+	expUnlockMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeUnlock, expUnlockChal.Data.UserID, expUnlockChal.Data.SessionID,
+		expUnlockChal.Data.Challenge, expUnlockChal.Data.ContextHash,
+	)
+	expUnlockBody, _ := common.Marshal(ChatVaultUnlockRequest{
+		FlowToken: expUnlockChal.Data.FlowToken,
+		Signature: vaultKeys.signP1363(t, expUnlockMsg),
+	})
+	expUnlockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/unlock", string(expUnlockBody), adminSess, UnlockChatVault, nil)
+	assert.Equal(t, http.StatusForbidden, expUnlockW.Code)
+
+	// Unlock secondary session and verify revoking the DB session immediately invalidates its vault cookie.
+	secUnlockChal := requestChatVaultChallenge(t, secondarySess, ChatVaultChallengeRequest{Purpose: service.ChatVaultPurposeUnlock})
+	secUnlockMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeUnlock, secUnlockChal.Data.UserID, secUnlockChal.Data.SessionID,
+		secUnlockChal.Data.Challenge, secUnlockChal.Data.ContextHash,
+	)
+	secUnlockBody, _ := common.Marshal(ChatVaultUnlockRequest{
+		FlowToken: secUnlockChal.Data.FlowToken,
+		Signature: vaultKeys.signP1363(t, secUnlockMsg),
+	})
+	secUnlockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/unlock", string(secUnlockBody), secondarySess, UnlockChatVault, nil)
+	require.Equal(t, http.StatusOK, secUnlockW.Code)
+	secondarySess.vaultCookie = findVaultCookie(secUnlockW)
+	require.NotNil(t, secondarySess.vaultCookie)
+
+	revoked, revokeErr := model.RevokeUserSession(admin.Id, secondaryDBSession.SID, "test_logout")
+	require.NoError(t, revokeErr)
+	require.True(t, revoked)
+	afterRevokeListW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/", "", secondarySess, GetChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, afterRevokeListW.Code)
+
+	// Valid unlock for primary admin session.
+	unlockChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{Purpose: service.ChatVaultPurposeUnlock})
+	unlockMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeUnlock, unlockChal.Data.UserID, unlockChal.Data.SessionID,
+		unlockChal.Data.Challenge, unlockChal.Data.ContextHash,
+	)
+	unlockBody, _ := common.Marshal(ChatVaultUnlockRequest{
+		FlowToken: unlockChal.Data.FlowToken,
+		Signature: vaultKeys.signP1363(t, unlockMsg),
+	})
+	unlockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/unlock", string(unlockBody), adminSess, UnlockChatVault, nil)
+	require.Equal(t, http.StatusOK, unlockW.Code, unlockW.Body.String())
+	adminSess.vaultCookie = findVaultCookie(unlockW)
+	require.NotNil(t, adminSess.vaultCookie)
+
+	// 7. List & detail return encrypted wire items (metadata keyword filter works; zero plaintext leaked).
+	listW := performChatRecordAdminReq(t, http.MethodGet, "/api/chat_records/?keyword=GPT-6", "", adminSess, GetChatRecords, nil)
+	require.Equal(t, http.StatusOK, listW.Code, listW.Body.String())
+	var listResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []ChatRecordWireItem  `json:"items"`
+			Total int64                 `json:"total"`
+			Stats model.ChatRecordStats `json:"stats"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(listW.Body.Bytes(), &listResp))
+	require.True(t, listResp.Success)
+	require.EqualValues(t, 1, listResp.Data.Total)
+	assert.EqualValues(t, 2, listResp.Data.Stats.StoredTotal)
+	assert.EqualValues(t, 1, listResp.Data.Stats.EnabledUserCount)
+	assert.Equal(t, streamRecID, listResp.Data.Items[0].Id)
+	assert.NotEmpty(t, listResp.Data.Items[0].EncryptedPayload)
+	assert.Empty(t, listResp.Data.Items[0].ResponseContent)
+	assert.Empty(t, listResp.Data.Items[0].Messages)
+
+	detailW := performChatRecordAdminReq(
+		t, http.MethodGet, fmt.Sprintf("/api/chat_records/%d", streamRecID),
+		"", adminSess, GetChatRecordDetail,
+		gin.Params{{Key: "id", Value: fmt.Sprintf("%d", streamRecID)}},
+	)
+	require.Equal(t, http.StatusOK, detailW.Code)
+	var detailResp struct {
+		Success bool               `json:"success"`
+		Data    ChatRecordWireItem `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(detailW.Body.Bytes(), &detailResp))
+	assert.NotEmpty(t, detailResp.Data.EncryptedPayload)
+	assert.Empty(t, detailResp.Data.ResponseContent)
+
+	// 8. Export enforces fresh per-export private key signature, purpose binding, context binding, and single-use.
+	// 8a. Missing vault signature while unlocked -> 403.
+	unsignedExportW := performChatRecordAdminReq(
+		t, http.MethodPost, "/api/chat_records/export",
+		fmt.Sprintf(`{"format":"jsonl","ids":[%d]}`, streamRecID),
+		adminSess, ExportChatRecords, nil,
+	)
+	assert.Equal(t, http.StatusForbidden, unsignedExportW.Code)
+
+	// 8b. Cross-purpose replay (signing an unlock challenge for export) -> 403.
+	crossPurposeChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{Purpose: service.ChatVaultPurposeUnlock})
+	crossMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeUnlock, crossPurposeChal.Data.UserID, crossPurposeChal.Data.SessionID,
+		crossPurposeChal.Data.Challenge, crossPurposeChal.Data.ContextHash,
+	)
+	deleteTrue := true
+	crossExportBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "jsonl",
+		DeleteAfterExport: &deleteTrue,
+		IDs:               []int{streamRecID},
+		VaultFlowToken:    crossPurposeChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, crossMsg),
+	})
+	crossExportW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export", string(crossExportBody), adminSess, ExportChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, crossExportW.Code)
+
+	// 8c. Context-mismatch tampering (challenge signed for delete_after_export=true, submitted with false) -> 403.
+	tamperChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "jsonl",
+			DeleteAfterExport: true,
+			IDs:               []int{streamRecID},
+		},
+	})
+	tamperMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, tamperChal.Data.UserID, tamperChal.Data.SessionID,
+		tamperChal.Data.Challenge, tamperChal.Data.ContextHash,
+	)
+	deleteFalse := false
+	tamperExportBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "jsonl",
+		DeleteAfterExport: &deleteFalse,
+		IDs:               []int{streamRecID},
+		VaultFlowToken:    tamperChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, tamperMsg),
+	})
+	tamperExportW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export", string(tamperExportBody), adminSess, ExportChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, tamperExportW.Code)
+
+	// 8d. Valid signed export of streamRecID with delete_after_export=true returns encrypted items & deletes ONLY streamRecID.
+	exportChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "jsonl",
+			DeleteAfterExport: true,
+			IDs:               []int{streamRecID},
+		},
+	})
+	exportMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, exportChal.Data.UserID, exportChal.Data.SessionID,
+		exportChal.Data.Challenge, exportChal.Data.ContextHash,
+	)
+	exportSig := vaultKeys.signP1363(t, exportMsg)
+	exportBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "jsonl",
+		DeleteAfterExport: &deleteTrue,
+		IDs:               []int{streamRecID},
+		VaultFlowToken:    exportChal.Data.FlowToken,
+		VaultSignature:    exportSig,
+	})
+	exportW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export", string(exportBody), adminSess, ExportChatRecords, nil)
+	require.Equal(t, http.StatusOK, exportW.Code, exportW.Body.String())
+
+	var exportResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Format        string               `json:"format"`
+			ExportedCount int                  `json:"exported_count"`
+			DeletedCount  int64                `json:"deleted_count"`
+			Items         []ChatRecordWireItem `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(exportW.Body.Bytes(), &exportResp))
+	require.True(t, exportResp.Success)
+	assert.Equal(t, "jsonl", exportResp.Data.Format)
+	assert.Equal(t, 1, exportResp.Data.ExportedCount)
+	assert.EqualValues(t, 1, exportResp.Data.DeletedCount)
+	require.Len(t, exportResp.Data.Items, 1)
+
+	wireRec := &model.ChatRecord{
+		UserId:           exportResp.Data.Items[0].UserId,
+		ModelName:        exportResp.Data.Items[0].ModelName,
+		RequestId:        exportResp.Data.Items[0].RequestId,
+		CreatedAt:        exportResp.Data.Items[0].CreatedAt,
+		KeyFingerprint:   exportResp.Data.Items[0].KeyFingerprint,
+		EncryptedPayload: model.LongText(exportResp.Data.Items[0].EncryptedPayload),
+	}
+	expPlain, err := service.DecryptChatRecordPayload(vaultKeys.encPriv, wireRec)
+	require.NoError(t, err)
+	assert.Contains(t, string(expPlain), "Hello Alice!")
+
+	// Replaying the exact same export flow_token & signature must fail (single-use).
+	replayExportW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export", string(exportBody), adminSess, ExportChatRecords, nil)
+	assert.Equal(t, http.StatusForbidden, replayExportW.Code)
+
+	// Exported record deleted, Playground record remains, logs untouched.
+	var remainingCount int64
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&remainingCount).Error)
+	assert.EqualValues(t, 1, remainingCount)
+	var logCount int64
+	require.NoError(t, db.Model(&model.Log{}).Where("id = ?", unrelatedLog.Id).Count(&logCount).Error)
+	assert.EqualValues(t, 1, logCount)
+
+	// 8e. Valid signed export of remaining Playground record by source filter.
+	pgExportChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "markdown",
+			DeleteAfterExport: true,
+			Source:            "playground",
+		},
+	})
+	pgExportMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, pgExportChal.Data.UserID, pgExportChal.Data.SessionID,
+		pgExportChal.Data.Challenge, pgExportChal.Data.ContextHash,
+	)
+	pgExportBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "markdown",
+		DeleteAfterExport: &deleteTrue,
+		Source:            "playground",
+		VaultFlowToken:    pgExportChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, pgExportMsg),
+	})
+	pgExportW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export", string(pgExportBody), adminSess, ExportChatRecords, nil)
+	require.Equal(t, http.StatusOK, pgExportW.Code, pgExportW.Body.String())
+
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&remainingCount).Error)
+	assert.EqualValues(t, 0, remainingCount)
+
+	// 9. Empty unfiltered delete without delete_all is rejected safely.
+	deleteGuardW := performChatRecordAdminReq(
+		t, http.MethodPost, "/api/chat_records/delete",
+		`{}`, adminSess, DeleteChatRecords, nil,
+	)
+	assert.Contains(t, deleteGuardW.Body.String(), "Please select records")
+
+	// 10. Disable alice and verify target cache updates immediately.
+	disableW := performChatRecordAdminReq(
+		t, http.MethodPut, fmt.Sprintf("/api/chat_records/targets/%d", alice.Id),
+		`{"enabled":false}`, adminSess, UpdateChatRecordTarget,
+		gin.Params{{Key: "user_id", Value: fmt.Sprintf("%d", alice.Id)}},
+	)
+	require.Equal(t, http.StatusOK, disableW.Code)
+	assert.False(t, model.IsChatRecordEnabledForUser(alice.Id))
+
+	// 11. OWASP Audit Hygiene: audit logs must record vault events without any secrets, tokens, challenges, signatures, or plaintext chats.
+	var audits []model.AuditLog
+	require.NoError(t, db.Find(&audits).Error)
+	require.NotEmpty(t, audits)
+	var seenActions []string
+	for _, a := range audits {
+		seenActions = append(seenActions, a.Action)
+		otherJSON, _ := common.Marshal(a.Other)
+		combined := a.Action + " " + a.Content + " " + string(otherJSON)
+		assert.NotContains(t, combined, "BEGIN PRIVATE KEY")
+		assert.NotContains(t, combined, exportSig)
+		assert.NotContains(t, combined, exportChal.Data.FlowToken)
+		assert.NotContains(t, combined, exportChal.Data.Challenge)
+		assert.NotContains(t, combined, adminSess.vaultCookie.Value)
+		assert.NotContains(t, combined, "Hello Alice!")
+		assert.NotContains(t, combined, "Playground reply")
+	}
+	assert.Contains(t, seenActions, "chat_record.vault_setup")
+	assert.Contains(t, seenActions, "chat_record.vault_unlock_failed")
+	assert.Contains(t, seenActions, "chat_record.vault_unlock")
+	assert.Contains(t, seenActions, "chat_record.vault_lock")
+	assert.Contains(t, seenActions, "chat_record.vault_export_verify_failed")
+	assert.Contains(t, seenActions, "chat_record.export_delete")
+}

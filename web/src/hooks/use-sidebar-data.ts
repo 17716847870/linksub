@@ -33,6 +33,7 @@ import {
   Link2,
   ListTodo,
   MessageSquare,
+  MessageSquareText,
   PlugZap,
   Radio,
   Rocket,
@@ -210,6 +211,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Users'),
             url: '/users',
             icon: Users,
+          },
+          {
+            title: t('Chat Records'),
+            url: '/chat-records',
+            icon: MessageSquareText,
           },
           {
             title: t('Redemption Codes'),

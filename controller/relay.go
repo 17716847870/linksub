@@ -181,7 +181,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 
+	chatCapture := service.StartChatRecordCapture(c, relayFormat)
+	if chatCapture != nil {
+		defer func() {
+			chatCapture.Finish(c, relayInfo, newAPIError)
+		}()
+	}
+
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		chatCapture.ResetAttempt()
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0

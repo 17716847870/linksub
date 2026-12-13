@@ -46,11 +46,20 @@ import type { User } from '../types'
 import { DataTableRowActions } from './data-table-row-actions'
 import { UserQuotaCell } from './user-quota-cell'
 
-export function useUsersColumns(): ColumnDef<User>[] {
+export interface UseUsersColumnsOptions {
+  recordedUserIds?: ReadonlySet<number>
+  onToggleChatRecord?: (user: User, nextEnabled: boolean) => Promise<void>
+}
+
+export function useUsersColumns(
+  options?: UseUsersColumnsOptions
+): ColumnDef<User>[] {
   const { t } = useTranslation()
   const currencyConfig = useSystemConfigStore((state) => state.config.currency)
   const { meta: currency } = getCurrencyDisplay()
   const quotaUnit = currency.kind === 'tokens' ? t('Tokens') : currency.symbol
+  const recordedUserIds = options?.recordedUserIds
+  const onToggleChatRecord = options?.onToggleChatRecord
   return useMemo<ColumnDef<User>[]>(
     () => [
       {
@@ -106,6 +115,15 @@ export function useUsersColumns(): ColumnDef<User>[] {
                 <LongText className='max-w-[140px] text-sm font-normal'>
                   {username}
                 </LongText>
+                {recordedUserIds?.has(row.original.id) && (
+                  <StatusBadge
+                    label={t('Recording Chats')}
+                    variant='blue'
+                    size='sm'
+                    copyable={false}
+                    className='font-normal'
+                  />
+                )}
                 {remark && (
                   <Tooltip>
                     <TooltipTrigger
@@ -320,12 +338,18 @@ export function useUsersColumns(): ColumnDef<User>[] {
       {
         id: 'actions',
         header: () => t('Actions'),
-        cell: ({ row }) => <DataTableRowActions row={row} />,
+        cell: ({ row }) => (
+          <DataTableRowActions
+            row={row}
+            isChatRecordEnabled={Boolean(recordedUserIds?.has(row.original.id))}
+            onToggleChatRecord={onToggleChatRecord}
+          />
+        ),
         meta: { pinned: 'right' as const },
       },
     ],
     // formatQuota reads the currency configuration from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, quotaUnit, currencyConfig]
+    [t, quotaUnit, currencyConfig, recordedUserIds, onToggleChatRecord]
   )
 }
