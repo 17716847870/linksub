@@ -19,13 +19,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const (
-	chatRecordMaxRawResponseBytes = 512 * 1024
-	chatRecordMaxRequestBytes     = 256 * 1024
-	chatRecordMaxResponseBytes    = 256 * 1024
-	chatRecordMaxReasoningBytes   = 128 * 1024
-)
-
 var chatRecordBase64DataURLPattern = regexp.MustCompile(`data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=\r\n]{64,}`)
 
 // ChatRecordMessage is the normalized message representation stored inside the encrypted payload.
@@ -53,7 +46,6 @@ type ChatRecordCaptureSession struct {
 	format        string
 	requestPath   string
 	requestJSON   []byte
-	requestTrunc  bool
 	origWriter    gin.ResponseWriter
 	teeWriter     *chatRecordTeeWriter
 	attachedToCtx *gin.Context
@@ -61,15 +53,12 @@ type ChatRecordCaptureSession struct {
 
 type chatRecordTeeWriter struct {
 	gin.ResponseWriter
-	buf       bytes.Buffer
-	maxBytes  int
-	truncated bool
-	status    int
+	buf    bytes.Buffer
+	status int
 }
 
 func (w *chatRecordTeeWriter) ResetBuffer() {
 	w.buf.Reset()
-	w.truncated = false
 	w.status = 0
 }
 
@@ -82,7 +71,9 @@ func (w *chatRecordTeeWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	w.appendCaptured(p)
+	if len(p) > 0 {
+		_, _ = w.buf.Write(p)
+	}
 	return w.ResponseWriter.Write(p)
 }
 
@@ -90,25 +81,10 @@ func (w *chatRecordTeeWriter) WriteString(s string) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	w.appendCaptured([]byte(s))
+	if len(s) > 0 {
+		_, _ = w.buf.WriteString(s)
+	}
 	return w.ResponseWriter.WriteString(s)
-}
-
-func (w *chatRecordTeeWriter) appendCaptured(p []byte) {
-	if len(p) == 0 || w.truncated {
-		return
-	}
-	remaining := w.maxBytes - w.buf.Len()
-	if remaining <= 0 {
-		w.truncated = true
-		return
-	}
-	if len(p) > remaining {
-		_, _ = w.buf.Write(p[:remaining])
-		w.truncated = true
-		return
-	}
-	_, _ = w.buf.Write(p)
 }
 
 func ResolveChatRecordFormat(relayFormat types.RelayFormat, requestPath string) (string, bool) {
@@ -159,15 +135,9 @@ func StartChatRecordCapture(c *gin.Context, relayFormat types.RelayFormat) *Chat
 	}
 
 	var reqBytes []byte
-	var reqTrunc bool
 	if bodyStorage, err := common.GetBodyStorage(c); err == nil && bodyStorage != nil {
-		limited := io.LimitReader(bodyStorage, chatRecordMaxRequestBytes*2+1)
-		raw, readErr := io.ReadAll(limited)
-		if readErr == nil {
-			if len(raw) > chatRecordMaxRequestBytes*2 {
-				raw = raw[:chatRecordMaxRequestBytes*2]
-				reqTrunc = true
-			}
+		_, _ = bodyStorage.Seek(0, io.SeekStart)
+		if raw, readErr := io.ReadAll(bodyStorage); readErr == nil {
 			reqBytes = raw
 		}
 		_, _ = bodyStorage.Seek(0, io.SeekStart)
@@ -175,7 +145,6 @@ func StartChatRecordCapture(c *gin.Context, relayFormat types.RelayFormat) *Chat
 
 	tee := &chatRecordTeeWriter{
 		ResponseWriter: c.Writer,
-		maxBytes:       chatRecordMaxRawResponseBytes,
 	}
 	orig := c.Writer
 	c.Writer = tee
@@ -186,7 +155,6 @@ func StartChatRecordCapture(c *gin.Context, relayFormat types.RelayFormat) *Chat
 		format:        format,
 		requestPath:   requestPath,
 		requestJSON:   reqBytes,
-		requestTrunc:  reqTrunc,
 		origWriter:    orig,
 		teeWriter:     tee,
 		attachedToCtx: c,
@@ -222,8 +190,8 @@ func (s *ChatRecordCaptureSession) Finish(c *gin.Context, relayInfo *relaycommon
 		}
 	}
 
-	messages, msgTrunc := ParseChatRecordRequestMessages(s.format, s.requestJSON)
-	respText, reasoningText, promptTokens, completionTokens, respTrunc := ParseChatRecordResponse(s.format, isStream, rawResp)
+	messages, _ := ParseChatRecordRequestMessages(s.format, s.requestJSON)
+	respText, reasoningText, promptTokens, completionTokens, _ := ParseChatRecordResponse(s.format, isStream, rawResp)
 
 	if len(messages) == 0 && strings.TrimSpace(respText) == "" && strings.TrimSpace(reasoningText) == "" {
 		return
@@ -241,24 +209,12 @@ func (s *ChatRecordCaptureSession) Finish(c *gin.Context, relayInfo *relaycommon
 		return
 	}
 
-	messagesJSONBytes, err := common.Marshal(messages)
-	if err != nil {
-		messagesJSONBytes = []byte("[]")
-	}
-	_, mTrunc2 := truncateUTF8(string(messagesJSONBytes), chatRecordMaxRequestBytes)
 	storedMessages := messages
-	if mTrunc2 {
-		trimmedJSON := marshalTruncatedMessages(messages, chatRecordMaxRequestBytes)
-		var parsed []ChatRecordMessage
-		if unmarshalErr := common.Unmarshal([]byte(trimmedJSON), &parsed); unmarshalErr == nil {
-			storedMessages = parsed
-		}
-	}
 	if storedMessages == nil {
 		storedMessages = []ChatRecordMessage{}
 	}
-	respText, rTrunc2 := truncateUTF8(sanitizeChatRecordText(respText), chatRecordMaxResponseBytes)
-	reasoningText, reTrunc2 := truncateUTF8(sanitizeChatRecordText(reasoningText), chatRecordMaxReasoningBytes)
+	respText = sanitizeChatRecordText(respText)
+	reasoningText = sanitizeChatRecordText(reasoningText)
 
 	statusCode := s.teeWriter.status
 	if statusCode == 0 {
@@ -341,7 +297,7 @@ func (s *ChatRecordCaptureSession) Finish(c *gin.Context, relayInfo *relaycommon
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		KeyFingerprint:   vault.Fingerprint,
-		Truncated:        s.requestTrunc || s.teeWriter.truncated || msgTrunc || respTrunc || mTrunc2 || rTrunc2 || reTrunc2,
+		Truncated:        false,
 		CreatedAt:        common.GetTimestamp(),
 	}
 
@@ -375,7 +331,7 @@ func maybeGunzip(data []byte) []byte {
 		return data
 	}
 	defer reader.Close()
-	decompressed, err := io.ReadAll(io.LimitReader(reader, chatRecordMaxRawResponseBytes*2))
+	decompressed, err := io.ReadAll(reader)
 	if err != nil || len(decompressed) == 0 {
 		return data
 	}
@@ -387,44 +343,6 @@ func sanitizeChatRecordText(s string) string {
 		s = chatRecordBase64DataURLPattern.ReplaceAllString(s, "[base64 data omitted]")
 	}
 	return s
-}
-
-func truncateUTF8(s string, maxBytes int) (string, bool) {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s, false
-	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end], true
-}
-
-func marshalTruncatedMessages(messages []ChatRecordMessage, maxBytes int) string {
-	if len(messages) == 0 {
-		return "[]"
-	}
-	perMsgBudget := max(maxBytes/max(len(messages), 1)-64, 128)
-	trimmed := make([]ChatRecordMessage, 0, len(messages))
-	used := 2
-	for _, msg := range messages {
-		content, _ := truncateUTF8(msg.Content, perMsgBudget)
-		entry := ChatRecordMessage{Role: msg.Role, Content: content}
-		encoded, err := common.Marshal(entry)
-		if err != nil {
-			continue
-		}
-		if used+len(encoded)+1 > maxBytes {
-			break
-		}
-		trimmed = append(trimmed, entry)
-		used += len(encoded) + 1
-	}
-	out, err := common.Marshal(trimmed)
-	if err != nil {
-		return "[]"
-	}
-	return string(out)
 }
 
 // ParseChatRecordRequestMessages normalizes incoming chat request JSON across OpenAI, Responses, Claude, and Gemini.

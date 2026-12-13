@@ -826,3 +826,91 @@ func TestChatRecordCaptureAndExportDeleteLifecycle(t *testing.T) {
 	assert.Contains(t, seenActions, "chat_record.vault_export_verify_failed")
 	assert.Contains(t, seenActions, "chat_record.export_delete")
 }
+
+func TestChatRecordLargePayloadNoTruncation(t *testing.T) {
+	db := setupChatRecordTestDB(t)
+
+	admin := model.User{
+		Username: "large-admin", Password: "hash", Role: common.RoleAdminUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "ladm",
+	}
+	alice := model.User{
+		Username: "large-alice", Password: "hash", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "lal1",
+	}
+	require.NoError(t, db.Create(&admin).Error)
+	require.NoError(t, db.Create(&alice).Error)
+
+	vaultKeys := generateTestVaultKeyBundle(t)
+	_, err := model.CreateChatRecordVault(vaultKeys.signPubPEM, vaultKeys.encPubPEM, vaultKeys.fingerprint, admin.Id)
+	require.NoError(t, err)
+	require.NoError(t, model.SetChatRecordTargetEnabled(alice.Id, true, admin.Id))
+
+	// Build >1.2 MB request body (well above the old 512 KB cap) + >350 KB response + >200 KB reasoning.
+	largeSegment := strings.Repeat("const payloadLine = 'deepseek-harness-context-preservation';\n", 200)
+	rawMessages := make([]map[string]any, 0, 100)
+	for i := range 100 {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		rawMessages = append(rawMessages, map[string]any{
+			"role":    role,
+			"content": fmt.Sprintf("turn-%d:%s", i, largeSegment),
+		})
+	}
+	reqBytes, err := common.Marshal(map[string]any{
+		"model":    "deepseek-v4.1-flash",
+		"messages": rawMessages,
+	})
+	require.NoError(t, err)
+	require.Greater(t, len(reqBytes), 1024*1024)
+
+	largeResponse := strings.Repeat("full-response-segment-", 16000)
+	largeReasoning := strings.Repeat("full-reasoning-segment-", 9000)
+	respBytes, err := common.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{
+				"message": map[string]any{
+					"role":              "assistant",
+					"content":           largeResponse,
+					"reasoning_content": largeReasoning,
+				},
+			},
+		},
+		"usage": map[string]any{
+			"prompt_tokens":     287583,
+			"completion_tokens": 16000,
+		},
+	})
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(reqBytes)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", alice.Id)
+	c.Set("username", alice.Username)
+	c.Set("original_model", "deepseek-v4.1-flash")
+	c.Set(common.RequestIdKey, "req-large-1")
+
+	capSession := service.StartChatRecordCapture(c, types.RelayFormatOpenAI)
+	require.NotNil(t, capSession)
+	_, _ = c.Writer.Write(respBytes)
+	capSession.Finish(c, nil, nil)
+
+	var rec model.ChatRecord
+	require.NoError(t, db.First(&rec).Error)
+	assert.False(t, rec.Truncated)
+	assert.Contains(t, string(rec.EncryptedPayload), `"z":1`)
+	assert.Less(t, len(rec.EncryptedPayload), len(reqBytes)/10, "gzip compression should shrink repetitive large contexts")
+
+	pt, err := service.DecryptChatRecordPayload(vaultKeys.encPriv, &rec)
+	require.NoError(t, err)
+	var decrypted service.ChatRecordDecryptedPayload
+	require.NoError(t, common.Unmarshal(pt, &decrypted))
+	require.Len(t, decrypted.Messages, 100)
+	assert.Equal(t, fmt.Sprintf("turn-99:%s", largeSegment), decrypted.Messages[99].Content)
+	assert.Equal(t, largeResponse, decrypted.ResponseContent)
+	assert.Equal(t, largeReasoning, decrypted.ReasoningContent)
+}

@@ -55,10 +55,42 @@ export interface LoadedLocalVaultKey {
 
 interface EncryptedEnvelope {
   v: number
+  z?: number
   epk: string
   salt: string
   iv: string
   ct: string
+}
+
+async function gunzipBytes(compressed: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('Browser does not support gzip decompression')
+  }
+  const ds = new DecompressionStream('gzip')
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(compressed)
+      controller.close()
+    },
+  })
+  const reader = source.pipeThrough(ds).getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      break
+    }
+    chunks.push(value)
+    total += value.byteLength
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
 }
 
 function getSubtleCrypto(): SubtleCrypto {
@@ -507,8 +539,12 @@ export async function decryptChatRecordWireItem(
       toArrayBuffer(ctBytes)
     )
 
+    const plainBytes =
+      env.z === 1
+        ? await gunzipBytes(new Uint8Array(plainBuffer))
+        : new Uint8Array(plainBuffer)
     const payload = JSON.parse(
-      textDecoder.decode(plainBuffer)
+      textDecoder.decode(plainBytes)
     ) as Partial<ChatRecordDecryptedPayload>
     const messages = Array.isArray(payload.messages) ? payload.messages : []
     const responseContent = payload.response_content ?? ''

@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -16,6 +18,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"strings"
@@ -49,6 +52,7 @@ var (
 
 type ChatRecordEncryptedEnvelope struct {
 	Version int    `json:"v"`
+	Z       int    `json:"z,omitempty"`
 	EPK     string `json:"epk"`
 	Salt    string `json:"salt"`
 	IV      string `json:"iv"`
@@ -203,11 +207,25 @@ func EncryptChatRecordPayload(vault *model.ChatRecordVault, rec *model.ChatRecor
 		return "", err
 	}
 
+	plainToEncrypt := plaintext
+	compressedFlag := 0
+	if len(plaintext) >= 1024 {
+		var gzBuf bytes.Buffer
+		gzWriter, gzErr := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression)
+		if gzErr == nil {
+			if _, wErr := gzWriter.Write(plaintext); wErr == nil && gzWriter.Close() == nil && gzBuf.Len() < len(plaintext) {
+				plainToEncrypt = gzBuf.Bytes()
+				compressedFlag = 1
+			}
+		}
+	}
+
 	aad := BuildChatRecordAAD(rec.UserId, rec.ModelName, rec.RequestId, rec.CreatedAt, vault.Fingerprint)
-	ct := aead.Seal(nil, iv, plaintext, aad)
+	ct := aead.Seal(nil, iv, plainToEncrypt, aad)
 
 	env := ChatRecordEncryptedEnvelope{
 		Version: 1,
+		Z:       compressedFlag,
 		EPK:     base64.RawURLEncoding.EncodeToString(ephPriv.PublicKey().Bytes()),
 		Salt:    base64.RawURLEncoding.EncodeToString(salt),
 		IV:      base64.RawURLEncoding.EncodeToString(iv),
@@ -270,7 +288,19 @@ func DecryptChatRecordPayload(encPrivKey *ecdh.PrivateKey, rec *model.ChatRecord
 		return nil, err
 	}
 	aad := BuildChatRecordAAD(rec.UserId, rec.ModelName, rec.RequestId, rec.CreatedAt, rec.KeyFingerprint)
-	return aead.Open(nil, iv, ct, aad)
+	plain, err := aead.Open(nil, iv, ct, aad)
+	if err != nil {
+		return nil, err
+	}
+	if env.Z == 1 {
+		gzReader, gzErr := gzip.NewReader(bytes.NewReader(plain))
+		if gzErr != nil {
+			return nil, gzErr
+		}
+		defer gzReader.Close()
+		return io.ReadAll(gzReader)
+	}
+	return plain, nil
 }
 
 func ComputeChatVaultContextHash(canonicalPayload any) (string, error) {

@@ -139,6 +139,30 @@ it('decrypts Go-encrypted E2EE payloads and enforces GCM AAD and keygen/signing 
   )
   expect(decrypted.reasoning_content).toBe('Break down the definition simply.')
 
+  // Also decrypt a real Go-generated gzip-compressed ("z":1) E2EE payload.
+  const gzippedWire: ChatRecordWireItem = {
+    ...GO_VECTOR_WIRE_RECORD,
+    id: 99,
+    model_name: 'deepseek-v4.1-flash',
+    request_id: 'req-large-gz',
+    created_at: 1797179585,
+    encrypted_payload:
+      '{"v":1,"z":1,"epk":"BGZsF3fo0FRry-tmmCtgCbDjSOe6NoS8pu8B-aGyyEO14yV_meoewlj5Z3gLuE4AOflheX_EfjZYIhzLCsgIvXM","salt":"QizuocLSUDeAL3JckQfDkaP767NozMdqcQck6xskecs","iv":"YKZI4CGeZ-a8hnAR","ct":"o51pEYHmLmH4y8ntl7W_4QaQ5G0_zS02MK-HGeekYGQHjDf8_BTNEgN3M8oexBUTFI3d6ajK-zYi7iSFpH82NPOCiFoTWkfSWYZhiz6UieBW7eoaCbKGf9t7SAmG9OwLimCviM1o87Hzfr__BshymGJvhA7ntH-ggmml2IyadqJ3G_pbIKrTJbrbMjPtXt0GHQJjVFf5QknPGZpec_NBAeata6nsslcWk1f1NSheuNZRrojZU0E0K4N8jLDguevpRF3GtnojF72lxVBQizBVe64Ed6LrF_Te-vguknYPxj_yFk2mKBT0nsJeTPtxmmWp5yI4PQ"}',
+  }
+  const decryptedGz = await decryptChatRecordWireItem(
+    loaded.encryptPrivateKey,
+    gzippedWire
+  )
+  expect(decryptedGz.decryption_error).toBeUndefined()
+  expect(decryptedGz.messages).toHaveLength(1)
+  expect(decryptedGz.messages[0]?.content).toBe(
+    'func readSkill() string { return "ok" }\n'.repeat(80)
+  )
+  expect(decryptedGz.response_content).toBe(
+    'Full uncompressed response preserved.'
+  )
+  expect(decryptedGz.reasoning_content).toBe('Analyzed full large context.')
+
   // Tampering bound metadata (user_id) must fail AES-256-GCM AAD verification.
   const tampered = await decryptChatRecordWireItem(loaded.encryptPrivateKey, {
     ...GO_VECTOR_WIRE_RECORD,
