@@ -77,6 +77,7 @@ function ChannelCardComponent({
   const priorityCell = renderCell('priority')
   const weightCell = renderCell('weight')
   const balanceCell = renderCell('balance')
+  const profitCell = renderCell('profit')
   const responseCell = renderCell('response_time')
   const testCell = renderCell('test_time')
 
@@ -167,6 +168,12 @@ function ChannelCardComponent({
                   {testCell ?? <span className='text-muted-foreground'>-</span>}
                 </dd>
               </div>
+              {profitCell && (
+                <div className='col-span-3 flex items-start justify-between gap-2 pt-1'>
+                  <dt className={labelClass}>{t('Profit')}</dt>
+                  <dd className='min-w-0 text-sm tabular-nums'>{profitCell}</dd>
+                </div>
+              )}
             </dl>
           </div>
         </StatusBadgeTypeContext.Provider>

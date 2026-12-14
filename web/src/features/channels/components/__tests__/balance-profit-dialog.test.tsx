@@ -28,7 +28,7 @@ import { api } from '@/lib/api'
 
 import { aggregateChannelsByTag } from '../../lib'
 import type { Channel } from '../../types'
-import { BalanceCell } from '../channels-columns'
+import { ProfitCell } from '../channels-columns'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { BalanceQueryDialog } from '../dialogs/balance-query-dialog'
 
@@ -93,8 +93,8 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('BalanceCell and BalanceQueryDialog profit display', () => {
-  it('renders inline today and history profit in BalanceCell and opens dialog on click', async () => {
+describe('ProfitCell and BalanceQueryDialog profit display', () => {
+  it('renders today and history profit in ProfitCell and opens dialog on click', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -113,7 +113,7 @@ describe('BalanceCell and BalanceQueryDialog profit display', () => {
       const { open, setOpen } = useChannels()
       return (
         <>
-          <BalanceCell channel={ch} />
+          <ProfitCell channel={ch} />
           <BalanceQueryDialog
             open={open === 'balance-query'}
             onOpenChange={(v) => !v && setOpen(null)}
@@ -134,11 +134,10 @@ describe('BalanceCell and BalanceQueryDialog profit display', () => {
 
     expect(screen.getByText('+$8')).toBeInTheDocument()
     expect(screen.getByText('+$40')).toBeInTheDocument()
-    expect(screen.getByText('$60')).toBeInTheDocument()
 
     await userEvent
       .setup()
-      .click(screen.getByRole('button', { name: /Upstream/i }))
+      .click(screen.getByRole('button', { name: /Today/i }))
 
     expect(await screen.findByText('Balance & Profit')).toBeInTheDocument()
     expect(screen.getAllByText('Site Sold')).toHaveLength(2)
