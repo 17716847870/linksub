@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { RedemptionsDeleteDialog } from './redemptions-delete-dialog'
 import { RedemptionsMutateDrawer } from './redemptions-mutate-drawer'
 import { useRedemptions } from './redemptions-provider'
+import { RedemptionsRestockDialog } from './redemptions-restock-dialog'
 
 export function RedemptionsDialogs() {
   const { open, setOpen, currentRow } = useRedemptions()
@@ -32,6 +33,10 @@ export function RedemptionsDialogs() {
         currentRow={isUpdate ? currentRow || undefined : undefined}
       />
       <RedemptionsDeleteDialog />
+      <RedemptionsRestockDialog
+        open={open === 'restock'}
+        onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+      />
     </>
   )
 }

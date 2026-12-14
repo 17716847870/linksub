@@ -337,6 +337,24 @@ func SetApiRouter(router *gin.Engine) {
 			redemptionRoute.DELETE("/invalid", controller.DeleteInvalidRedemption)
 			redemptionRoute.DELETE("/:id", controller.DeleteRedemption)
 		}
+		cardShopRoute := apiRouter.Group("/card_shop")
+		cardShopRoute.Use(middleware.AdminAuth(), middleware.DisableCache())
+		{
+			cardShopRoute.GET("/", controller.ListCardShops)
+			cardShopRoute.POST("/", controller.CreateCardShop)
+			cardShopRoute.PUT("/:id", controller.UpdateCardShop)
+			cardShopRoute.DELETE("/:id", controller.DeleteCardShop)
+			cardShopRoute.GET("/:id/sync_config", controller.GetCardShopSyncConfig)
+			cardShopRoute.POST("/:id/rotate_sync_secret", controller.RotateCardShopSyncSecret)
+			cardShopRoute.GET("/:id/products", controller.ListCardShopProducts)
+			cardShopRoute.POST("/:id/restock", controller.RestockCardShop)
+		}
+		cardShopSyncRoute := apiRouter.Group("/card_shop_sync")
+		cardShopSyncRoute.Use(middleware.CORS(), middleware.CriticalRateLimit(), middleware.DisableCache())
+		{
+			cardShopSyncRoute.POST("/:id", controller.SyncCardShopSession)
+			cardShopSyncRoute.OPTIONS("/:id", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		}
 		topUpCampaignRoute := apiRouter.Group("/topup_campaign")
 		topUpCampaignRoute.Use(middleware.AdminAuth())
 		{

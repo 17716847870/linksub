@@ -361,6 +361,7 @@ func migrateDB() error {
 		&Option{},
 		&LoginEncryptionKey{},
 		&Redemption{},
+		&CardShop{},
 		&Ability{},
 		&Log{},
 		&Midjourney{},

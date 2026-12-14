@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Plus, Trash2 } from 'lucide-react'
+import { PackagePlus, Plus, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Trans, useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -67,6 +67,10 @@ export function RedemptionsPrimaryButtons() {
         >
           <Trash2 className='text-destructive h-4 w-4' />
           {t('Delete Invalid')}
+        </Button>
+        <Button size='sm' variant='outline' onClick={() => setOpen('restock')}>
+          <PackagePlus className='h-4 w-4' />
+          {t('Card Shop Restock')}
         </Button>
         <Button size='sm' onClick={() => setOpen('create')}>
           <Plus className='h-4 w-4' />

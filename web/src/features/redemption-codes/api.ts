@@ -25,6 +25,12 @@ import type {
   GetRedemptionsResponse,
   SearchRedemptionsParams,
   RedemptionFormData,
+  CardShopView,
+  CardShopSyncConfig,
+  CardShopProductsResponse,
+  SaveCardShopPayload,
+  CardShopRestockPayload,
+  CardShopRestockResponse,
 } from './types'
 
 // ============================================================================
@@ -103,5 +109,86 @@ export async function batchDeleteRedemptions(
   ids: number[]
 ): Promise<ApiResponse<number>> {
   const res = await api.post('/api/redemption/batch', { ids })
+  return res.data
+}
+
+// ============================================================================
+// Card Shop Restock API
+// ============================================================================
+
+export async function listCardShops(): Promise<ApiResponse<CardShopView[]>> {
+  const res = await api.get('/api/card_shop/', { disableDuplicate: true })
+  return res.data
+}
+
+export async function createCardShop(
+  payload: SaveCardShopPayload
+): Promise<ApiResponse<{ shop: CardShopView; sync_secret: string }>> {
+  const res = await api.post('/api/card_shop/', payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function updateCardShop(
+  id: number,
+  payload: SaveCardShopPayload
+): Promise<ApiResponse<CardShopView>> {
+  const res = await api.put(`/api/card_shop/${id}`, payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function deleteCardShop(id: number): Promise<ApiResponse> {
+  const res = await api.delete(`/api/card_shop/${id}`, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function getCardShopSyncConfig(
+  id: number
+): Promise<ApiResponse<CardShopSyncConfig>> {
+  const res = await api.get(`/api/card_shop/${id}/sync_config`, {
+    disableDuplicate: true,
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function rotateCardShopSyncSecret(
+  id: number
+): Promise<ApiResponse<{ shop_id: number; sync_secret: string }>> {
+  const res = await api.post(`/api/card_shop/${id}/rotate_sync_secret`, null, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function listCardShopProducts(
+  id: number
+): Promise<CardShopProductsResponse> {
+  const res = await api.get(`/api/card_shop/${id}/products`, {
+    disableDuplicate: true,
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function restockCardShop(
+  id: number,
+  payload: CardShopRestockPayload
+): Promise<CardShopRestockResponse> {
+  const res = await api.post(`/api/card_shop/${id}/restock`, payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
   return res.data
 }

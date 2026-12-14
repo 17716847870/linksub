@@ -80,7 +80,89 @@ export interface RedemptionFormData {
 }
 
 // ============================================================================
+// Card Shop Restock Types
+// ============================================================================
+
+export type CardShopType = 'yunmao' | 'liandong'
+
+export interface CardShopView {
+  id: number
+  name: string
+  type: CardShopType | string
+  base_url: string
+  has_token: boolean
+  has_cookie: boolean
+  token_preview: string
+  session_updated_time: number
+  created_time: number
+  updated_time: number
+}
+
+export interface CardShopSyncConfig {
+  shop_id: number
+  shop_name: string
+  shop_type: string
+  base_url: string
+  sync_secret: string
+}
+
+export interface CardShopProduct {
+  id: number
+  name: string
+  price: number
+  stock_count: number
+  sell_count: number
+  status: number
+  link?: string
+}
+
+export interface SaveCardShopPayload {
+  name: string
+  type?: CardShopType
+  base_url?: string
+  merchant_token?: string
+  cookie?: string
+  curl_command?: string
+}
+
+export interface CardShopRestockPayload {
+  goods_id: number
+  goods_name: string
+  quota: number
+  count: number
+}
+
+export interface CardShopRestockResponse {
+  success: boolean
+  message?: string
+  session_expired?: boolean
+  data?: {
+    name: string
+    count: number
+    quota: number
+    codes: string[]
+    upstream_message?: string
+    ambiguous?: boolean
+  }
+}
+
+export interface CardShopProductsResponse {
+  success: boolean
+  message?: string
+  session_expired?: boolean
+  data?: {
+    shop: CardShopView
+    products: CardShopProduct[]
+  }
+}
+
+// ============================================================================
 // Dialog Types
 // ============================================================================
 
-export type RedemptionsDialogType = 'create' | 'update' | 'delete' | 'view'
+export type RedemptionsDialogType =
+  | 'create'
+  | 'update'
+  | 'delete'
+  | 'view'
+  | 'restock'

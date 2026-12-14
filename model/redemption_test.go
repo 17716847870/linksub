@@ -1,13 +1,18 @@
 package model
 
 import (
+	"os"
 	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func TestSearchRedemptionsFiltersAndPaginates(t *testing.T) {
@@ -207,4 +212,94 @@ func TestRedeemConcurrentSingleSuccess(t *testing.T) {
 	var user User
 	require.NoError(t, DB.First(&user, "id = ?", userId).Error)
 	assert.Equal(t, 300, user.Quota, "quota must be credited exactly once")
+}
+
+func TestCardShopDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				if os.Getenv("TEST_MYSQL_DSN") == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+			case "postgres":
+				if os.Getenv("TEST_POSTGRES_DSN") == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+			}
+
+			db, err := gorm.Open(driver, &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: "card_shop_matrix_"},
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+
+			oldDB := DB
+			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			DB = db
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&CardShop{}, &Redemption{}))
+				DB = oldDB
+				common.SetDatabaseTypes(oldMainType, oldLogType)
+				initCol()
+				require.NoError(t, sqlDB.Close())
+			})
+
+			// Fresh AutoMigrate + second call to prove idempotency.
+			require.NoError(t, db.AutoMigrate(&CardShop{}, &Redemption{}))
+			require.NoError(t, db.AutoMigrate(&CardShop{}, &Redemption{}))
+
+			secret, err := GenerateCardShopSyncSecret()
+			require.NoError(t, err)
+			shop := &CardShop{
+				Name:    "云猫卡网",
+				Type:    CardShopTypeYunmao,
+				BaseURL: "https://catfk.com",
+			}
+			require.NoError(t, shop.SetSyncSecret(secret))
+			require.NoError(t, shop.SetCredentials("tok-1234567890", "merchant-token=tok-1234567890; https_waf_cookie=abc"))
+			shop.SessionUpdatedTime = common.GetTimestamp()
+			require.NoError(t, shop.Insert())
+
+			loaded, err := GetCardShopById(shop.Id)
+			require.NoError(t, err)
+			assert.Equal(t, "云猫卡网", loaded.Name)
+			assert.NotContains(t, loaded.MerchantTokenEnc, "tok-1234567890", "token must be encrypted at rest")
+			assert.NotContains(t, loaded.CookieEnc, "https_waf_cookie", "cookie must be encrypted at rest")
+			assert.True(t, loaded.VerifySyncSecret(secret))
+			assert.False(t, loaded.VerifySyncSecret("wrong-secret"))
+
+			gotTok, gotCookie, err := loaded.GetCredentials()
+			require.NoError(t, err)
+			assert.Equal(t, "tok-1234567890", gotTok)
+			assert.Equal(t, "merchant-token=tok-1234567890; https_waf_cookie=abc", gotCookie)
+
+			view := loaded.ToView()
+			assert.True(t, view.HasToken)
+			assert.True(t, view.HasCookie)
+			assert.Equal(t, "tok-...7890", view.TokenPreview)
+
+			// Verify rollback helper permanently removes redemptions across all dialects.
+			r1 := &Redemption{Name: "云猫卡网10元", Key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Quota: 500000, ExpiredTime: 0}
+			r2 := &Redemption{Name: "云猫卡网10元", Key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Quota: 500000, ExpiredTime: 0}
+			require.NoError(t, r1.Insert())
+			require.NoError(t, r2.Insert())
+			require.NoError(t, HardDeleteRedemptionsByIds([]int{r1.Id, r2.Id}))
+
+			var remaining int64
+			require.NoError(t, db.Unscoped().Model(&Redemption{}).Count(&remaining).Error)
+			assert.Zero(t, remaining)
+		})
+	}
 }
