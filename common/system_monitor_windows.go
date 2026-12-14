@@ -14,6 +14,14 @@ func GetDiskSpaceInfo() DiskSpaceInfo {
 	if cachePath == "" {
 		cachePath = os.TempDir()
 	}
+	return GetDiskSpaceInfoForPath(cachePath)
+}
+
+// GetDiskSpaceInfoForPath 获取指定路径所在磁盘的空间信息 (Windows)
+func GetDiskSpaceInfoForPath(targetPath string) DiskSpaceInfo {
+	if targetPath == "" {
+		targetPath = "."
+	}
 
 	info := DiskSpaceInfo{}
 
@@ -22,7 +30,7 @@ func GetDiskSpaceInfo() DiskSpaceInfo {
 
 	var freeBytesAvailable, totalBytes, totalFreeBytes uint64
 
-	pathPtr, err := syscall.UTF16PtrFromString(cachePath)
+	pathPtr, err := syscall.UTF16PtrFromString(targetPath)
 	if err != nil {
 		return info
 	}

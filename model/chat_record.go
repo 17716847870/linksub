@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -113,8 +115,13 @@ type ChatRecordTargetSummary struct {
 }
 
 type ChatRecordStats struct {
-	StoredTotal      int64 `json:"stored_total"`
-	EnabledUserCount int64 `json:"enabled_user_count"`
+	StoredTotal      int64   `json:"stored_total"`
+	EnabledUserCount int64   `json:"enabled_user_count"`
+	StoredBytes      int64   `json:"stored_bytes"`
+	DiskTotalBytes   uint64  `json:"disk_total_bytes"`
+	DiskUsedBytes    uint64  `json:"disk_used_bytes"`
+	DiskFreeBytes    uint64  `json:"disk_free_bytes"`
+	DiskUsedPercent  float64 `json:"disk_used_percent"`
 }
 
 var (
@@ -476,7 +483,77 @@ func GetChatRecordStats() (ChatRecordStats, error) {
 	if err := DB.Model(&ChatRecordTarget{}).Count(&stats.EnabledUserCount).Error; err != nil {
 		return stats, err
 	}
+	stats.StoredBytes = queryChatRecordsStoredBytes()
+
+	diskInfo := common.GetDiskSpaceInfoForPath(resolveChatRecordDiskPath())
+	if diskInfo.Total == 0 {
+		diskInfo = common.GetDiskSpaceInfo()
+	}
+	stats.DiskTotalBytes = diskInfo.Total
+	stats.DiskUsedBytes = diskInfo.Used
+	stats.DiskFreeBytes = diskInfo.Free
+	stats.DiskUsedPercent = diskInfo.UsedPercent
+
 	return stats, nil
+}
+
+// queryChatRecordsStoredBytes returns the total storage footprint of chat_records
+// using O(1) database catalog metadata on PostgreSQL and MySQL (zero table scan).
+func queryChatRecordsStoredBytes() int64 {
+	var size int64
+	switch {
+	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
+		if err := DB.Raw("SELECT COALESCE(pg_total_relation_size(to_regclass('chat_records')), 0)").Scan(&size).Error; err == nil && size >= 0 {
+			return size
+		}
+	case common.UsingMainDatabase(common.DatabaseTypeMySQL):
+		if err := DB.Raw(
+			"SELECT COALESCE(data_length + index_length, 0) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'chat_records'",
+		).Scan(&size).Error; err == nil && size >= 0 {
+			return size
+		}
+	default:
+		if err := DB.Raw("SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = 'chat_records'").Scan(&size).Error; err == nil && size >= 0 {
+			return size
+		}
+		if err := DB.Raw(
+			"SELECT COALESCE(SUM(LENGTH(CAST(encrypted_payload AS BLOB)) + LENGTH(CAST(request_messages AS BLOB)) + LENGTH(CAST(response_content AS BLOB)) + LENGTH(CAST(reasoning_content AS BLOB))), 0) FROM chat_records",
+		).Scan(&size).Error; err == nil && size >= 0 {
+			return size
+		}
+	}
+	return 0
+}
+
+func resolveChatRecordDiskPath() string {
+	switch {
+	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
+		var dataDir string
+		if err := DB.Raw("SHOW data_directory").Scan(&dataDir).Error; err == nil {
+			if dir := strings.TrimSpace(dataDir); dir != "" {
+				if _, statErr := os.Stat(dir); statErr == nil {
+					return dir
+				}
+			}
+		}
+	case common.UsingMainDatabase(common.DatabaseTypeMySQL):
+		var dataDir string
+		if err := DB.Raw("SELECT @@datadir").Scan(&dataDir).Error; err == nil {
+			if dir := strings.TrimSpace(dataDir); dir != "" {
+				if _, statErr := os.Stat(dir); statErr == nil {
+					return dir
+				}
+			}
+		}
+	default:
+		if sqlitePath := strings.TrimSpace(common.SQLitePath); sqlitePath != "" && sqlitePath != ":memory:" {
+			dir := filepath.Dir(sqlitePath)
+			if _, statErr := os.Stat(dir); statErr == nil {
+				return dir
+			}
+		}
+	}
+	return "."
 }
 
 func IsRecordNotFoundError(err error) bool {

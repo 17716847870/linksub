@@ -24,8 +24,10 @@ import type {
 } from '@tanstack/react-table'
 import {
   Brain,
+  Database,
   Download,
   Eye,
+  HardDrive,
   Lock,
   MessageSquareText,
   RefreshCw,
@@ -102,6 +104,26 @@ const SOURCE_LABELS: Record<string, string> = {
   all: 'All Sources',
   api: 'API',
   playground: 'Playground',
+}
+
+function formatStorageBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B'
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let value = bytes
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex++
+  }
+  let decimals = 2
+  if (unitIndex === 0) {
+    decimals = 0
+  } else if (value >= 100) {
+    decimals = 1
+  }
+  return `${value.toFixed(decimals)} ${units[unitIndex]}`
 }
 
 function isVaultLockedAxiosError(error: unknown): boolean {
@@ -658,6 +680,23 @@ export function ChatRecords() {
     )
   }
 
+  const diskTotalBytes = stats.disk_total_bytes ?? 0
+  const diskFreeBytes = stats.disk_free_bytes ?? 0
+  const storedBytes = stats.stored_bytes ?? 0
+  const diskUsedPercent = Math.min(
+    100,
+    Math.max(0, stats.disk_used_percent ?? 0)
+  )
+  let diskBarColor = 'bg-emerald-500'
+  let diskTextColor = 'text-foreground'
+  if (diskUsedPercent >= 90) {
+    diskBarColor = 'bg-destructive'
+    diskTextColor = 'text-destructive font-semibold'
+  } else if (diskUsedPercent >= 80) {
+    diskBarColor = 'bg-amber-500'
+    diskTextColor = 'text-amber-600 dark:text-amber-400 font-medium'
+  }
+
   return (
     <>
       <SectionPageLayout fixedContent>
@@ -711,87 +750,150 @@ export function ChatRecords() {
 
         <SectionPageLayout.Content>
           <div className='flex h-full min-h-0 flex-col gap-3'>
-            {/* Monitored Users & E2EE Summary Bar */}
-            <div className='bg-card flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3.5 py-2.5'>
-              <div className='flex min-w-0 flex-wrap items-center gap-2'>
-                <span className='text-muted-foreground text-xs font-medium'>
-                  {t('Recorded Users')}:
-                </span>
-                {targets.length === 0 ? (
-                  <span className='text-muted-foreground text-xs'>
-                    {t(
-                      'No users enabled yet. Click "Manage Recorded Users" to choose specific users.'
-                    )}
+            {/* Monitored Users, Storage Usage & E2EE Summary Bar */}
+            <div className='bg-card flex flex-col gap-2 rounded-lg border px-3.5 py-2.5'>
+              <div className='flex flex-wrap items-center justify-between gap-2.5'>
+                <div className='flex min-w-0 flex-wrap items-center gap-2'>
+                  <span className='text-muted-foreground text-xs font-medium'>
+                    {t('Recorded Users')}:
                   </span>
-                ) : (
-                  targets.map((target) => {
-                    const isActive = selectedUserId === target.user_id
-                    return (
-                      <div
-                        key={target.user_id}
-                        className={cn(
-                          'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors',
-                          isActive
-                            ? 'border-primary bg-primary/12 text-primary font-medium'
-                            : 'bg-muted/40 hover:bg-muted/70'
-                        )}
-                      >
-                        <button
-                          type='button'
-                          onClick={() => {
-                            setSelectedUserId(isActive ? 0 : target.user_id)
-                            setPagination((prev) => ({
-                              ...prev,
-                              pageIndex: 0,
-                            }))
-                            setRowSelection({})
-                          }}
-                          className='inline-flex items-center gap-1'
-                        >
-                          <span>{target.username || `#${target.user_id}`}</span>
-                          <span className='text-muted-foreground tabular-nums'>
-                            ({formatNumber(target.record_count, locale)})
-                          </span>
-                        </button>
-                        <button
-                          type='button'
-                          aria-label={t(
-                            'Disable chat recording for {{username}}',
-                            {
-                              username: target.username || `#${target.user_id}`,
-                            }
+                  {targets.length === 0 ? (
+                    <span className='text-muted-foreground text-xs'>
+                      {t(
+                        'No users enabled yet. Click "Manage Recorded Users" to choose specific users.'
+                      )}
+                    </span>
+                  ) : (
+                    targets.map((target) => {
+                      const isActive = selectedUserId === target.user_id
+                      return (
+                        <div
+                          key={target.user_id}
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors',
+                            isActive
+                              ? 'border-primary bg-primary/12 text-primary font-medium'
+                              : 'bg-muted/40 hover:bg-muted/70'
                           )}
-                          onClick={() => {
-                            void handleDisableTarget(
-                              target.user_id,
-                              target.username || `#${target.user_id}`
-                            )
-                          }}
-                          className='text-muted-foreground hover:text-destructive ml-0.5 rounded-full p-0.5 transition-colors'
                         >
-                          <X className='size-3' aria-hidden='true' />
-                        </button>
-                      </div>
-                    )
-                  })
-                )}
+                          <button
+                            type='button'
+                            onClick={() => {
+                              setSelectedUserId(isActive ? 0 : target.user_id)
+                              setPagination((prev) => ({
+                                ...prev,
+                                pageIndex: 0,
+                              }))
+                              setRowSelection({})
+                            }}
+                            className='inline-flex items-center gap-1'
+                          >
+                            <span>
+                              {target.username || `#${target.user_id}`}
+                            </span>
+                            <span className='text-muted-foreground tabular-nums'>
+                              ({formatNumber(target.record_count, locale)})
+                            </span>
+                          </button>
+                          <button
+                            type='button'
+                            aria-label={t(
+                              'Disable chat recording for {{username}}',
+                              {
+                                username:
+                                  target.username || `#${target.user_id}`,
+                              }
+                            )}
+                            onClick={() => {
+                              void handleDisableTarget(
+                                target.user_id,
+                                target.username || `#${target.user_id}`
+                              )
+                            }}
+                            className='text-muted-foreground hover:text-destructive ml-0.5 rounded-full p-0.5 transition-colors'
+                          >
+                            <X className='size-3' aria-hidden='true' />
+                          </button>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+
+                <div className='flex shrink-0 items-center gap-3 text-xs'>
+                  {vaultKey && (
+                    <span className='inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400'>
+                      <ShieldCheck className='size-3.5' aria-hidden='true' />
+                      <span>{t('E2EE Active')}</span>
+                      <code className='text-muted-foreground font-mono text-[11px]'>
+                        {formatShortFingerprint(vaultKey.fingerprint)}
+                      </code>
+                    </span>
+                  )}
+                  <span className='text-muted-foreground tabular-nums'>
+                    {t('Stored on server: {{count}}', {
+                      count: formatNumber(stats.stored_total, locale),
+                    })}
+                  </span>
+                </div>
               </div>
 
-              <div className='flex shrink-0 items-center gap-3 text-xs'>
-                {vaultKey && (
-                  <span className='inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400'>
-                    <ShieldCheck className='size-3.5' aria-hidden='true' />
-                    <span>{t('E2EE Active')}</span>
-                    <code className='text-muted-foreground font-mono text-[11px]'>
-                      {formatShortFingerprint(vaultKey.fingerprint)}
-                    </code>
+              <div className='border-border/60 flex flex-wrap items-center justify-between gap-3 border-t pt-2 text-xs'>
+                <div className='flex flex-wrap items-center gap-4'>
+                  <span className='inline-flex items-center gap-1.5 tabular-nums'>
+                    <Database
+                      className='text-muted-foreground size-3.5 shrink-0'
+                      aria-hidden='true'
+                    />
+                    <span className='text-muted-foreground'>
+                      {t('Chat records storage')}:
+                    </span>
+                    <span className='font-medium'>
+                      {formatStorageBytes(storedBytes)}
+                    </span>
                   </span>
+
+                  {diskTotalBytes > 0 && (
+                    <span className='inline-flex items-center gap-1.5 tabular-nums'>
+                      <HardDrive
+                        className='text-muted-foreground size-3.5 shrink-0'
+                        aria-hidden='true'
+                      />
+                      <span className='text-muted-foreground'>
+                        {t('Server disk free')}:
+                      </span>
+                      <span className={diskTextColor}>
+                        {formatStorageBytes(diskFreeBytes)}
+                      </span>
+                      <span className='text-muted-foreground'>
+                        / {formatStorageBytes(diskTotalBytes)} (
+                        {t('{{percent}}% used', {
+                          percent: diskUsedPercent.toFixed(1),
+                        })}
+                        )
+                      </span>
+                    </span>
+                  )}
+                </div>
+
+                {diskTotalBytes > 0 && (
+                  <div
+                    className='bg-muted h-1.5 w-32 shrink-0 overflow-hidden rounded-full'
+                    role='progressbar'
+                    aria-label={t('Server disk usage')}
+                    aria-valuenow={Math.round(diskUsedPercent)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className={cn(
+                        'h-full rounded-full transition-all',
+                        diskBarColor
+                      )}
+                      style={{ width: `${diskUsedPercent}%` }}
+                    />
+                  </div>
                 )}
-                <span className='text-muted-foreground tabular-nums'>
-                  {t('Stored on server: {{count}}', {
-                    count: formatNumber(stats.stored_total, locale),
-                  })}
-                </span>
               </div>
             </div>
 

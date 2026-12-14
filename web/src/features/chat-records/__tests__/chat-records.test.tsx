@@ -225,6 +225,11 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
             stats: {
               stored_total: records.length,
               enabled_user_count: 1,
+              stored_bytes: 2_684_354_560,
+              disk_total_bytes: 107_374_182_400,
+              disk_used_bytes: 42_949_672_960,
+              disk_free_bytes: 64_424_509_440,
+              disk_used_percent: 40,
             },
           },
         },
@@ -251,6 +256,11 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
             stats: {
               stored_total: records.length,
               enabled_user_count: 1,
+              stored_bytes: 2_684_354_560,
+              disk_total_bytes: 107_374_182_400,
+              disk_used_bytes: 42_949_672_960,
+              disk_free_bytes: 64_424_509_440,
+              disk_used_percent: 40,
             },
           },
         },
@@ -360,6 +370,8 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
   )
   const previewBtn = await screen.findByText('Explain how caching works')
   expect(previewBtn).toBeVisible()
+  expect(await screen.findByText('2.50 GB')).toBeVisible()
+  expect(screen.getByText('60.00 GB')).toBeVisible()
 
   await userEvent.click(previewBtn)
   expect(await screen.findByText('Conversation Detail #42')).toBeVisible()

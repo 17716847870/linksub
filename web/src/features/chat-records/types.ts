@@ -102,6 +102,11 @@ export interface ChatRecordDecryptedItem {
 export interface ChatRecordStats {
   stored_total: number
   enabled_user_count: number
+  stored_bytes?: number
+  disk_total_bytes?: number
+  disk_used_bytes?: number
+  disk_free_bytes?: number
+  disk_used_percent?: number
 }
 
 export interface ChatRecordTargetSummary {
