@@ -348,6 +348,8 @@ func SetApiRouter(router *gin.Engine) {
 			cardShopRoute.POST("/:id/rotate_sync_secret", controller.RotateCardShopSyncSecret)
 			cardShopRoute.GET("/:id/products", controller.ListCardShopProducts)
 			cardShopRoute.POST("/:id/restock", controller.RestockCardShop)
+			cardShopRoute.POST("/:id/prepare_restock", controller.PrepareCardShopRestock)
+			cardShopRoute.POST("/:id/finalize_restock", controller.FinalizeCardShopRestock)
 		}
 		cardShopSyncRoute := apiRouter.Group("/card_shop_sync")
 		cardShopSyncRoute.Use(middleware.CORS(), middleware.CriticalRateLimit(), middleware.DisableCache())

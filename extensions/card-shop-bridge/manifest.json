@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "New API 卡网本地补货助手",
+  "version": "1.0.0",
+  "description": "通过本机浏览器网络与当前登录态连接链动小铺（wzyp.cn）和云猫（catfk.com），配合 New API 后台实现一键查库存与卡密补货。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "New API 卡网本地补货助手",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "permissions": [
+    "cookies"
+  ],
+  "host_permissions": [
+    "https://wzyp.cn/*",
+    "https://catfk.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://linksub.fun/*",
+        "https://*.linksub.fun/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "bridge.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

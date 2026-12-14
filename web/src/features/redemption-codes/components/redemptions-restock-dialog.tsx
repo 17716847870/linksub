@@ -19,13 +19,21 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   Loader2,
   PackagePlus,
   RefreshCw,
   Settings2,
   Store,
 } from 'lucide-react'
-import { type FormEvent, useCallback, useEffect, useId, useState } from 'react'
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -53,8 +61,22 @@ import { getEditableQuotaStep, parseQuotaFromDollars } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
 
-import { listCardShopProducts, listCardShops, restockCardShop } from '../api'
-import { buildRestockRedemptionName } from '../lib'
+import {
+  finalizeCardShopRestock,
+  listCardShopProducts,
+  listCardShops,
+  prepareCardShopRestock,
+  restockCardShop,
+} from '../api'
+import {
+  bridgeAddCardShopCards,
+  bridgeListCardShopProducts,
+  buildRestockRedemptionName,
+  CARD_SHOP_BRIDGE_CHANNEL,
+  type CardShopBridgeStatus,
+  isHostSupportedByBridge,
+  pingCardShopBridge,
+} from '../lib'
 import type { CardShopProduct, CardShopView } from '../types'
 import { CardShopSetupPanel } from './card-shop-setup-panel'
 import { useRedemptions } from './redemptions-provider'
@@ -64,7 +86,7 @@ type RedemptionsRestockDialogProps = {
   onOpenChange: (open: boolean) => void
 }
 
-const COUNT_PRESETS = [1, 5, 10, 20, 50] as const
+const COUNT_PRESETS = [1, 5, 10, 20, 50, 100] as const
 
 function getStockBadgeVariant(stock: number): 'success' | 'warning' | 'danger' {
   if (stock <= 0) return 'danger'
@@ -87,9 +109,19 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
   const [isLoadingProducts, setIsLoadingProducts] = useState(false)
   const [productsError, setProductsError] = useState<string | null>(null)
   const [sessionExpired, setSessionExpired] = useState(false)
+  const [bridgeStatus, setBridgeStatus] = useState<CardShopBridgeStatus>({
+    available: false,
+    version: '',
+    supportedHosts: [],
+  })
+  const [bridgeChecked, setBridgeChecked] = useState(false)
+  const [activeTransport, setActiveTransport] = useState<
+    'extension' | 'server' | null
+  >(null)
 
   const [amountInput, setAmountInput] = useState('10')
   const [countInput, setCountInput] = useState('10')
+  const lastAutoFilledProductKeyRef = useRef<string | null>(null)
   const [isRestocking, setIsRestocking] = useState(false)
   const [lastResult, setLastResult] = useState<{
     kind: 'success' | 'ambiguous'
@@ -102,27 +134,67 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
     shops.find((s) => s.id === selectedShopId) ?? shops[0] ?? null
   const selectedProduct = products.find((p) => p.id === selectedGoodsId) ?? null
 
+  const applyLoadedProducts = useCallback((nextProducts: CardShopProduct[]) => {
+    setProducts(nextProducts)
+    setSelectedGoodsId((prev) => {
+      if (prev && nextProducts.some((p) => p.id === prev)) {
+        return prev
+      }
+      return nextProducts[0]?.id ?? null
+    })
+  }, [])
+
   const loadProducts = useCallback(
-    async (shopId: number) => {
+    async (shop: CardShopView, statusOverride?: CardShopBridgeStatus) => {
+      const currentBridge = statusOverride ?? bridgeStatus
+      const canUseBridge =
+        currentBridge.available &&
+        isHostSupportedByBridge(shop.base_url, currentBridge.supportedHosts)
+
       setIsLoadingProducts(true)
       setProductsError(null)
       setSessionExpired(false)
       try {
-        const res = await listCardShopProducts(shopId)
+        if (canUseBridge) {
+          const extRes = await bridgeListCardShopProducts(shop.base_url)
+          if (extRes.ok && Array.isArray(extRes.products)) {
+            setActiveTransport('extension')
+            applyLoadedProducts(extRes.products)
+            return
+          }
+          // If the local browser is not logged in yet, fall back to server session when available.
+          if (extRes.notLoggedIn && (shop.has_token || shop.has_cookie)) {
+            const serverRes = await listCardShopProducts(shop.id)
+            if (serverRes.success && serverRes.data) {
+              setActiveTransport('server')
+              applyLoadedProducts(serverRes.data.products || [])
+              return
+            }
+          }
+          setActiveTransport('extension')
+          setProducts([])
+          setProductsError(extRes.message || t('Failed to fetch products'))
+          setSessionExpired(Boolean(extRes.sessionExpired))
+          return
+        }
+
+        setActiveTransport('server')
+        if (!shop.has_token && !shop.has_cookie) {
+          setProducts([])
+          setSelectedGoodsId(null)
+          setProductsError(t('Card shop login session is not configured'))
+          setSessionExpired(true)
+          return
+        }
+
+        const res = await listCardShopProducts(shop.id)
         if (!res.success || !res.data) {
           setProducts([])
           setProductsError(res.message || t('Failed to fetch products'))
           setSessionExpired(Boolean(res.session_expired))
           return
         }
-        const nextProducts = res.data.products || []
-        setProducts(nextProducts)
-        setSelectedGoodsId((prev) => {
-          if (prev && nextProducts.some((p) => p.id === prev)) {
-            return prev
-          }
-          return nextProducts[0]?.id ?? null
-        })
+        applyLoadedProducts(res.data.products || [])
       } catch (error: unknown) {
         setProducts([])
         setProductsError(
@@ -132,7 +204,7 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
         setIsLoadingProducts(false)
       }
     },
-    [t]
+    [applyLoadedProducts, bridgeStatus, t]
   )
 
   const loadShops = useCallback(
@@ -176,29 +248,73 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
     if (!props.open) {
       setLastResult(null)
       setProductsError(null)
+      setBridgeChecked(false)
+      lastAutoFilledProductKeyRef.current = null
       return
     }
+    let cancelled = false
+    void pingCardShopBridge().then((status) => {
+      if (cancelled) return
+      setBridgeStatus(status)
+      setBridgeChecked(true)
+    })
+
+    const handleBridgeReady = (event: MessageEvent) => {
+      if (event.source !== window) return
+      if (event.origin !== window.location.origin) return
+      const data = event.data as Record<string, unknown> | null
+      if (
+        !data ||
+        data.channel !== CARD_SHOP_BRIDGE_CHANNEL ||
+        data.direction !== 'ext-to-page' ||
+        data.type !== 'READY'
+      ) {
+        return
+      }
+      setBridgeStatus({
+        available: true,
+        version: typeof data.version === 'string' ? data.version : '1.0.0',
+        supportedHosts: Array.isArray(data.supportedHosts)
+          ? (data.supportedHosts as string[])
+          : [],
+      })
+      setBridgeChecked(true)
+    }
+
+    window.addEventListener('message', handleBridgeReady)
     void loadShops()
+
+    return () => {
+      cancelled = true
+      window.removeEventListener('message', handleBridgeReady)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.open])
 
   useEffect(() => {
-    if (!props.open || activeTab !== 'restock') return
+    if (!props.open || activeTab !== 'restock' || !bridgeChecked) return
     if (!selectedShop) return
-    if (!selectedShop.has_token && !selectedShop.has_cookie) {
-      setProducts([])
-      setSelectedGoodsId(null)
-      setProductsError(t('Card shop login session is not configured'))
-      setSessionExpired(true)
-      return
-    }
-    void loadProducts(selectedShop.id)
-  }, [props.open, activeTab, selectedShop, loadProducts, t])
+    void loadProducts(selectedShop)
+  }, [props.open, activeTab, bridgeChecked, selectedShop, loadProducts])
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
   const quotaStep = getEditableQuotaStep()
+
+  useEffect(() => {
+    if (!selectedShop || !selectedProduct) return
+    const key = `${selectedShop.id}:${selectedProduct.id}`
+    if (lastAutoFilledProductKeyRef.current === key) return
+    lastAutoFilledProductKeyRef.current = key
+    if (
+      !tokensOnly &&
+      Number.isFinite(selectedProduct.price) &&
+      selectedProduct.price > 0
+    ) {
+      setAmountInput(String(selectedProduct.price))
+    }
+  }, [selectedShop, selectedProduct, tokensOnly])
 
   const parsedAmount = Number.parseFloat(amountInput)
   const parsedCount = Number.parseInt(countInput, 10)
@@ -234,6 +350,88 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
     setIsRestocking(true)
     setLastResult(null)
     try {
+      const useExtension =
+        activeTransport === 'extension' &&
+        bridgeStatus.available &&
+        isHostSupportedByBridge(
+          selectedShop.base_url,
+          bridgeStatus.supportedHosts
+        )
+
+      if (useExtension) {
+        const prep = await prepareCardShopRestock(selectedShop.id, {
+          goods_id: selectedProduct.id,
+          goods_name: selectedProduct.name,
+          quota: computedQuota,
+          count: parsedCount,
+        })
+        if (!prep.success || !prep.data) {
+          handleServerError(prep, t('Failed to restock card shop'))
+          return
+        }
+
+        const pushRes = await bridgeAddCardShopCards(
+          selectedShop.base_url,
+          selectedProduct.id,
+          prep.data.codes
+        )
+
+        if (pushRes.ok) {
+          void finalizeCardShopRestock(selectedShop.id, {
+            batch_token: prep.data.batch_token,
+            status: 'succeeded',
+            upstream_message: pushRes.message,
+          }).catch(() => {})
+          const msg =
+            pushRes.message ||
+            t('Successfully restocked {{count}} code(s)', {
+              count: prep.data.count,
+            })
+          toast.success(msg)
+          setLastResult({
+            kind: 'success',
+            message: msg,
+            name: prep.data.name,
+            codes: prep.data.codes,
+          })
+          triggerRefresh()
+          void loadProducts(selectedShop)
+          return
+        }
+
+        if (pushRes.ambiguous) {
+          void finalizeCardShopRestock(selectedShop.id, {
+            batch_token: prep.data.batch_token,
+            status: 'ambiguous',
+          }).catch(() => {})
+          setLastResult({
+            kind: 'ambiguous',
+            message:
+              pushRes.message ||
+              t(
+                'Network error occurred while pushing cards. Generated codes have been kept below so none are lost.'
+              ),
+            name: prep.data.name,
+            codes: prep.data.codes,
+          })
+          triggerRefresh()
+          return
+        }
+
+        await finalizeCardShopRestock(selectedShop.id, {
+          batch_token: prep.data.batch_token,
+          status: 'rollback',
+        }).catch(() => {})
+        if (pushRes.sessionExpired) {
+          setSessionExpired(true)
+          setProductsError(
+            pushRes.message || t('Card shop login session expired')
+          )
+        }
+        toast.error(pushRes.message || t('Failed to restock card shop'))
+        return
+      }
+
       const res = await restockCardShop(selectedShop.id, {
         goods_id: selectedProduct.id,
         goods_name: selectedProduct.name,
@@ -255,7 +453,7 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
           codes: res.data.codes,
         })
         triggerRefresh()
-        void loadProducts(selectedShop.id)
+        void loadProducts(selectedShop)
         return
       }
 
@@ -307,14 +505,34 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
           </AlertTitle>
           <AlertDescription className='mt-1 flex flex-wrap items-center justify-between gap-2'>
             <span>{productsError}</span>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              onClick={() => setActiveTab('setup')}
-            >
-              {t('Go to Sync Login')}
-            </Button>
+            <div className='flex flex-wrap items-center gap-1.5'>
+              {activeTransport === 'extension' && selectedShop ? (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  onClick={() =>
+                    window.open(
+                      `${selectedShop.base_url.replace(/\/+$/, '')}/merchant`,
+                      '_blank',
+                      'noopener,noreferrer'
+                    )
+                  }
+                >
+                  <ExternalLink className='h-3.5 w-3.5' />
+                  {t('Open Card Shop Login')}
+                </Button>
+              ) : (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  onClick={() => setActiveTab('setup')}
+                >
+                  {t('Go to Sync Login')}
+                </Button>
+              )}
+            </div>
           </AlertDescription>
         </Alert>
       )
@@ -457,7 +675,16 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
             size='sm'
             disabled={!selectedShop || isLoadingProducts}
             onClick={() => {
-              if (selectedShop) void loadProducts(selectedShop.id)
+              if (!selectedShop) return
+              void (async () => {
+                const freshStatus = bridgeStatus.available
+                  ? bridgeStatus
+                  : await pingCardShopBridge()
+                if (freshStatus.available && !bridgeStatus.available) {
+                  setBridgeStatus(freshStatus)
+                }
+                await loadProducts(selectedShop, freshStatus)
+              })()
             }}
           >
             <RefreshCw
@@ -473,14 +700,24 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
             onClick={() => setActiveTab('setup')}
           >
             <Settings2 className='h-3.5 w-3.5' />
-            {t('Sync Login')}
+            {t('Shop Setup')}
           </Button>
         </div>
 
         {/* Step 2: Live Product & Stock Picker */}
         <div className='space-y-2'>
           <div className='flex items-center justify-between gap-2'>
-            <Label>{t('Select Product & Current Stock')}</Label>
+            <div className='flex items-center gap-2'>
+              <Label>{t('Select Product & Current Stock')}</Label>
+              {activeTransport === 'extension' && (
+                <StatusBadge
+                  label={t('Local Extension')}
+                  variant='success'
+                  size='sm'
+                  copyable={false}
+                />
+              )}
+            </div>
             {products.length > 0 && (
               <span className='text-muted-foreground text-xs'>
                 {t('{{count}} products', { count: products.length })}
@@ -491,8 +728,8 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
         </div>
 
         {/* Step 3: Amount & Count */}
-        <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
-          <div className='space-y-1.5'>
+        <div className='grid grid-cols-1 gap-3 sm:grid-cols-12'>
+          <div className='space-y-1.5 sm:col-span-5'>
             <Label htmlFor={`${idPrefix}-amount`}>
               {t('Quota ({{currency}})', { currency: currencyLabel })}
             </Label>
@@ -516,7 +753,7 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
             />
           </div>
 
-          <div className='space-y-1.5'>
+          <div className='space-y-1.5 sm:col-span-7'>
             <Label htmlFor={`${idPrefix}-count`}>{t('Restock Count')}</Label>
             <div className='flex items-center gap-1.5'>
               <Input
@@ -530,7 +767,7 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
                 value={countInput}
                 onChange={(e) => setCountInput(e.target.value)}
                 required
-                className='w-24 tabular-nums'
+                className='w-20 tabular-nums'
               />
               <div className='flex flex-wrap gap-1'>
                 {COUNT_PRESETS.map((preset) => (
@@ -665,7 +902,7 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
           </TabsTrigger>
           <TabsTrigger value='setup'>
             <Settings2 className='h-4 w-4' />
-            {t('Shop & Login Setup')}
+            {t('Shop Setup')}
           </TabsTrigger>
         </TabsList>
 
@@ -677,6 +914,12 @@ export function RedemptionsRestockDialog(props: RedemptionsRestockDialogProps) {
           <CardShopSetupPanel
             shops={shops}
             selectedShopId={selectedShopId}
+            bridgeStatus={bridgeStatus}
+            onRecheckBridge={async () => {
+              const fresh = await pingCardShopBridge()
+              setBridgeStatus(fresh)
+              return fresh
+            }}
             onSelectShop={setSelectedShopId}
             onShopsChanged={loadShops}
             onConnectionVerified={(shopId) => {

@@ -404,3 +404,130 @@ func TestCardShopLiandongDefaultsAndRestock(t *testing.T) {
 	assert.Equal(t, "链动卡网10刀", restockResp.Data.Name)
 	assert.Len(t, restockResp.Data.Codes, 2)
 }
+
+func TestCardShopPrepareAndFinalizeBrowserExtensionRestock(t *testing.T) {
+	setupCardShopTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	shop := &model.CardShop{
+		Name:    "链动卡网",
+		Type:    model.CardShopTypeLiandong,
+		BaseURL: "https://wzyp.cn",
+	}
+	require.NoError(t, shop.Insert())
+
+	// 1. Prepare restock works WITHOUT any server-stored card shop credentials.
+	prepRec := httptest.NewRecorder()
+	prepCtx, _ := gin.CreateTestContext(prepRec)
+	prepCtx.Set("id", 7)
+	prepCtx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(shop.Id)}}
+	prepCtx.Request = httptest.NewRequest(http.MethodPost, "/api/card_shop/prepare_restock", strings.NewReader(`{
+		"goods_id": 909020,
+		"goods_name": "10刀",
+		"quota": 5000000,
+		"count": 2
+	}`))
+	PrepareCardShopRestock(prepCtx)
+	require.Equal(t, http.StatusOK, prepRec.Code)
+
+	var prepResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Name       string   `json:"name"`
+			Count      int      `json:"count"`
+			Codes      []string `json:"codes"`
+			BatchToken string   `json:"batch_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(prepRec.Body.Bytes(), &prepResp))
+	require.True(t, prepResp.Success)
+	assert.Equal(t, "链动卡网10刀", prepResp.Data.Name)
+	assert.Len(t, prepResp.Data.Codes, 2)
+	require.NotEmpty(t, prepResp.Data.BatchToken)
+
+	// 2. Different admin cannot finalize/rollback another admin's batch token.
+	wrongAdminRec := httptest.NewRecorder()
+	wrongAdminCtx, _ := gin.CreateTestContext(wrongAdminRec)
+	wrongAdminCtx.Set("id", 99)
+	wrongAdminCtx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(shop.Id)}}
+	wrongBody, err := common.Marshal(map[string]any{
+		"batch_token": prepResp.Data.BatchToken,
+		"status":      "rollback",
+	})
+	require.NoError(t, err)
+	wrongAdminCtx.Request = httptest.NewRequest(http.MethodPost, "/api/card_shop/finalize_restock", bytes.NewReader(wrongBody))
+	FinalizeCardShopRestock(wrongAdminCtx)
+	var wrongResp struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(wrongAdminRec.Body.Bytes(), &wrongResp))
+	assert.False(t, wrongResp.Success)
+
+	// 3. Mark one code as already used, then rollback: only the unused code is deleted.
+	require.NoError(t, model.DB.Model(&model.Redemption{}).Where("key = ?", prepResp.Data.Codes[0]).Update("status", common.RedemptionCodeStatusUsed).Error)
+
+	rollbackRec := httptest.NewRecorder()
+	rollbackCtx, _ := gin.CreateTestContext(rollbackRec)
+	rollbackCtx.Set("id", 7)
+	rollbackCtx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(shop.Id)}}
+	rollbackBody, err := common.Marshal(map[string]any{
+		"batch_token": prepResp.Data.BatchToken,
+		"status":      "rollback",
+	})
+	require.NoError(t, err)
+	rollbackCtx.Request = httptest.NewRequest(http.MethodPost, "/api/card_shop/finalize_restock", bytes.NewReader(rollbackBody))
+	FinalizeCardShopRestock(rollbackCtx)
+
+	var rollbackResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			RolledBack int `json:"rolled_back"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rollbackRec.Body.Bytes(), &rollbackResp))
+	require.True(t, rollbackResp.Success)
+	assert.Equal(t, 1, rollbackResp.Data.RolledBack)
+
+	var remaining int64
+	require.NoError(t, model.DB.Model(&model.Redemption{}).Count(&remaining).Error)
+	assert.Equal(t, int64(1), remaining, "used redemption must never be rolled back")
+
+	// 4. Second batch finalized as succeeded keeps all generated codes.
+	prepRec2 := httptest.NewRecorder()
+	prepCtx2, _ := gin.CreateTestContext(prepRec2)
+	prepCtx2.Set("id", 7)
+	prepCtx2.Params = gin.Params{{Key: "id", Value: strconv.Itoa(shop.Id)}}
+	prepCtx2.Request = httptest.NewRequest(http.MethodPost, "/api/card_shop/prepare_restock", strings.NewReader(`{
+		"goods_id": 909020,
+		"goods_name": "20刀",
+		"quota": 10000000,
+		"count": 2
+	}`))
+	PrepareCardShopRestock(prepCtx2)
+	var prepResp2 struct {
+		Success bool `json:"success"`
+		Data    struct {
+			BatchToken string `json:"batch_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(prepRec2.Body.Bytes(), &prepResp2))
+	require.True(t, prepResp2.Success)
+
+	okRec := httptest.NewRecorder()
+	okCtx, _ := gin.CreateTestContext(okRec)
+	okCtx.Set("id", 7)
+	okCtx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(shop.Id)}}
+	okBody, err := common.Marshal(map[string]any{
+		"batch_token":      prepResp2.Data.BatchToken,
+		"status":           "succeeded",
+		"upstream_message": "共 2 张卡密，成功添加 2 张卡密！",
+	})
+	require.NoError(t, err)
+	okCtx.Request = httptest.NewRequest(http.MethodPost, "/api/card_shop/finalize_restock", bytes.NewReader(okBody))
+	FinalizeCardShopRestock(okCtx)
+	var okResp struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(okRec.Body.Bytes(), &okResp))
+	assert.True(t, okResp.Success)
+}

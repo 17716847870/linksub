@@ -31,6 +31,8 @@ import type {
   SaveCardShopPayload,
   CardShopRestockPayload,
   CardShopRestockResponse,
+  CardShopPrepareRestockResponse,
+  CardShopFinalizeRestockPayload,
 } from './types'
 
 // ============================================================================
@@ -187,6 +189,28 @@ export async function restockCardShop(
   payload: CardShopRestockPayload
 ): Promise<CardShopRestockResponse> {
   const res = await api.post(`/api/card_shop/${id}/restock`, payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function prepareCardShopRestock(
+  id: number,
+  payload: CardShopRestockPayload
+): Promise<CardShopPrepareRestockResponse> {
+  const res = await api.post(`/api/card_shop/${id}/prepare_restock`, payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function finalizeCardShopRestock(
+  id: number,
+  payload: CardShopFinalizeRestockPayload
+): Promise<ApiResponse<{ status: string; rolled_back?: number }>> {
+  const res = await api.post(`/api/card_shop/${id}/finalize_restock`, payload, {
     skipBusinessError: true,
     skipErrorHandler: true,
   })

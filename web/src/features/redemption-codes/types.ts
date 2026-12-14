@@ -146,6 +146,24 @@ export interface CardShopRestockResponse {
   }
 }
 
+export interface CardShopPrepareRestockResponse {
+  success: boolean
+  message?: string
+  data?: {
+    name: string
+    count: number
+    quota: number
+    codes: string[]
+    batch_token: string
+  }
+}
+
+export interface CardShopFinalizeRestockPayload {
+  batch_token: string
+  status: 'succeeded' | 'rollback' | 'ambiguous'
+  upstream_message?: string
+}
+
 export interface CardShopProductsResponse {
   success: boolean
   message?: string

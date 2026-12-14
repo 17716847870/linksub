@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	maxCardShopNameRunes      = 32
-	maxCardShopTokenBytes     = 4096
-	maxCardShopCookieBytes    = 16384
-	maxCardShopCurlBytes      = 32768
-	maxCardShopSyncBodyBytes  = 32768
-	maxRestockRedemptionCount = 100
-	cardShopSyncVerifyTimeout = 10 * time.Second
+	maxCardShopNameRunes            = 32
+	maxCardShopTokenBytes           = 4096
+	maxCardShopCookieBytes          = 16384
+	maxCardShopCurlBytes            = 32768
+	maxCardShopSyncBodyBytes        = 32768
+	maxRestockRedemptionCount       = 100
+	cardShopSyncVerifyTimeout       = 10 * time.Second
+	cardShopPreparedBatchTTLSeconds = 600
 )
 
 // cardShopHTTPClient is nil in production (uses service default timeout client)
@@ -56,6 +57,22 @@ type restockCardShopRequest struct {
 	GoodsName string `json:"goods_name"`
 	Quota     int    `json:"quota"`
 	Count     int    `json:"count"`
+}
+
+type finalizeCardShopRestockRequest struct {
+	BatchToken      string `json:"batch_token"`
+	Status          string `json:"status"`
+	UpstreamMessage string `json:"upstream_message"`
+}
+
+type cardShopPreparedBatch struct {
+	ShopID         int    `json:"shop_id"`
+	UserID         int    `json:"user_id"`
+	GoodsID        int64  `json:"goods_id"`
+	RedemptionName string `json:"name"`
+	Quota          int    `json:"quota"`
+	IDs            []int  `json:"ids"`
+	ExpiresAt      int64  `json:"exp"`
 }
 
 func buildRestockRedemptionName(shopName string, goodsName string) string {
@@ -538,6 +555,49 @@ func ListCardShopProducts(c *gin.Context) {
 	})
 }
 
+func validateRestockCardShopRequest(req restockCardShopRequest) error {
+	if req.GoodsID <= 0 || strings.TrimSpace(req.GoodsName) == "" {
+		return common.NewMessage("Please select a product to restock")
+	}
+	if req.Count <= 0 {
+		return common.NewMessage("Redemption code count must be greater than 0")
+	}
+	if req.Count > maxRestockRedemptionCount {
+		return common.NewMessage("Maximum 100 redemption codes can be generated at once")
+	}
+	if req.Quota <= 0 {
+		return common.NewMessage("Redemption quota must be positive")
+	}
+	return common.ValidateWalletQuota(req.Quota)
+}
+
+func mintCardShopRestockRedemptions(shop *model.CardShop, userID int, req restockCardShopRequest) (string, []string, []int, error) {
+	redemptionName := buildRestockRedemptionName(shop.Name, req.GoodsName)
+	createdAt := common.GetTimestamp()
+	keys := make([]string, 0, req.Count)
+	insertedIDs := make([]int, 0, req.Count)
+
+	for range req.Count {
+		key := common.GetUUID()
+		entry := model.Redemption{
+			UserId:      userID,
+			Name:        redemptionName,
+			Key:         key,
+			Status:      common.RedemptionCodeStatusEnabled,
+			CreatedTime: createdAt,
+			Quota:       req.Quota,
+			ExpiredTime: 0, // Always infinite (never expires)
+		}
+		if err := entry.Insert(); err != nil {
+			_ = model.HardDeleteRedemptionsByIds(insertedIDs)
+			return "", nil, nil, err
+		}
+		keys = append(keys, key)
+		insertedIDs = append(insertedIDs, entry.Id)
+	}
+	return redemptionName, keys, insertedIDs, nil
+}
+
 func RestockCardShop(c *gin.Context) {
 	if !operation_setting.IsPaymentComplianceConfirmed() {
 		common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
@@ -564,23 +624,7 @@ func RestockCardShop(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if req.GoodsID <= 0 || strings.TrimSpace(req.GoodsName) == "" {
-		common.ApiErrorT(c, "Please select a product to restock")
-		return
-	}
-	if req.Count <= 0 {
-		common.ApiErrorT(c, "Redemption code count must be greater than 0")
-		return
-	}
-	if req.Count > maxRestockRedemptionCount {
-		common.ApiErrorT(c, "Maximum 100 redemption codes can be generated at once")
-		return
-	}
-	if req.Quota <= 0 {
-		common.ApiErrorT(c, "Redemption quota must be positive")
-		return
-	}
-	if err := common.ValidateWalletQuota(req.Quota); err != nil {
+	if err := validateRestockCardShopRequest(req); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -605,30 +649,11 @@ func RestockCardShop(c *gin.Context) {
 		return
 	}
 
-	redemptionName := buildRestockRedemptionName(shop.Name, req.GoodsName)
-	userID := c.GetInt("id")
-	createdAt := common.GetTimestamp()
-	keys := make([]string, 0, req.Count)
-	insertedIDs := make([]int, 0, req.Count)
-
-	for range req.Count {
-		key := common.GetUUID()
-		entry := model.Redemption{
-			UserId:      userID,
-			Name:        redemptionName,
-			Key:         key,
-			CreatedTime: createdAt,
-			Quota:       req.Quota,
-			ExpiredTime: 0, // Always infinite (never expires)
-		}
-		if err := entry.Insert(); err != nil {
-			_ = model.HardDeleteRedemptionsByIds(insertedIDs)
-			common.SysError(common.LogText("failed to insert redemption for card shop restock: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to create redemption code, please try again later")
-			return
-		}
-		keys = append(keys, key)
-		insertedIDs = append(insertedIDs, entry.Id)
+	redemptionName, keys, insertedIDs, err := mintCardShopRestockRedemptions(shop, c.GetInt("id"), req)
+	if err != nil {
+		common.SysError(common.LogText("failed to insert redemption for card shop restock: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to create redemption code, please try again later")
+		return
 	}
 
 	pushResult, pushErr := provider.AddCards(c.Request.Context(), shop.BaseURL, token, cookie, req.GoodsID, keys)
@@ -683,4 +708,167 @@ func RestockCardShop(c *gin.Context) {
 		"codes":            keys,
 		"upstream_message": pushResult.Message,
 	})
+}
+
+// PrepareCardShopRestock generates infinite-validity redemption codes on the
+// server and returns an authenticated batch token so the admin's local browser
+// extension can push the codes over the admin's local network and then call
+// FinalizeCardShopRestock to audit or cleanly roll back unused codes.
+func PrepareCardShopRestock(c *gin.Context) {
+	if !operation_setting.IsPaymentComplianceConfirmed() {
+		common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+		return
+	}
+
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid card shop ID")
+		return
+	}
+	shop, err := model.GetCardShopById(id)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "Card shop not found")
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+
+	var req restockCardShopRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := validateRestockCardShopRequest(req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	userID := c.GetInt("id")
+	redemptionName, keys, insertedIDs, err := mintCardShopRestockRedemptions(shop, userID, req)
+	if err != nil {
+		common.SysError(common.LogText("failed to insert redemption for browser-extension card shop restock: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to create redemption code, please try again later")
+		return
+	}
+
+	batchPayload, err := common.Marshal(cardShopPreparedBatch{
+		ShopID:         shop.Id,
+		UserID:         userID,
+		GoodsID:        req.GoodsID,
+		RedemptionName: redemptionName,
+		Quota:          req.Quota,
+		IDs:            insertedIDs,
+		ExpiresAt:      common.GetTimestamp() + cardShopPreparedBatchTTLSeconds,
+	})
+	if err != nil {
+		_ = model.HardDeleteRedemptionsByIds(insertedIDs)
+		common.ApiError(c, err)
+		return
+	}
+	batchToken, err := common.EncryptSecret(string(batchPayload))
+	if err != nil {
+		_ = model.HardDeleteRedemptionsByIds(insertedIDs)
+		common.ApiError(c, err)
+		return
+	}
+
+	common.ApiSuccess(c, gin.H{
+		"name":        redemptionName,
+		"count":       len(keys),
+		"quota":       req.Quota,
+		"codes":       keys,
+		"batch_token": batchToken,
+	})
+}
+
+func FinalizeCardShopRestock(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid card shop ID")
+		return
+	}
+
+	var req finalizeCardShopRestockRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if strings.TrimSpace(req.BatchToken) == "" {
+		common.ApiErrorT(c, "Invalid restock batch token")
+		return
+	}
+
+	decrypted, err := common.DecryptSecret(strings.TrimSpace(req.BatchToken))
+	if err != nil {
+		common.ApiErrorT(c, "Invalid restock batch token")
+		return
+	}
+	var batch cardShopPreparedBatch
+	if err := common.UnmarshalJsonStr(decrypted, &batch); err != nil {
+		common.ApiErrorT(c, "Invalid restock batch token")
+		return
+	}
+	if batch.ShopID != id || batch.UserID != c.GetInt("id") || len(batch.IDs) == 0 {
+		common.ApiErrorT(c, "Invalid restock batch token")
+		return
+	}
+	if common.GetTimestamp() > batch.ExpiresAt {
+		common.ApiErrorT(c, "Restock batch token has expired")
+		return
+	}
+
+	switch strings.TrimSpace(req.Status) {
+	case "succeeded":
+		recordManageAudit(c, "redemption.card_shop.restock", map[string]any{
+			"shop_id":  batch.ShopID,
+			"goods_id": batch.GoodsID,
+			"name":     batch.RedemptionName,
+			"count":    len(batch.IDs),
+			"quota":    logger.FormatQuota(batch.Quota),
+			"mode":     "browser_extension",
+		})
+		common.ApiSuccess(c, gin.H{"status": "succeeded"})
+	case "ambiguous":
+		recordManageAudit(c, "redemption.card_shop.restock_ambiguous", map[string]any{
+			"shop_id":  batch.ShopID,
+			"goods_id": batch.GoodsID,
+			"name":     batch.RedemptionName,
+			"count":    len(batch.IDs),
+			"quota":    logger.FormatQuota(batch.Quota),
+			"mode":     "browser_extension",
+		})
+		common.ApiSuccess(c, gin.H{"status": "ambiguous"})
+	case "rollback":
+		unusedIDs := make([]int, 0, len(batch.IDs))
+		for _, rid := range batch.IDs {
+			r, getErr := model.GetRedemptionById(rid)
+			if getErr != nil || r == nil {
+				continue
+			}
+			if r.Status == common.RedemptionCodeStatusEnabled {
+				unusedIDs = append(unusedIDs, rid)
+			}
+		}
+		if err := model.HardDeleteRedemptionsByIds(unusedIDs); err != nil {
+			common.SysError(common.LogText("failed to roll back redemptions after browser-extension rejection: %s", err.Error()))
+			common.ApiError(c, err)
+			return
+		}
+		recordManageAudit(c, "redemption.card_shop.restock_rolled_back", map[string]any{
+			"shop_id":           batch.ShopID,
+			"goods_id":          batch.GoodsID,
+			"name":              batch.RedemptionName,
+			"rolled_back_count": len(unusedIDs),
+			"quota":             logger.FormatQuota(batch.Quota),
+			"mode":              "browser_extension",
+		})
+		common.ApiSuccess(c, gin.H{
+			"status":      "rollback",
+			"rolled_back": len(unusedIDs),
+		})
+	default:
+		common.ApiErrorT(c, "Invalid restock status")
+	}
 }

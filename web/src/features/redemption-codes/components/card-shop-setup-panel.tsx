@@ -17,23 +17,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
-  Bookmark,
-  Eye,
-  EyeOff,
-  KeyRound,
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
   Loader2,
   Plus,
   RefreshCw,
-  Terminal,
   Trash2,
 } from 'lucide-react'
-import { type FormEvent, useCallback, useEffect, useId, useState } from 'react'
+import { type FormEvent, useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { CopyButton } from '@/components/copy-button'
-import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -44,21 +40,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Separator } from '@/components/ui/separator'
-import { Textarea } from '@/components/ui/textarea'
-import { formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
-import { cn } from '@/lib/utils'
 
 import {
   createCardShop,
   deleteCardShop,
-  getCardShopSyncConfig,
   listCardShopProducts,
-  rotateCardShopSyncSecret,
   updateCardShop,
 } from '../api'
-import { buildCardShopBookmarklet, parseCurlInput } from '../lib'
+import {
+  bridgeListCardShopProducts,
+  type CardShopBridgeStatus,
+  isHostSupportedByBridge,
+} from '../lib'
 import type { CardShopType, CardShopView } from '../types'
 
 const CARD_SHOP_PLATFORM_DEFAULTS: Record<
@@ -82,6 +76,8 @@ function normalizeShopType(raw: string | undefined): CardShopType {
 type CardShopSetupPanelProps = {
   shops: CardShopView[]
   selectedShopId: number | null
+  bridgeStatus?: CardShopBridgeStatus
+  onRecheckBridge?: () => Promise<CardShopBridgeStatus>
   onSelectShop: (shopId: number | null) => void
   onShopsChanged: (nextSelectedId?: number | null) => Promise<void>
   onConnectionVerified?: (shopId: number) => void
@@ -98,18 +94,11 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
   const [baseUrl, setBaseUrl] = useState(
     CARD_SHOP_PLATFORM_DEFAULTS.yunmao.defaultUrl
   )
-  const [merchantToken, setMerchantToken] = useState('')
-  const [cookie, setCookie] = useState('')
-  const [curlInput, setCurlInput] = useState('')
-  const [showToken, setShowToken] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
-  const [isRotating, setIsRotating] = useState(false)
+  const [isRechecking, setIsRechecking] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
-  const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false)
-  const [syncSecret, setSyncSecret] = useState('')
-  const [isLoadingSecret, setIsLoadingSecret] = useState(false)
 
   const selectedShop = isCreatingNew
     ? null
@@ -129,89 +118,31 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
       setShopType('yunmao')
       setName(defaults.defaultName)
       setBaseUrl(defaults.defaultUrl)
-      setMerchantToken('')
-      setCookie('')
-      setCurlInput('')
-      setSyncSecret('')
       return
     }
     setShopType(normalizeShopType(selectedShop.type))
     setName(selectedShop.name)
     setBaseUrl(selectedShop.base_url)
-    setMerchantToken('')
-    setCookie('')
-    setCurlInput('')
-
-    let cancelled = false
-    setIsLoadingSecret(true)
-    void getCardShopSyncConfig(selectedShop.id)
-      .then((res) => {
-        if (cancelled) return
-        if (res.success && res.data?.sync_secret) {
-          setSyncSecret(res.data.sync_secret)
-        }
-      })
-      .catch(() => {
-        /* handled quietly; user can retry */
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoadingSecret(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
   }, [isCreatingNew, selectedShop])
 
-  const bookmarkletHref =
-    selectedShop && syncSecret
-      ? buildCardShopBookmarklet(
-          window.location.origin,
-          selectedShop.id,
-          syncSecret
-        )
-      : ''
-
-  const bindBookmarkletRef = useCallback(
-    (el: HTMLAnchorElement | null) => {
-      if (!el) return
-      if (bookmarkletHref) {
-        el.setAttribute('href', bookmarkletHref)
-      } else {
-        el.removeAttribute('href')
-      }
-    },
-    [bookmarkletHref]
+  const isExtensionReadyForUrl = Boolean(
+    props.bridgeStatus?.available &&
+    isHostSupportedByBridge(baseUrl, props.bridgeStatus.supportedHosts)
   )
 
-  const handleParseCurl = () => {
-    if (!curlInput.trim()) {
-      toast.error(t('Please paste a cURL command first'))
-      return
-    }
-    const parsed = parseCurlInput(curlInput)
-    if (!parsed.merchantToken && !parsed.cookie) {
-      toast.error(t('Could not detect Merchant-Token or Cookie from this cURL'))
-      return
-    }
-    if (parsed.baseUrl) {
-      setBaseUrl(parsed.baseUrl)
-      if (
-        parsed.baseUrl.includes('wzyp.cn') ||
-        parsed.baseUrl.includes('ldxp.cn')
-      ) {
-        setShopType('liandong')
-        if (
-          isCreatingNew &&
-          name === CARD_SHOP_PLATFORM_DEFAULTS.yunmao.defaultName
-        ) {
-          setName(CARD_SHOP_PLATFORM_DEFAULTS.liandong.defaultName)
-        }
+  const handleRecheck = async () => {
+    if (!props.onRecheckBridge) return
+    setIsRechecking(true)
+    try {
+      const status = await props.onRecheckBridge()
+      if (status.available) {
+        toast.success(t('Local browser extension connected'))
+      } else {
+        toast.warning(t('Local browser extension not detected'))
       }
+    } finally {
+      setIsRechecking(false)
     }
-    if (parsed.merchantToken) setMerchantToken(parsed.merchantToken)
-    if (parsed.cookie) setCookie(parsed.cookie)
-    toast.success(t('Credentials extracted from cURL'))
   }
 
   const handleSaveAndTest = async (e: FormEvent) => {
@@ -230,12 +161,6 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
         name: trimmedName,
         type: shopType,
         base_url: baseUrl.trim() || defaults.defaultUrl,
-        merchant_token: merchantToken.trim() || undefined,
-        cookie: cookie.trim() || undefined,
-        curl_command:
-          !merchantToken.trim() && !cookie.trim() && curlInput.trim()
-            ? curlInput.trim()
-            : undefined,
       }
 
       if (isCreatingNew || !selectedShop) {
@@ -245,7 +170,6 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
           return
         }
         savedShopId = res.data.shop.id
-        setSyncSecret(res.data.sync_secret || '')
         setIsCreatingNew(false)
         toast.success(t('Card shop created'))
       } else {
@@ -258,15 +182,38 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
         toast.success(t('Card shop saved'))
       }
 
-      setMerchantToken('')
-      setCookie('')
-      setCurlInput('')
       await props.onShopsChanged(savedShopId)
 
-      const hasNewCreds = Boolean(
-        payload.merchant_token || payload.cookie || payload.curl_command
+      const canVerifyViaBridge = Boolean(
+        props.bridgeStatus?.available &&
+        isHostSupportedByBridge(
+          payload.base_url,
+          props.bridgeStatus.supportedHosts
+        )
       )
-      if (savedShopId && (hasNewCreds || selectedShop?.has_token)) {
+      if (savedShopId && canVerifyViaBridge) {
+        setIsTesting(true)
+        try {
+          const check = await bridgeListCardShopProducts(payload.base_url)
+          if (check.ok && Array.isArray(check.products)) {
+            toast.success(
+              t('Connected! Found {{count}} product(s)', {
+                count: check.products.length,
+              })
+            )
+            props.onConnectionVerified?.(savedShopId)
+          } else {
+            toast.info(
+              check.message ||
+                t(
+                  'Saved. Log in to the card shop in this browser to load stock via the local extension.'
+                )
+            )
+          }
+        } finally {
+          setIsTesting(false)
+        }
+      } else if (savedShopId && selectedShop?.has_token) {
         setIsTesting(true)
         try {
           const check = await listCardShopProducts(savedShopId)
@@ -277,11 +224,6 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
               })
             )
             props.onConnectionVerified?.(savedShopId)
-          } else {
-            toast.warning(
-              check.message ||
-                t('Saved, but live connection check failed. Sync login first.')
-            )
           }
         } finally {
           setIsTesting(false)
@@ -291,27 +233,6 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
       handleServerError(error, t('Failed to save card shop'))
     } finally {
       setIsSaving(false)
-    }
-  }
-
-  const handleRotateSecret = async () => {
-    if (!selectedShop) return
-    setIsRotating(true)
-    try {
-      const res = await rotateCardShopSyncSecret(selectedShop.id)
-      if (!res.success || !res.data?.sync_secret) {
-        handleServerError(res, t('Failed to rotate sync secret'))
-        return
-      }
-      setSyncSecret(res.data.sync_secret)
-      toast.success(
-        t('Sync secret rotated. Please update your browser bookmarklet.')
-      )
-      setRotateConfirmOpen(false)
-    } catch (error: unknown) {
-      handleServerError(error, t('Failed to rotate sync secret'))
-    } finally {
-      setIsRotating(false)
     }
   }
 
@@ -333,6 +254,8 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
       setIsDeleting(false)
     }
   }
+
+  const merchantLoginUrl = `${(baseUrl.trim() || CARD_SHOP_PLATFORM_DEFAULTS[shopType].defaultUrl).replace(/\/+$/, '')}/merchant`
 
   return (
     <div className='space-y-4'>
@@ -381,93 +304,75 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
         )}
       </div>
 
-      {/* Method B: Browser Bookmarklet Sync (Primary) */}
-      {selectedShop && !isCreatingNew && (
-        <div className='bg-muted/40 space-y-3 rounded-lg border p-3.5'>
-          <div className='flex flex-wrap items-center justify-between gap-2'>
-            <div className='flex items-center gap-2'>
-              <Bookmark className='text-primary h-4 w-4' aria-hidden='true' />
-              <span className='text-sm font-semibold'>
-                {t('One-Click Browser Bookmarklet Sync (Recommended)')}
-              </span>
-            </div>
-            <StatusBadge
-              label={
-                selectedShop.has_token
-                  ? t('Session synced')
-                  : t('Not synced yet')
-              }
-              variant={selectedShop.has_token ? 'success' : 'warning'}
-              size='sm'
-              copyable={false}
+      {/* Local Browser Extension Status */}
+      {isExtensionReadyForUrl ? (
+        <div className='border-success/40 bg-success/10 flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-xs'>
+          <div className='flex items-start gap-2.5'>
+            <CheckCircle2
+              className='text-success mt-0.5 h-4 w-4 shrink-0'
+              aria-hidden='true'
             />
+            <div className='space-y-0.5'>
+              <p className='text-foreground font-semibold'>
+                {t('Local browser extension connected')}
+              </p>
+              <p className='text-muted-foreground leading-relaxed'>
+                {t(
+                  'This shop uses your local browser network and logged-in session directly. No bookmarklet sync or cURL paste is required.'
+                )}
+              </p>
+            </div>
           </div>
-
-          <p className='text-muted-foreground text-xs leading-relaxed'>
-            {t(
-              '1. Drag the button below to your browser bookmarks bar (or copy the bookmarklet code). 2. Log in to the card shop merchant panel (finish CAPTCHA), then click that bookmark to sync your session automatically.'
-            )}
-          </p>
-
-          <div className='flex flex-wrap items-center gap-2'>
-            <a
-              ref={bindBookmarkletRef}
-              draggable={Boolean(bookmarkletHref)}
-              onClick={(e) => {
-                e.preventDefault()
-                toast.info(
-                  t(
-                    'Drag this button to your bookmarks bar, or use the Copy button on the right'
-                  )
-                )
-              }}
-              className={cn(
-                'bg-primary text-primary-foreground inline-flex h-8 cursor-grab items-center gap-1.5 rounded-md px-3 text-xs font-medium shadow-xs select-none active:cursor-grabbing',
-                !bookmarkletHref && 'pointer-events-none opacity-50'
-              )}
-            >
-              <Bookmark className='h-3.5 w-3.5' aria-hidden='true' />
-              {isLoadingSecret
-                ? t('Loading...')
-                : t('Sync {{name}} Login', { name: selectedShop.name })}
-            </a>
-
-            {bookmarkletHref && (
-              <CopyButton
-                value={bookmarkletHref}
-                variant='outline'
-                size='sm'
-                tooltip={t('Copy bookmarklet code')}
-              >
-                <span className='text-xs'>{t('Copy Bookmarklet')}</span>
-              </CopyButton>
-            )}
-
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={() =>
+              window.open(merchantLoginUrl, '_blank', 'noopener,noreferrer')
+            }
+          >
+            <ExternalLink className='h-3.5 w-3.5' />
+            {t('Open Card Shop Login')}
+          </Button>
+        </div>
+      ) : (
+        <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 text-xs'>
+          <div className='flex items-start gap-2.5'>
+            <AlertTriangle
+              className='text-warning mt-0.5 h-4 w-4 shrink-0'
+              aria-hidden='true'
+            />
+            <div className='space-y-0.5'>
+              <p className='text-foreground font-semibold'>
+                {t('Local browser extension not detected')}
+              </p>
+              <p className='text-muted-foreground leading-relaxed'>
+                {t(
+                  'Load the extensions/card-shop-bridge folder in Edge/Chrome, log in to your card shop merchant panel, then click Recheck.'
+                )}
+              </p>
+            </div>
+          </div>
+          {props.onRecheckBridge && (
             <Button
               type='button'
               size='sm'
-              variant='ghost'
-              onClick={() => setRotateConfirmOpen(true)}
-              disabled={isRotating}
+              variant='outline'
+              disabled={isRechecking}
+              onClick={() => void handleRecheck()}
             >
-              <KeyRound className='h-3.5 w-3.5' />
-              {t('Reset Sync Secret')}
+              <RefreshCw
+                className={
+                  isRechecking ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'
+                }
+              />
+              {t('Recheck Extension')}
             </Button>
-          </div>
-
-          {selectedShop.session_updated_time > 0 && (
-            <div className='text-muted-foreground text-[11px]'>
-              {t('Last synced:')}{' '}
-              {formatTimestampToDate(selectedShop.session_updated_time)}
-              {selectedShop.token_preview
-                ? ` · Token: ${selectedShop.token_preview}`
-                : ''}
-            </div>
           )}
         </div>
       )}
 
-      {/* Basic Info + Method A Fallback Form */}
+      {/* Basic Shop Info Form */}
       <form onSubmit={handleSaveAndTest} className='space-y-3.5'>
         <div className='grid grid-cols-1 gap-3 sm:grid-cols-3'>
           <div className='space-y-1.5'>
@@ -543,105 +448,6 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
           )}
         </p>
 
-        <Separator />
-
-        <div className='space-y-3'>
-          <div className='flex items-center gap-2'>
-            <Terminal
-              className='text-muted-foreground h-4 w-4'
-              aria-hidden='true'
-            />
-            <span className='text-sm font-semibold'>
-              {t('Fallback: Paste cURL or Token Manually')}
-            </span>
-          </div>
-
-          <div className='space-y-1.5'>
-            <div className='flex items-center justify-between gap-2'>
-              <Label htmlFor={`${idPrefix}-curl`}>
-                {t('Paste cURL (Optional)')}
-              </Label>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                onClick={handleParseCurl}
-              >
-                {t('Extract Credentials')}
-              </Button>
-            </div>
-            <Textarea
-              id={`${idPrefix}-curl`}
-              name='curl_command'
-              value={curlInput}
-              onChange={(e) => setCurlInput(e.target.value)}
-              rows={3}
-              spellCheck={false}
-              placeholder={t(
-                'Paste any authenticated merchantApi cURL from browser DevTools (Network -> Copy as cURL)'
-              )}
-              className='font-mono text-xs'
-            />
-          </div>
-
-          <div className='space-y-1.5'>
-            <Label htmlFor={`${idPrefix}-token`}>Merchant-Token</Label>
-            <div className='flex items-center gap-1.5'>
-              <Input
-                id={`${idPrefix}-token`}
-                name='merchant_token'
-                type={showToken ? 'text' : 'password'}
-                value={merchantToken}
-                onChange={(e) => setMerchantToken(e.target.value)}
-                autoComplete='off'
-                spellCheck={false}
-                placeholder={
-                  selectedShop?.has_token
-                    ? t('Leave blank to keep existing token ({{preview}})', {
-                        preview: selectedShop.token_preview,
-                      })
-                    : t('Enter Merchant-Token or extract from cURL')
-                }
-                className='font-mono text-xs'
-              />
-              <Button
-                type='button'
-                variant='outline'
-                size='icon'
-                aria-pressed={showToken}
-                aria-label={showToken ? t('Hide token') : t('Show token')}
-                onClick={() => setShowToken((prev) => !prev)}
-              >
-                {showToken ? (
-                  <EyeOff className='h-4 w-4' />
-                ) : (
-                  <Eye className='h-4 w-4' />
-                )}
-              </Button>
-            </div>
-          </div>
-
-          <div className='space-y-1.5'>
-            <Label htmlFor={`${idPrefix}-cookie`}>
-              {t('Cookie (Optional, for WAF)')}
-            </Label>
-            <Textarea
-              id={`${idPrefix}-cookie`}
-              name='cookie'
-              value={cookie}
-              onChange={(e) => setCookie(e.target.value)}
-              rows={2}
-              spellCheck={false}
-              placeholder={
-                selectedShop?.has_cookie
-                  ? t('Leave blank to keep existing Cookie')
-                  : t('Optional full Cookie string if WAF requires it')
-              }
-              className='font-mono text-xs'
-            />
-          </div>
-        </div>
-
         <div className='flex justify-end gap-2 pt-1'>
           <Button type='submit' disabled={isSaving || isTesting}>
             {(isSaving || isTesting) && (
@@ -667,18 +473,6 @@ export function CardShopSetupPanel(props: CardShopSetupPanelProps) {
           { name: selectedShop?.name || '' }
         )}
         confirmText={t('Delete')}
-      />
-
-      <ConfirmDialog
-        open={rotateConfirmOpen}
-        onOpenChange={setRotateConfirmOpen}
-        handleConfirm={handleRotateSecret}
-        isLoading={isRotating}
-        title={t('Reset Sync Secret?')}
-        desc={t(
-          'Existing browser bookmarklets for this card shop will stop working immediately. You will need to drag or copy the new bookmarklet.'
-        )}
-        confirmText={t('Reset')}
       />
     </div>
   )

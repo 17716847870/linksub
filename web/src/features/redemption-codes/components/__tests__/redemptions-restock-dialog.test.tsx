@@ -163,6 +163,21 @@ describe('RedemptionsRestockDialog', () => {
     expect(screen.getByText('Never expires')).toBeInTheDocument()
 
     const user = userEvent.setup()
+    const amountInput = screen.getByRole('spinbutton', { name: /Quota/i })
+    expect(amountInput).toHaveValue(10)
+
+    // Switching to 50元 updates the quota amount automatically, and switching back restores 10
+    await user.click(screen.getByRole('radio', { name: /50元/i }))
+    expect(amountInput).toHaveValue(50)
+    await user.click(screen.getByRole('radio', { name: /10元/i }))
+    expect(amountInput).toHaveValue(10)
+
+    // 100 preset button sets count to 100
+    await user.click(screen.getByRole('button', { name: '100' }))
+    expect(
+      screen.getByRole('spinbutton', { name: /Restock Count/i })
+    ).toHaveValue(100)
+
     await user.click(screen.getByRole('button', { name: '5' }))
     await user.click(
       screen.getByRole('button', { name: /Generate & Restock to Card Shop/i })
@@ -185,11 +200,194 @@ describe('RedemptionsRestockDialog', () => {
     ).toBeInTheDocument()
     expect(await screen.findByText('51 left')).toBeInTheDocument()
 
-    // Switch to Setup tab and verify draggable bookmarklet link & cURL extraction
-    await user.click(screen.getByRole('tab', { name: /Shop & Login Setup/i }))
-    const bookmarkLink = await screen.findByText(/Sync 云猫卡网 Login/i)
-    await waitFor(() => {
-      expect(bookmarkLink.getAttribute('href')).toContain('javascript:')
-    })
+    // Switch to Setup tab and verify simplified shop setup without bookmarklet section
+    await user.click(screen.getByRole('tab', { name: /Shop Setup/i }))
+    expect(
+      await screen.findByText(/Local browser extension not detected/i)
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Copy Bookmarklet/i)).not.toBeInTheDocument()
+  })
+
+  it('uses local browser extension bridge for wzyp.cn without server credentials and rolls back on clean rejection', async () => {
+    let stockCount = 72
+    let failPush = false
+
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data as Record<string, unknown> | null
+      if (
+        !data ||
+        data.channel !== 'new-api-card-shop-bridge' ||
+        data.direction !== 'page-to-ext'
+      ) {
+        return
+      }
+      const reply = (response: Record<string, unknown>) => {
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            data: {
+              channel: 'new-api-card-shop-bridge',
+              direction: 'ext-to-page',
+              type: 'RESPONSE',
+              requestId: data.requestId,
+              response,
+            },
+            origin: window.location.origin,
+            source: window,
+          })
+        )
+      }
+      if (data.action === 'PING') {
+        reply({
+          ok: true,
+          version: '1.0.0',
+          supportedHosts: ['https://wzyp.cn', 'https://catfk.com'],
+        })
+      } else if (data.action === 'LIST_PRODUCTS') {
+        reply({
+          ok: true,
+          products: [
+            {
+              id: 909020,
+              name: '10刀',
+              price: 10,
+              stock_count: stockCount,
+              sell_count: 318,
+              status: 1,
+            },
+          ],
+        })
+      } else if (data.action === 'ADD_CARDS') {
+        if (failPush) {
+          reply({
+            ok: false,
+            ambiguous: false,
+            sessionExpired: true,
+            message: '请先登录！',
+          })
+          return
+        }
+        stockCount += 5
+        reply({
+          ok: true,
+          message: '共 5 张卡密，成功添加 5 张卡密！',
+          pushedCount: 5,
+        })
+      }
+    }
+
+    document.documentElement.dataset.newApiCardShopBridge = '1.0.0'
+    window.addEventListener('message', handleMessage)
+
+    try {
+      vi.spyOn(api, 'get').mockImplementation(async (url) => {
+        if (url === '/api/card_shop/') {
+          return {
+            data: {
+              success: true,
+              data: [
+                {
+                  id: 2,
+                  name: '链动卡网',
+                  type: 'liandong',
+                  base_url: 'https://wzyp.cn',
+                  has_token: false,
+                  has_cookie: false,
+                  token_preview: '',
+                  session_updated_time: 0,
+                  created_time: 1797239000,
+                  updated_time: 1797239000,
+                },
+              ],
+            },
+          } as never
+        }
+        throw new Error(`unexpected GET ${url}`)
+      })
+
+      const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+        if (url === '/api/card_shop/2/prepare_restock') {
+          return {
+            data: {
+              success: true,
+              data: {
+                name: '链动卡网10刀',
+                count: 5,
+                quota: 5_000_000,
+                codes: ['k1', 'k2', 'k3', 'k4', 'k5'],
+                batch_token: 'batch-tok-1',
+              },
+            },
+          } as never
+        }
+        if (url === '/api/card_shop/2/finalize_restock') {
+          return {
+            data: { success: true, data: { status: 'ok' } },
+          } as never
+        }
+        throw new Error(`unexpected POST ${url}`)
+      })
+
+      render(
+        <I18nextProvider i18n={i18n}>
+          <RedemptionsProvider>
+            <RedemptionsRestockDialog open onOpenChange={() => {}} />
+          </RedemptionsProvider>
+        </I18nextProvider>
+      )
+
+      expect(await screen.findByText('72 left')).toBeInTheDocument()
+      expect(screen.getByText('Local Extension')).toBeInTheDocument()
+      expect(screen.getByText('链动卡网10刀')).toBeInTheDocument()
+
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: '5' }))
+      await user.click(
+        screen.getByRole('button', {
+          name: /Generate & Restock to Card Shop/i,
+        })
+      )
+
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          '/api/card_shop/2/prepare_restock',
+          expect.objectContaining({
+            goods_id: 909020,
+            goods_name: '10刀',
+            count: 5,
+          }),
+          expect.anything()
+        )
+        expect(postSpy).toHaveBeenCalledWith(
+          '/api/card_shop/2/finalize_restock',
+          expect.objectContaining({
+            batch_token: 'batch-tok-1',
+            status: 'succeeded',
+          }),
+          expect.anything()
+        )
+      })
+      expect(await screen.findByText('77 left')).toBeInTheDocument()
+
+      // Now simulate clean rejection -> must roll back via finalize_restock
+      failPush = true
+      await user.click(
+        screen.getByRole('button', {
+          name: /Generate & Restock to Card Shop/i,
+        })
+      )
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          '/api/card_shop/2/finalize_restock',
+          expect.objectContaining({
+            batch_token: 'batch-tok-1',
+            status: 'rollback',
+          }),
+          expect.anything()
+        )
+      })
+    } finally {
+      window.removeEventListener('message', handleMessage)
+      delete document.documentElement.dataset.newApiCardShopBridge
+    }
   })
 })

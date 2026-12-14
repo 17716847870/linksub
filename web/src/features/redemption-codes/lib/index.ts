@@ -39,3 +39,14 @@ export {
   parseCurlInput,
   type ParsedCurlInput,
 } from './card-shop'
+
+export {
+  bridgeAddCardShopCards,
+  bridgeListCardShopProducts,
+  CARD_SHOP_BRIDGE_CHANNEL,
+  isHostSupportedByBridge,
+  pingCardShopBridge,
+  type BridgeAddCardsResult,
+  type BridgeListProductsResult,
+  type CardShopBridgeStatus,
+} from './card-shop-bridge'
