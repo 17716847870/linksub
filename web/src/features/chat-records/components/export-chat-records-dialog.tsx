@@ -18,10 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   AlertTriangle,
+  Archive,
   CheckCircle2,
   Download,
   KeyRound,
   Loader2,
+  Square,
   Upload,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -40,22 +42,32 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
+  cancelChatRecordsExport,
   createChatVaultChallenge,
-  exportChatRecords,
-  triggerBlobDownload,
+  fetchChatRecordsExportChunk,
+  finishChatRecordsExport,
+  startChatRecordsExport,
 } from '../api'
 import {
-  buildExportedChatRecordsBlob,
   decryptChatRecordWireItem,
   formatShortFingerprint,
   parseLocalVaultKeyFile,
   signVaultChallenge,
   type LoadedLocalVaultKey,
 } from '../lib/vault-crypto'
+import {
+  buildArchiveBaseName,
+  ChatRecordArchiveExporter,
+  createMemoryBlobZipSink,
+  openDirectDiskZipSink,
+  supportsDirectDiskStreamExport,
+} from '../lib/zip-stream'
 import type { ChatRecordExportFormat, ChatVaultExportContext } from '../types'
 
 interface ExportChatRecordsDialogProps {
@@ -72,6 +84,14 @@ interface ExportChatRecordsDialogProps {
   onVaultLocked?: () => void
 }
 
+interface ExportProgressState {
+  exported: number
+  total: number
+  deleted: number
+  compressedBytes: number
+  stopping: boolean
+}
+
 const FORMAT_LABELS: Record<ChatRecordExportFormat, string> = {
   markdown: 'Markdown (.md) — Easy to read',
   json: 'JSON (.json) — Structured array',
@@ -85,9 +105,31 @@ function isVaultLockedAxiosError(error: unknown): boolean {
   return code === 'CHAT_VAULT_LOCKED' || code === 'CHAT_VAULT_NOT_CONFIGURED'
 }
 
+function formatArchiveBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B'
+  }
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let idx = 0
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024
+    idx++
+  }
+  let decimals = 2
+  if (idx === 0) {
+    decimals = 0
+  } else if (value >= 100) {
+    decimals = 1
+  }
+  return `${value.toFixed(decimals)} ${units[idx]}`
+}
+
 export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const cancelRequestedRef = useRef(false)
 
   const [format, setFormat] = useState<ChatRecordExportFormat>('markdown')
   const [deleteAfterExport, setDeleteAfterExport] = useState(true)
@@ -96,12 +138,17 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
   )
   const [keyError, setKeyError] = useState<string | null>(null)
   const [isExporting, setIsExporting] = useState(false)
+  const [progress, setProgress] = useState<ExportProgressState | null>(null)
 
-  // Always clear per-export private key verification whenever dialog opens/closes.
+  const directDiskAvailable = supportsDirectDiskStreamExport()
+
+  // Always clear per-export private key verification whenever dialog closes.
   useEffect(() => {
     if (!props.open) {
       setVerifiedKey(null)
       setKeyError(null)
+      setProgress(null)
+      cancelRequestedRef.current = false
       if (fileInputRef.current) {
         fileInputRef.current.value = ''
       }
@@ -143,6 +190,11 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
     }
   }
 
+  const handleStopExport = () => {
+    cancelRequestedRef.current = true
+    setProgress((prev) => (prev ? { ...prev, stopping: true } : prev))
+  }
+
   const handleConfirm = async () => {
     if (!verifiedKey) {
       setKeyError(
@@ -150,8 +202,47 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       )
       return
     }
+
+    const baseName = buildArchiveBaseName()
+    const zipFilename = `${baseName}.zip`
+
+    // Open Save As picker synchronously within the click gesture when supported (Chrome/Edge)
+    // so arbitrarily large ZIP archives (500k+ records / multi-GB) stream straight to disk.
+    let sink
+    let directDisk = false
+    if (directDiskAvailable) {
+      try {
+        const opened = await openDirectDiskZipSink(zipFilename)
+        if (opened) {
+          sink = opened.sink
+          directDisk = true
+        }
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') {
+          return
+        }
+        // Fall back to volume-split Blob download if save picker fails.
+      }
+    }
+    if (!sink) {
+      sink = createMemoryBlobZipSink(zipFilename).sink
+    }
+
     setIsExporting(true)
     setKeyError(null)
+    cancelRequestedRef.current = false
+
+    const exporter = new ChatRecordArchiveExporter({
+      baseName,
+      format,
+      fingerprint: verifiedKey.fingerprint,
+      sink,
+      directDisk,
+    })
+
+    let activeJobToken = ''
+    let deletedTotal = 0
+
     try {
       const exportContext: ChatVaultExportContext = hasSelection
         ? {
@@ -180,46 +271,139 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
         contextHash: challengeRes.data.context_hash,
       })
 
-      const exportRes = requireServerSuccess(
-        await exportChatRecords({
+      const startRes = requireServerSuccess(
+        await startChatRecordsExport({
           ...exportContext,
           vault_flow_token: challengeRes.data.flow_token,
           vault_signature: signature,
         })
       )
 
-      const decryptedItems = await Promise.all(
-        exportRes.data.items.map((wire) =>
-          decryptChatRecordWireItem(verifiedKey.encryptPrivateKey, wire)
+      activeJobToken = startRes.data.job_token
+      const totalToExport = startRes.data.total_count
+      setProgress({
+        exported: 0,
+        total: totalToExport,
+        deleted: 0,
+        compressedBytes: 0,
+        stopping: false,
+      })
+
+      let hasMore = true
+      let hasUnackedBatch = false
+      let cancelled = false
+
+      while (hasMore) {
+        if (cancelRequestedRef.current) {
+          cancelled = true
+          break
+        }
+
+        const chunkRes = requireServerSuccess(
+          await fetchChatRecordsExportChunk({
+            job_token: activeJobToken,
+            ack_delete_last_batch: hasUnackedBatch,
+            batch_size: 500,
+          })
         )
+
+        deletedTotal = chunkRes.data.deleted_count
+        const wireItems = chunkRes.data.items
+        if (wireItems.length > 0) {
+          const decryptedItems = await Promise.all(
+            wireItems.map((wire) =>
+              decryptChatRecordWireItem(verifiedKey.encryptPrivateKey, wire)
+            )
+          )
+          await exporter.appendRecords(decryptedItems)
+          hasUnackedBatch = true
+        } else {
+          hasUnackedBatch = false
+        }
+
+        hasMore = chunkRes.data.has_more
+        setProgress({
+          exported: chunkRes.data.exported_count,
+          total: chunkRes.data.total_count,
+          deleted: chunkRes.data.deleted_count,
+          compressedBytes: exporter.writtenCompressedBytes,
+          stopping: cancelRequestedRef.current,
+        })
+
+        // Yield briefly to keep UI responsive and avoid starving server/browser event loops.
+        if (hasMore && !cancelRequestedRef.current) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 10)
+          })
+        }
+      }
+
+      if (cancelled) {
+        const cancelRes = await cancelChatRecordsExport({
+          job_token: activeJobToken,
+        })
+        activeJobToken = ''
+        const archiveStats = await exporter.finish()
+        const finalDeleted = cancelRes.data?.deleted_count ?? deletedTotal
+        toast.info(
+          t(
+            'Export stopped: saved {{exported}} record(s) to ZIP; remaining records stay safely on the server.',
+            { exported: archiveStats.totalRecords }
+          )
+        )
+        setVerifiedKey(null)
+        props.onCompleted(finalDeleted)
+        props.onOpenChange(false)
+        return
+      }
+
+      // Flush and close the ZIP archive to disk BEFORE acknowledging deletion of the final batch.
+      const archiveStats = await exporter.finish()
+      const finishRes = requireServerSuccess(
+        await finishChatRecordsExport({
+          job_token: activeJobToken,
+          ack_delete_last_batch: hasUnackedBatch,
+        })
       )
-      const { blob, filename } = buildExportedChatRecordsBlob(
-        decryptedItems,
-        exportRes.data.format
-      )
-      triggerBlobDownload(blob, filename)
+      activeJobToken = ''
+      deletedTotal = finishRes.data.deleted_count
 
       if (deleteAfterExport) {
         toast.success(
           t(
-            'Exported {{exported}} chat record(s) and deleted {{deleted}} from the server.',
+            'Exported {{exported}} chat record(s) into ZIP ({{parts}} part file(s)) and safely deleted {{deleted}} from the server.',
             {
-              exported: exportRes.data.exported_count,
-              deleted: exportRes.data.deleted_count,
+              exported: finishRes.data.exported_count,
+              parts: archiveStats.totalParts,
+              deleted: finishRes.data.deleted_count,
             }
           )
         )
       } else {
         toast.success(
-          t('Exported {{exported}} chat record(s).', {
-            exported: exportRes.data.exported_count,
-          })
+          t(
+            'Exported {{exported}} chat record(s) into ZIP ({{parts}} part file(s)).',
+            {
+              exported: finishRes.data.exported_count,
+              parts: archiveStats.totalParts,
+            }
+          )
         )
       }
+
       setVerifiedKey(null)
-      props.onCompleted(exportRes.data.deleted_count)
+      props.onCompleted(deletedTotal)
       props.onOpenChange(false)
     } catch (error) {
+      if (activeJobToken) {
+        await cancelChatRecordsExport({ job_token: activeJobToken }).catch(
+          () => {}
+        )
+      }
+      await exporter.abort().catch(() => {})
+      if (deletedTotal > 0) {
+        props.onCompleted(deletedTotal)
+      }
       if (isVaultLockedAxiosError(error)) {
         props.onOpenChange(false)
         props.onVaultLocked?.()
@@ -227,8 +411,15 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       handleServerError(error, t('Failed to export chat records'))
     } finally {
       setIsExporting(false)
+      setProgress(null)
+      cancelRequestedRef.current = false
     }
   }
+
+  const progressPercent =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.exported / progress.total) * 100))
+      : 0
 
   return (
     <Dialog
@@ -241,24 +432,38 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       title={t('Export Chat Records')}
       description={
         hasSelection
-          ? t('Export {{count}} selected chat record(s).', {
-              count: props.selectedIds.length,
+          ? t('Export {{count}} selected chat record(s) as a ZIP archive.', {
+              count: formatNumber(props.selectedIds.length, locale),
             })
-          : t('Export {{count}} chat record(s) matching current filters.', {
-              count: props.totalFiltered,
-            })
+          : t(
+              'Export all {{count}} chat record(s) matching current filters as a ZIP archive.',
+              {
+                count: formatNumber(props.totalFiltered, locale),
+              }
+            )
       }
       contentClassName='sm:max-w-lg'
       footer={
         <>
-          <Button
-            type='button'
-            variant='outline'
-            disabled={isExporting}
-            onClick={() => props.onOpenChange(false)}
-          >
-            {t('Cancel')}
-          </Button>
+          {isExporting ? (
+            <Button
+              type='button'
+              variant='destructive'
+              disabled={progress?.stopping}
+              onClick={handleStopExport}
+            >
+              <Square className='size-3.5' />
+              {progress?.stopping ? t('Stopping...') : t('Stop Export')}
+            </Button>
+          ) : (
+            <Button
+              type='button'
+              variant='outline'
+              onClick={() => props.onOpenChange(false)}
+            >
+              {t('Cancel')}
+            </Button>
+          )}
           <Button
             type='button'
             variant={deleteAfterExport ? 'destructive' : 'default'}
@@ -272,7 +477,9 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
             ) : (
               <Download className='size-4' />
             )}
-            {deleteAfterExport ? t('Export & Delete') : t('Export')}
+            {deleteAfterExport
+              ? t('Export ZIP & Delete')
+              : t('Export ZIP Archive')}
           </Button>
         </>
       }
@@ -294,7 +501,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
 
         <div className='space-y-1.5'>
           <Label htmlFor='chat-records-export-format'>
-            {t('Export Format')}
+            {t('Export Format (inside ZIP)')}
           </Label>
           <Select
             value={format}
@@ -322,6 +529,19 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
           </Select>
         </div>
 
+        <Alert>
+          <Archive className='size-4' />
+          <AlertDescription>
+            {directDiskAvailable
+              ? t(
+                  'All matching records are streamed in small low-impact batches, decrypted locally in your browser, split into 5,000-record files, and written directly to a local .zip archive without impacting live traffic.'
+                )
+              : t(
+                  'All matching records are streamed in small low-impact batches, decrypted locally in your browser, and packaged into .zip archives (auto-split into volumes if very large) without impacting live traffic.'
+                )}
+          </AlertDescription>
+        </Alert>
+
         <div className='bg-muted/30 flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
           <div className='space-y-0.5'>
             <Label
@@ -332,7 +552,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
             </Label>
             <p className='text-muted-foreground text-xs'>
               {t(
-                'Remove the exported conversations from the server immediately after export.'
+                'Each batch is gently deleted only after it has been decrypted and written locally.'
               )}
             </p>
           </div>
@@ -388,7 +608,48 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
           )}
         </div>
 
-        {deleteAfterExport && (
+        {/* Live streaming export progress */}
+        {progress && (
+          <div className='bg-muted/30 space-y-2 rounded-lg border p-3'>
+            <div className='flex items-center justify-between text-xs'>
+              <span className='font-medium'>
+                {t(
+                  'Exporting {{exported}} / {{total}} records ({{percent}}%)',
+                  {
+                    exported: formatNumber(progress.exported, locale),
+                    total: formatNumber(progress.total, locale),
+                    percent: progressPercent,
+                  }
+                )}
+              </span>
+              <span className='text-muted-foreground tabular-nums'>
+                {formatArchiveBytes(progress.compressedBytes)}
+              </span>
+            </div>
+            <div
+              className='bg-muted h-2 w-full overflow-hidden rounded-full'
+              role='progressbar'
+              aria-label={t('Export progress')}
+              aria-valuenow={progressPercent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className='bg-primary h-full rounded-full transition-all duration-150'
+                style={{ width: `${progressPercent}%` }}
+              />
+            </div>
+            {deleteAfterExport && (
+              <div className='text-muted-foreground text-xs tabular-nums'>
+                {t('Safely deleted from server so far: {{count}}', {
+                  count: formatNumber(progress.deleted, locale),
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {deleteAfterExport && !progress && (
           <Alert variant='destructive'>
             <AlertTriangle className='size-4' />
             <AlertDescription>

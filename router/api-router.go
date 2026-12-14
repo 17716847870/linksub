@@ -501,8 +501,27 @@ func SetApiRouter(router *gin.Engine) {
 			chatRecordsRoute.PUT("/targets/:user_id", controller.UpdateChatRecordTarget)
 			chatRecordsRoute.GET("/:id", middleware.DisableCache(), controller.GetChatRecordDetail)
 			chatRecordsRoute.POST("/export", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.ExportChatRecords)
+			chatRecordsRoute.POST("/export/start", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.StartChatRecordsExport)
 			chatRecordsRoute.POST("/delete", controller.DeleteChatRecords)
 		}
+	}
+
+	// Chunked E2EE chat export streaming endpoints sit outside gzip middleware (ciphertext is
+	// incompressible) and GlobalAPIRateLimit (a 450k-row export spans hundreds of paced chunks).
+	// They still enforce AdminAuth, live browser session binding, single-flight concurrency, and
+	// an opaque CSPRNG job token issued only after fresh local private key ECDSA verification.
+	chatExportStreamRoute := router.Group("/api/chat_records/export")
+	chatExportStreamRoute.Use(
+		middleware.RouteTag("api"),
+		middleware.AccessTokenAudit(),
+		middleware.BodyStorageCleanup(),
+		middleware.AdminAuth(),
+		middleware.DisableCache(),
+	)
+	{
+		chatExportStreamRoute.POST("/chunk", controller.FetchChatRecordsExportChunk)
+		chatExportStreamRoute.POST("/finish", controller.FinishChatRecordsExport)
+		chatExportStreamRoute.POST("/cancel", controller.CancelChatRecordsExport)
 	}
 
 	// Studio binary media & Video Plaza streaming sit outside gzip middleware so compressed

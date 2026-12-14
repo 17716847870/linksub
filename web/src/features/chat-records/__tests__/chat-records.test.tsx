@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { inflateRawSync } from 'node:zlib'
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -33,6 +35,11 @@ import {
   parseLocalVaultKeyFile,
   signVaultChallenge,
 } from '../lib/vault-crypto'
+import {
+  ChatRecordArchiveExporter,
+  computeCrc32,
+  type ZipWritableSink,
+} from '../lib/zip-stream'
 import type { ChatRecordWireItem } from '../types'
 
 // Real test vector encrypted by Go's service.EncryptChatRecordPayload to prove
@@ -189,6 +196,76 @@ it('decrypts Go-encrypted E2EE payloads and enforces GCM AAD and keygen/signing 
   expect(base64UrlToBytes(sig).byteLength).toBe(64)
 })
 
+it('writes standard DEFLATE-compressed ZIP archives with valid headers, CRC32, and manifest', async () => {
+  const chunks: Uint8Array[] = []
+  const sink: ZipWritableSink = {
+    async write(chunk) {
+      chunks.push(new Uint8Array(chunk))
+    },
+    async close() {},
+  }
+
+  const loaded = await parseLocalVaultKeyFile(
+    JSON.stringify(GO_VECTOR_KEY_FILE),
+    'go-key.json'
+  )
+  const decrypted = await decryptChatRecordWireItem(
+    loaded.encryptPrivateKey,
+    GO_VECTOR_WIRE_RECORD
+  )
+
+  const exporter = new ChatRecordArchiveExporter({
+    baseName: 'chat-records-test',
+    format: 'jsonl',
+    fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+    sink,
+    directDisk: true,
+  })
+  await exporter.appendRecords([decrypted])
+  const stats = await exporter.finish()
+
+  expect(stats.totalRecords).toBe(1)
+  expect(stats.totalParts).toBe(1)
+
+  const totalLen = chunks.reduce((sum, c) => sum + c.byteLength, 0)
+  const zipBytes = new Uint8Array(totalLen)
+  let offset = 0
+  for (const chunk of chunks) {
+    zipBytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+
+  const view = new DataView(zipBytes.buffer)
+  expect(view.getUint32(totalLen - 22, true)).toBe(0x06054b50)
+  expect(view.getUint16(totalLen - 12, true)).toBe(2)
+
+  const decoder = new TextDecoder()
+  const files = new Map<string, string>()
+  let pos = 0
+  while (pos < totalLen && view.getUint32(pos, true) === 0x04034b50) {
+    const method = view.getUint16(pos + 8, true)
+    const expectedCrc = view.getUint32(pos + 14, true)
+    const compSize = view.getUint32(pos + 18, true)
+    const nameLen = view.getUint16(pos + 26, true)
+    const extraLen = view.getUint16(pos + 28, true)
+    const name = decoder.decode(zipBytes.subarray(pos + 30, pos + 30 + nameLen))
+    const dataStart = pos + 30 + nameLen + extraLen
+    const rawPayload = zipBytes.subarray(dataStart, dataStart + compSize)
+    const plainBytes =
+      method === 8 ? new Uint8Array(inflateRawSync(rawPayload)) : rawPayload
+    expect(computeCrc32(plainBytes)).toBe(expectedCrc)
+    files.set(name, decoder.decode(plainBytes))
+    pos = dataStart + compSize
+  }
+
+  expect(files.has('part-0001.jsonl')).toBe(true)
+  expect(files.has('manifest.json')).toBe(true)
+  expect(files.get('part-0001.jsonl')).toContain(
+    'Caching stores frequently accessed data in fast memory.'
+  )
+  expect(files.get('manifest.json')).toContain(GO_VECTOR_KEY_FILE.fingerprint)
+})
+
 it('locks page behind local private key, decrypts in browser, requires fresh private key for export, and locks cleanly', async () => {
   let unlocked = false
   let records: ChatRecordWireItem[] = [GO_VECTOR_WIRE_RECORD]
@@ -323,8 +400,40 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
           },
         }
       }
-      if (url === '/api/chat_records/export') {
+      if (url === '/api/chat_records/export/start') {
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: {
+              job_token: 'job-export-1',
+              format: 'markdown',
+              delete_after_export: true,
+              total_count: records.length,
+              snapshot_max_id: 42,
+            },
+          },
+        }
+      }
+      if (url === '/api/chat_records/export/chunk') {
         const exported = [...records]
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: {
+              format: 'markdown',
+              items: exported,
+              has_more: false,
+              exported_count: exported.length,
+              deleted_count: 0,
+              total_count: exported.length,
+            },
+          },
+        }
+      }
+      if (url === '/api/chat_records/export/finish') {
+        const count = records.length
         records = []
         return {
           data: {
@@ -332,9 +441,8 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
             message: '',
             data: {
               format: 'markdown',
-              exported_count: exported.length,
-              deleted_count: exported.length,
-              items: exported,
+              exported_count: count,
+              deleted_count: count,
             },
           },
         }
@@ -384,7 +492,7 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
   await userEvent.click(exportButtons.at(-1) as HTMLElement)
 
   const confirmExportBtn = await screen.findByRole('button', {
-    name: 'Export & Delete',
+    name: 'Export ZIP & Delete',
   })
   expect(confirmExportBtn).toBeDisabled()
 
@@ -401,13 +509,23 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
 
   await waitFor(() =>
     expect(postSpy).toHaveBeenCalledWith(
-      '/api/chat_records/export',
+      '/api/chat_records/export/start',
       expect.objectContaining({
         format: 'markdown',
         delete_after_export: true,
         ids: [42],
         vault_flow_token: 'flow-export-1',
         vault_signature: expect.any(String),
+      }),
+      expect.anything()
+    )
+  )
+  await waitFor(() =>
+    expect(postSpy).toHaveBeenCalledWith(
+      '/api/chat_records/export/finish',
+      expect.objectContaining({
+        job_token: 'job-export-1',
+        ack_delete_last_batch: true,
       }),
       expect.anything()
     )

@@ -23,12 +23,15 @@ import type {
   ChatRecordListParams,
   ChatRecordListResponse,
   ChatRecordTargetsResponse,
+  ChatRecordsExportChunkResponse,
   ChatVaultChallengeRequest,
   ChatVaultChallengeResponse,
   ChatVaultStatusResponse,
   DeleteChatRecordsPayload,
   ExportChatRecordsPayload,
   ExportChatRecordsResponse,
+  FinishChatRecordsExportResponse,
+  StartChatRecordsExportResponse,
 } from './types'
 
 export const chatRecordsQueryKeys = {
@@ -148,6 +151,49 @@ export async function exportChatRecords(
   payload: ExportChatRecordsPayload
 ): Promise<ExportChatRecordsResponse> {
   const res = await api.post('/api/chat_records/export', payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function startChatRecordsExport(
+  payload: ExportChatRecordsPayload
+): Promise<StartChatRecordsExportResponse> {
+  const res = await api.post('/api/chat_records/export/start', payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function fetchChatRecordsExportChunk(payload: {
+  job_token: string
+  ack_delete_last_batch: boolean
+  batch_size?: number
+}): Promise<ChatRecordsExportChunkResponse> {
+  const res = await api.post('/api/chat_records/export/chunk', payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function finishChatRecordsExport(payload: {
+  job_token: string
+  ack_delete_last_batch: boolean
+}): Promise<FinishChatRecordsExportResponse> {
+  const res = await api.post('/api/chat_records/export/finish', payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
+  return res.data
+}
+
+export async function cancelChatRecordsExport(payload: {
+  job_token: string
+}): Promise<FinishChatRecordsExportResponse> {
+  const res = await api.post('/api/chat_records/export/cancel', payload, {
     skipBusinessError: true,
     skipErrorHandler: true,
   })

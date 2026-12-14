@@ -917,3 +917,263 @@ func TestChatRecordLargePayloadNoTruncation(t *testing.T) {
 	assert.Equal(t, largeResponse, decrypted.ResponseContent)
 	assert.Equal(t, largeReasoning, decrypted.ReasoningContent)
 }
+
+func TestChatRecordChunkedExportJobLifecycle(t *testing.T) {
+	db := setupChatRecordTestDB(t)
+
+	admin := model.User{
+		Username: "chunk-admin", Password: "hash", Role: common.RoleAdminUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "cad2",
+	}
+	alice := model.User{
+		Username: "chunk-alice", Password: "hash", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "cal2",
+	}
+	require.NoError(t, db.Create(&admin).Error)
+	require.NoError(t, db.Create(&alice).Error)
+
+	now := time.Now().Unix()
+	dbSession := model.UserSession{
+		SID:             "sid-chunk-admin",
+		UserID:          admin.Id,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          model.UserSessionStatusActive,
+		RefreshHash:     strings.Repeat("c", 64),
+		LoginMethod:     "password",
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		ExpiresAt:       now + 3600,
+	}
+	require.NoError(t, db.Create(&dbSession).Error)
+	adminSess := &chatRecordAdminSession{
+		userID:          admin.Id,
+		username:        admin.Username,
+		role:            common.RoleAdminUser,
+		sessionID:       dbSession.SID,
+		userAuthVersion: 1,
+		sessionVersion:  1,
+	}
+
+	vaultKeys := generateTestVaultKeyBundle(t)
+	vault, err := model.CreateChatRecordVault(vaultKeys.signPubPEM, vaultKeys.encPubPEM, vaultKeys.fingerprint, admin.Id)
+	require.NoError(t, err)
+
+	// Unlock vault cookie.
+	unlockChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{Purpose: service.ChatVaultPurposeUnlock})
+	unlockMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeUnlock, unlockChal.Data.UserID, unlockChal.Data.SessionID,
+		unlockChal.Data.Challenge, unlockChal.Data.ContextHash,
+	)
+	unlockBody, _ := common.Marshal(ChatVaultUnlockRequest{
+		FlowToken: unlockChal.Data.FlowToken,
+		Signature: vaultKeys.signP1363(t, unlockMsg),
+	})
+	unlockW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/vault/unlock", string(unlockBody), adminSess, UnlockChatVault, nil)
+	require.Equal(t, http.StatusOK, unlockW.Code)
+	adminSess.vaultCookie = findVaultCookie(unlockW)
+	require.NotNil(t, adminSess.vaultCookie)
+
+	seedEncryptedRecord := func(seq int) *model.ChatRecord {
+		rec := &model.ChatRecord{
+			UserId:         alice.Id,
+			Username:       alice.Username,
+			ModelName:      "deepseek-v4.1-flash",
+			Source:         model.ChatRecordSourceAPI,
+			Format:         model.ChatRecordFormatOpenAIChat,
+			RequestId:      fmt.Sprintf("req-chunk-%d", seq),
+			KeyFingerprint: vault.Fingerprint,
+			CreatedAt:      now + int64(seq),
+		}
+		pt, marshalErr := common.Marshal(service.ChatRecordDecryptedPayload{
+			Messages:        []service.ChatRecordMessage{{Role: "user", Content: fmt.Sprintf("msg-%d", seq)}},
+			ResponseContent: fmt.Sprintf("reply-%d", seq),
+			RequestPreview:  fmt.Sprintf("msg-%d", seq),
+			ResponsePreview: fmt.Sprintf("reply-%d", seq),
+			MessageCount:    1,
+		})
+		require.NoError(t, marshalErr)
+		enc, encErr := service.EncryptChatRecordPayload(vault, rec, pt)
+		require.NoError(t, encErr)
+		rec.EncryptedPayload = model.LongText(enc)
+		require.NoError(t, model.CreateChatRecord(rec))
+		return rec
+	}
+
+	for i := 1; i <= 5; i++ {
+		seedEncryptedRecord(i)
+	}
+
+	// 1. Unsigned /export/start must fail with 403.
+	unsignedW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/start", `{"format":"jsonl","delete_after_export":true}`, adminSess, StartChatRecordsExport, nil)
+	assert.Equal(t, http.StatusForbidden, unsignedW.Code)
+
+	// 2. Signed /export/start creates job covering exact 5 records.
+	deleteTrue := true
+	startChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "jsonl",
+			DeleteAfterExport: true,
+		},
+	})
+	startMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, startChal.Data.UserID, startChal.Data.SessionID,
+		startChal.Data.Challenge, startChal.Data.ContextHash,
+	)
+	startBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "jsonl",
+		DeleteAfterExport: &deleteTrue,
+		VaultFlowToken:    startChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, startMsg),
+	})
+	startW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/start", string(startBody), adminSess, StartChatRecordsExport, nil)
+	require.Equal(t, http.StatusOK, startW.Code, startW.Body.String())
+	if nextCookie := findVaultCookie(startW); nextCookie != nil {
+		adminSess.vaultCookie = nextCookie
+	}
+
+	var startResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			JobToken      string `json:"job_token"`
+			TotalCount    int64  `json:"total_count"`
+			SnapshotMaxID int    `json:"snapshot_max_id"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(startW.Body.Bytes(), &startResp))
+	require.True(t, startResp.Success)
+	require.NotEmpty(t, startResp.Data.JobToken)
+	assert.EqualValues(t, 5, startResp.Data.TotalCount)
+
+	// 3. Single-flight concurrency guard: a second concurrent /export/start returns 409 Conflict.
+	dupChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "jsonl",
+			DeleteAfterExport: true,
+		},
+	})
+	dupMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, dupChal.Data.UserID, dupChal.Data.SessionID,
+		dupChal.Data.Challenge, dupChal.Data.ContextHash,
+	)
+	dupBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "jsonl",
+		DeleteAfterExport: &deleteTrue,
+		VaultFlowToken:    dupChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, dupMsg),
+	})
+	dupW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/start", string(dupBody), adminSess, StartChatRecordsExport, nil)
+	assert.Equal(t, http.StatusConflict, dupW.Code)
+
+	// 4. Simulate live production traffic arriving AFTER snapshot: record #6 must NEVER be exported or deleted.
+	liveRec := seedEncryptedRecord(6)
+
+	callChunk := func(jobToken string, ack bool, batchSize int) (int, []ChatRecordWireItem, bool, int64, int64) {
+		body, _ := common.Marshal(ChatRecordsExportChunkRequest{
+			JobToken:           jobToken,
+			AckDeleteLastBatch: ack,
+			BatchSize:          batchSize,
+		})
+		w := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/chunk", string(body), adminSess, FetchChatRecordsExportChunk, nil)
+		if w.Code != http.StatusOK {
+			return w.Code, nil, false, 0, 0
+		}
+		var resp struct {
+			Data struct {
+				Items         []ChatRecordWireItem `json:"items"`
+				HasMore       bool                 `json:"has_more"`
+				ExportedCount int64                `json:"exported_count"`
+				DeletedCount  int64                `json:"deleted_count"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &resp))
+		return w.Code, resp.Data.Items, resp.Data.HasMore, resp.Data.ExportedCount, resp.Data.DeletedCount
+	}
+
+	// Chunk 1: fetches records 1..2; nothing deleted yet.
+	code, items1, hasMore1, exp1, del1 := callChunk(startResp.Data.JobToken, false, 2)
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, items1, 2)
+	assert.True(t, hasMore1)
+	assert.EqualValues(t, 2, exp1)
+	assert.EqualValues(t, 0, del1)
+	var dbCount int64
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 6, dbCount, "batch 1 must not be deleted until browser acks")
+
+	// Chunk 2: acks & deletes 1..2, fetches 3..4.
+	code, items2, hasMore2, exp2, del2 := callChunk(startResp.Data.JobToken, true, 2)
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, items2, 2)
+	assert.True(t, hasMore2)
+	assert.EqualValues(t, 4, exp2)
+	assert.EqualValues(t, 2, del2)
+
+	// Chunk 3: acks & deletes 3..4, fetches final record 5 (has_more=false, ignores liveRec #6).
+	code, items3, hasMore3, exp3, del3 := callChunk(startResp.Data.JobToken, true, 2)
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, items3, 1)
+	assert.False(t, hasMore3)
+	assert.EqualValues(t, 5, exp3)
+	assert.EqualValues(t, 4, del3)
+	assert.NotEqual(t, liveRec.Id, items3[0].Id)
+
+	// Finish: acks & deletes final record 5; ONLY liveRec #6 remains!
+	finishBody, _ := common.Marshal(ChatRecordsExportFinishRequest{
+		JobToken:           startResp.Data.JobToken,
+		AckDeleteLastBatch: true,
+	})
+	finishW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/finish", string(finishBody), adminSess, FinishChatRecordsExport, nil)
+	require.Equal(t, http.StatusOK, finishW.Code, finishW.Body.String())
+	assert.Contains(t, finishW.Body.String(), `"exported_count":5`)
+	assert.Contains(t, finishW.Body.String(), `"deleted_count":5`)
+
+	var remaining []model.ChatRecord
+	require.NoError(t, db.Find(&remaining).Error)
+	require.Len(t, remaining, 1)
+	assert.Equal(t, liveRec.Id, remaining[0].Id)
+
+	// Replaying finished job_token on /chunk fails with 403.
+	replayCode, _, _, _, _ := callChunk(startResp.Data.JobToken, false, 2)
+	assert.Equal(t, http.StatusForbidden, replayCode)
+
+	// 5. Starting a new job for liveRec #6 succeeds (slot released!), and cancelling preserves un-acked #6 safely.
+	cancelChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "markdown",
+			DeleteAfterExport: true,
+		},
+	})
+	cancelMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, cancelChal.Data.UserID, cancelChal.Data.SessionID,
+		cancelChal.Data.Challenge, cancelChal.Data.ContextHash,
+	)
+	cancelStartBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "markdown",
+		DeleteAfterExport: &deleteTrue,
+		VaultFlowToken:    cancelChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, cancelMsg),
+	})
+	cancelStartW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/start", string(cancelStartBody), adminSess, StartChatRecordsExport, nil)
+	require.Equal(t, http.StatusOK, cancelStartW.Code, cancelStartW.Body.String())
+	var cancelStartResp struct {
+		Data struct {
+			JobToken string `json:"job_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(cancelStartW.Body.Bytes(), &cancelStartResp))
+
+	code, itemsCancel, _, _, _ := callChunk(cancelStartResp.Data.JobToken, false, 2)
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, itemsCancel, 1)
+
+	cancelReqBody, _ := common.Marshal(ChatRecordsExportFinishRequest{JobToken: cancelStartResp.Data.JobToken})
+	cancelW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/cancel", string(cancelReqBody), adminSess, CancelChatRecordsExport, nil)
+	require.Equal(t, http.StatusOK, cancelW.Code)
+
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 1, dbCount, "cancelled job must never delete un-acked records")
+}

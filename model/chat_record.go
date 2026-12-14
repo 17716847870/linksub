@@ -1,11 +1,13 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 
@@ -437,6 +439,135 @@ func ListChatRecordsForExport(filter ChatRecordFilter, ids []int, limit int) ([]
 		return nil, err
 	}
 	return records, nil
+}
+
+func SnapshotChatRecordExportScope(filter ChatRecordFilter, ids []int) (int64, int, error) {
+	tx := DB.Model(&ChatRecord{})
+	if len(ids) > 0 {
+		tx = tx.Where("id IN ?", ids)
+	} else {
+		tx = applyChatRecordFilter(tx, filter)
+	}
+	var maxID int
+	if err := tx.Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
+		return 0, 0, err
+	}
+	if maxID <= 0 {
+		return 0, 0, nil
+	}
+	countTx := DB.Model(&ChatRecord{}).Where("id <= ?", maxID)
+	if len(ids) > 0 {
+		countTx = countTx.Where("id IN ?", ids)
+	} else {
+		countTx = applyChatRecordFilter(countTx, filter)
+	}
+	var total int64
+	if err := countTx.Count(&total).Error; err != nil {
+		return 0, 0, err
+	}
+	return total, maxID, nil
+}
+
+// FetchChatRecordsExportBatch walks matching chat records in primary-key order using O(log N)
+// keyset pagination (never OFFSET) and caps both row count and cumulative payload bytes so
+// exporting hundreds of thousands of rows keeps server RAM and DB I/O flat.
+func FetchChatRecordsExportBatch(
+	filter ChatRecordFilter,
+	ids []int,
+	afterID int,
+	maxID int,
+	maxRows int,
+	maxBytes int,
+) ([]*ChatRecord, int, bool, error) {
+	if maxID <= 0 || afterID >= maxID {
+		return []*ChatRecord{}, afterID, false, nil
+	}
+	if maxRows <= 0 {
+		maxRows = 500
+	}
+	if maxBytes <= 0 {
+		maxBytes = 4 * 1024 * 1024
+	}
+	const subPageSize = 50
+
+	collected := make([]*ChatRecord, 0, min(maxRows, subPageSize*2))
+	cursor := afterID
+	totalBytes := 0
+	hasMore := false
+
+	for len(collected) < maxRows && cursor < maxID {
+		need := min(subPageSize, maxRows-len(collected)+1)
+		tx := DB.Model(&ChatRecord{}).Where("id > ? AND id <= ?", cursor, maxID)
+		if len(ids) > 0 {
+			tx = tx.Where("id IN ?", ids)
+		} else {
+			tx = applyChatRecordFilter(tx, filter)
+		}
+		var page []*ChatRecord
+		if err := tx.Order("id ASC").Limit(need).Find(&page).Error; err != nil {
+			return nil, cursor, false, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		stoppedEarly := false
+		for i, rec := range page {
+			rowBytes := len(rec.EncryptedPayload) + len(rec.RequestMessages) + len(rec.ResponseContent) + len(rec.ReasoningContent) + 256
+			if len(collected) >= maxRows || (len(collected) > 0 && totalBytes+rowBytes > maxBytes) {
+				hasMore = true
+				stoppedEarly = true
+				break
+			}
+			collected = append(collected, rec)
+			totalBytes += rowBytes
+			cursor = rec.Id
+			if i == len(page)-1 && len(page) == need {
+				// More rows may exist beyond this sub-page.
+				hasMore = cursor < maxID
+			}
+		}
+		if stoppedEarly || len(page) < need {
+			if !stoppedEarly {
+				hasMore = false
+			}
+			break
+		}
+	}
+
+	return collected, cursor, hasMore, nil
+}
+
+// DeleteChatRecordsByIDsPaced deletes exported record IDs in small primary-key sub-batches
+// with brief pauses between batches so live production traffic is never blocked.
+func DeleteChatRecordsByIDsPaced(ctx context.Context, ids []int, batchSize int, pause time.Duration) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = 100
+	}
+	var totalDeleted int64
+	for start := 0; start < len(ids); start += batchSize {
+		if ctx != nil && ctx.Err() != nil {
+			return totalDeleted, ctx.Err()
+		}
+		end := min(start+batchSize, len(ids))
+		res := DB.Where("id IN ?", ids[start:end]).Delete(&ChatRecord{})
+		if res.Error != nil {
+			return totalDeleted, res.Error
+		}
+		totalDeleted += res.RowsAffected
+		if end < len(ids) && pause > 0 {
+			timer := time.NewTimer(pause)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return totalDeleted, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return totalDeleted, nil
 }
 
 func DeleteChatRecordsByIDs(ids []int) (int64, error) {

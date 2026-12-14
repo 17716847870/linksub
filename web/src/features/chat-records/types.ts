@@ -227,6 +227,41 @@ export interface ExportChatRecordsResponse {
   }
 }
 
+export interface StartChatRecordsExportResponse {
+  success: boolean
+  message: string
+  data: {
+    job_token: string
+    format: ChatRecordExportFormat
+    delete_after_export: boolean
+    total_count: number
+    snapshot_max_id: number
+  }
+}
+
+export interface ChatRecordsExportChunkResponse {
+  success: boolean
+  message: string
+  data: {
+    format: ChatRecordExportFormat
+    items: ChatRecordWireItem[]
+    has_more: boolean
+    exported_count: number
+    deleted_count: number
+    total_count: number
+  }
+}
+
+export interface FinishChatRecordsExportResponse {
+  success: boolean
+  message: string
+  data: {
+    format?: ChatRecordExportFormat
+    exported_count: number
+    deleted_count: number
+  }
+}
+
 export interface DeleteChatRecordsPayload {
   ids?: number[]
   user_id?: number

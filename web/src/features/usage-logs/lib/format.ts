@@ -541,6 +541,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
     'Enabled chat recording for user {{username}} (ID: {{user_id}})',
   'chat_record.target_disable':
     'Disabled chat recording for user {{username}} (ID: {{user_id}})',
+  'chat_record.export_start':
+    'Started exporting {{total}} chat records ({{format}})',
   'chat_record.export': 'Exported {{exported}} chat records ({{format}})',
   'chat_record.export_delete':
     'Exported {{exported}} chat records ({{format}}) and deleted {{deleted}} from server',

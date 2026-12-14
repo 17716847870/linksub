@@ -32,6 +32,7 @@ const (
 	AuthFlowPurposeEmailBinding       = "email_binding"
 	AuthFlowPurposeChatVaultChallenge = "chat_vault_challenge"
 	AuthFlowPurposeChatVaultSession   = "chat_vault_session"
+	AuthFlowPurposeChatVaultExportJob = "chat_vault_export_job"
 	AuthFlowTokenBytes                = 32
 	AuthFlowDefaultCleanupRetention   = 24 * time.Hour
 )
@@ -285,6 +286,62 @@ func ConsumeAuthFlowWithAction(token string, match AuthFlowMatch, action func(tx
 		return nil, err
 	}
 	return &consumed, nil
+}
+
+// UpdateAuthFlowWithAction locks an active unconsumed flow, runs action inside
+// the transaction, and atomically updates its payload and optional expiry.
+func UpdateAuthFlowWithAction(
+	token string,
+	match AuthFlowMatch,
+	action func(tx *gorm.DB, flow *AuthFlow) (nextPayload string, nextExpiresAt time.Time, err error),
+) (*AuthFlow, error) {
+	if token == "" || match.Purpose == "" || action == nil {
+		return nil, ErrAuthFlowInvalid
+	}
+	var updated AuthFlow
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		if err := applyAuthFlowMatch(lockForUpdate(tx), token, match).First(&updated).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAuthFlowInvalid
+			}
+			return err
+		}
+		if updated.ConsumedAt != nil {
+			return ErrAuthFlowConsumed
+		}
+		if !updated.ExpiresAt.After(now) {
+			return ErrAuthFlowExpired
+		}
+		nextPayload, nextExpiresAt, err := action(tx, &updated)
+		if err != nil {
+			return err
+		}
+		updates := map[string]any{
+			"payload": nextPayload,
+		}
+		updated.Payload = nextPayload
+		if !nextExpiresAt.IsZero() {
+			updates["expires_at"] = nextExpiresAt
+			updated.ExpiresAt = nextExpiresAt
+		}
+		return tx.Model(&AuthFlow{}).Where("id = ? AND consumed_at IS NULL", updated.Id).Updates(updates).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+// ConsumeAuthFlowsBySession marks all active flows for a purpose/user/session consumed.
+func ConsumeAuthFlowsBySession(purpose string, userID int, sessionID string) error {
+	if strings.TrimSpace(purpose) == "" || userID <= 0 || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	now := time.Now()
+	return DB.Model(&AuthFlow{}).
+		Where("purpose = ? AND user_id = ? AND session_id = ? AND consumed_at IS NULL", purpose, userID, sessionID).
+		Update("consumed_at", now).Error
 }
 
 func DeleteExpiredAuthFlows(now time.Time) error {

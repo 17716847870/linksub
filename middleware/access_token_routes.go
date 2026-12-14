@@ -362,6 +362,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/chat_records/targets/:user_id": accessTokenSessionRule,
 	"GET /api/chat_records/:id":              accessTokenSessionRule,
 	"POST /api/chat_records/export":          accessTokenSessionRule,
+	"POST /api/chat_records/export/start":    accessTokenSessionRule,
+	"POST /api/chat_records/export/chunk":    accessTokenSessionRule,
+	"POST /api/chat_records/export/finish":   accessTokenSessionRule,
+	"POST /api/chat_records/export/cancel":   accessTokenSessionRule,
 	"POST /api/chat_records/delete":          accessTokenSessionRule,
 
 	// router/relay-router.go

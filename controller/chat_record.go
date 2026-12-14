@@ -97,6 +97,17 @@ type ExportChatRecordsRequest struct {
 	VaultSignature    string `json:"vault_signature"`
 }
 
+type ChatRecordsExportChunkRequest struct {
+	JobToken           string `json:"job_token"`
+	AckDeleteLastBatch bool   `json:"ack_delete_last_batch"`
+	BatchSize          int    `json:"batch_size"`
+}
+
+type ChatRecordsExportFinishRequest struct {
+	JobToken           string `json:"job_token"`
+	AckDeleteLastBatch bool   `json:"ack_delete_last_batch"`
+}
+
 type DeleteChatRecordsRequest struct {
 	IDs            []int  `json:"ids"`
 	UserId         int    `json:"user_id"`
@@ -791,6 +802,293 @@ func ExportChatRecords(c *gin.Context) {
 			"exported_count": len(exportedIDs),
 			"deleted_count":  deletedCount,
 			"items":          items,
+		},
+	})
+}
+
+// StartChatRecordsExport verifies a fresh single-use local private key signature
+// and starts a low-impact, keyset-paginated streaming export job covering ALL
+// matching records up to the snapshot high-water mark (no 5,000-row cap).
+func StartChatRecordsExport(c *gin.Context) {
+	identity, vault, unlocked := requireUnlockedChatVault(c)
+	if !unlocked {
+		return
+	}
+	var req ExportChatRecordsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters")
+		return
+	}
+
+	deleteAfterExport := true
+	if req.DeleteAfterExport != nil {
+		deleteAfterExport = *req.DeleteAfterExport
+	}
+
+	normalizedCtx, err := normalizeChatVaultExportContext(ChatVaultExportContext{
+		Format:            req.Format,
+		DeleteAfterExport: deleteAfterExport,
+		IDs:               req.IDs,
+		UserId:            req.UserId,
+		Username:          req.Username,
+		ModelName:         req.ModelName,
+		Source:            req.Source,
+		FormatFilter:      req.FormatFilter,
+		Keyword:           req.Keyword,
+		StartTimestamp:    req.StartTimestamp,
+		EndTimestamp:      req.EndTimestamp,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	expectedHash, err := service.ComputeChatVaultContextHash(normalizedCtx)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	if err := service.ConsumeAndVerifyChatVaultChallenge(
+		identity,
+		service.ChatVaultPurposeExport,
+		req.VaultFlowToken,
+		expectedHash,
+		req.VaultSignature,
+		nil,
+	); err != nil {
+		recordManageAudit(c, "chat_record.vault_export_verify_failed", map[string]any{
+			"fingerprint": vault.Fingerprint[:16],
+		})
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"message": "Private key verification failed",
+		})
+		return
+	}
+
+	filter := model.ChatRecordFilter{
+		UserId:         normalizedCtx.UserId,
+		Username:       normalizedCtx.Username,
+		ModelName:      normalizedCtx.ModelName,
+		Source:         normalizedCtx.Source,
+		Format:         normalizedCtx.FormatFilter,
+		Keyword:        normalizedCtx.Keyword,
+		StartTimestamp: normalizedCtx.StartTimestamp,
+		EndTimestamp:   normalizedCtx.EndTimestamp,
+	}
+
+	totalCount, snapshotMaxID, err := model.SnapshotChatRecordExportScope(filter, normalizedCtx.IDs)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if totalCount == 0 || snapshotMaxID <= 0 {
+		common.ApiErrorT(c, "No chat records found to export")
+		return
+	}
+
+	jobToken, err := service.CreateChatVaultExportJob(
+		identity,
+		vault,
+		normalizedCtx.Format,
+		normalizedCtx.DeleteAfterExport,
+		normalizedCtx.IDs,
+		filter,
+		totalCount,
+		snapshotMaxID,
+	)
+	if err != nil {
+		if errors.Is(err, service.ErrChatExportInProgress) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"message": "Another chat records export is already in progress. Please wait for it to finish.",
+			})
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+
+	// Refresh unlock session cookie since the admin just freshly verified their private key.
+	_, _ = service.IssueChatVaultSession(c, identity, vault.Fingerprint)
+
+	recordManageAudit(c, "chat_record.export_start", map[string]any{
+		"total":               totalCount,
+		"format":              normalizedCtx.Format,
+		"delete_after_export": normalizedCtx.DeleteAfterExport,
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"job_token":           jobToken,
+			"format":              normalizedCtx.Format,
+			"delete_after_export": normalizedCtx.DeleteAfterExport,
+			"total_count":         totalCount,
+			"snapshot_max_id":     snapshotMaxID,
+		},
+	})
+}
+
+func FetchChatRecordsExportChunk(c *gin.Context) {
+	identity, ok := requireAdminSessionForChatVault(c)
+	if !ok {
+		return
+	}
+	vault, err := model.GetChatRecordVault()
+	if err != nil {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "CHAT_VAULT_NOT_CONFIGURED",
+			"message": "Chat records vault key is not configured",
+		})
+		return
+	}
+	var req ChatRecordsExportChunkRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters")
+		return
+	}
+	batchSize := req.BatchSize
+	if batchSize <= 0 || batchSize > 500 {
+		batchSize = 500
+	}
+
+	result, err := service.AdvanceChatVaultExportJob(
+		c.Request.Context(),
+		identity,
+		vault,
+		req.JobToken,
+		req.AckDeleteLastBatch,
+		batchSize,
+		4*1024*1024,
+	)
+	if err != nil {
+		if errors.Is(err, service.ErrChatExportJobInvalid) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"message": "Chat records export session is invalid or expired",
+			})
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+
+	items := make([]ChatRecordWireItem, 0, len(result.Records))
+	for _, rec := range result.Records {
+		items = append(items, buildChatRecordWireItem(rec))
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"format":         result.Format,
+			"items":          items,
+			"has_more":       result.HasMore,
+			"exported_count": result.ExportedCount,
+			"deleted_count":  result.DeletedCount,
+			"total_count":    result.TotalCount,
+		},
+	})
+}
+
+func FinishChatRecordsExport(c *gin.Context) {
+	identity, ok := requireAdminSessionForChatVault(c)
+	if !ok {
+		return
+	}
+	vault, err := model.GetChatRecordVault()
+	if err != nil {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "CHAT_VAULT_NOT_CONFIGURED",
+			"message": "Chat records vault key is not configured",
+		})
+		return
+	}
+	var req ChatRecordsExportFinishRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters")
+		return
+	}
+
+	state, err := service.FinishChatVaultExportJob(
+		c.Request.Context(),
+		identity,
+		vault,
+		req.JobToken,
+		req.AckDeleteLastBatch,
+	)
+	if err != nil {
+		if errors.Is(err, service.ErrChatExportJobInvalid) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"message": "Chat records export session is invalid or expired",
+			})
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+
+	if state.DeleteAfterExport {
+		recordManageAudit(c, "chat_record.export_delete", map[string]any{
+			"exported": state.ExportedCount,
+			"deleted":  state.DeletedCount,
+			"format":   state.Format,
+		})
+	} else {
+		recordManageAudit(c, "chat_record.export", map[string]any{
+			"exported": state.ExportedCount,
+			"format":   state.Format,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"format":         state.Format,
+			"exported_count": state.ExportedCount,
+			"deleted_count":  state.DeletedCount,
+		},
+	})
+}
+
+func CancelChatRecordsExport(c *gin.Context) {
+	identity, ok := requireAdminSessionForChatVault(c)
+	if !ok {
+		return
+	}
+	var req ChatRecordsExportFinishRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters")
+		return
+	}
+
+	state, err := service.CancelChatVaultExportJob(identity, req.JobToken)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data": gin.H{
+				"exported_count": 0,
+				"deleted_count":  0,
+			},
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data": gin.H{
+			"exported_count": state.ExportedCount,
+			"deleted_count":  state.DeletedCount,
 		},
 	})
 }
