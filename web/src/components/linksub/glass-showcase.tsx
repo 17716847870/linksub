@@ -16,9 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Rotate3D } from 'lucide-react'
+import { Code2, Rotate3D } from 'lucide-react'
 import { motion } from 'motion/react'
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import claudeThumbnail from '@/assets/linksub/claude-thumb.webp'
@@ -30,6 +30,7 @@ import geminiPoster from '@/assets/linksub/gemini.webp'
 import gptThumbnail from '@/assets/linksub/gpt-thumb.webp'
 import gptPoster from '@/assets/linksub/gpt.webp'
 import { LoadingState } from '@/components/loading-state'
+import { Button } from '@/components/ui/button'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { MOTION_TRANSITION } from '@/lib/motion'
 import {
@@ -39,6 +40,8 @@ import {
 } from '@/lib/theme-storage'
 
 import type { Character } from './character'
+
+const CharacterExportDialog = lazy(() => import('./character-export-dialog'))
 
 const posters: Record<Character, string> = {
   deepseek: deepseekPoster,
@@ -54,6 +57,8 @@ export function GlassShowcase(props: { paused: boolean }) {
     readThemePreference(THEME_STORAGE_KEYS.artwork, artworkOptions, 'deepseek')
   )
   const [switched, setSwitched] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
+
   return (
     <div className='linksub-showcase'>
       <div className='linksub-artwork'>
@@ -61,38 +66,65 @@ export function GlassShowcase(props: { paused: boolean }) {
           key={artwork}
           character={artwork}
           switched={switched}
-          paused={props.paused}
+          paused={props.paused || exportOpen}
         />
       </div>
-      <ToggleGroup
-        className='linksub-artwork-picker'
-        aria-label={t('Homepage artwork')}
-        spacing={1}
-        value={[artwork]}
-        onValueChange={([next]) => {
-          if (!next || !Object.hasOwn(posters, next)) return
-          setSwitched(true)
-          setArtwork(next as Character)
-          writeThemePreference(THEME_STORAGE_KEYS.artwork, next)
-        }}
-      >
-        <ToggleGroupItem value='deepseek'>
-          <img src={deepseekThumbnail} alt='' className='size-7 rounded-full' />{' '}
-          {t('DeepSeek')}
-        </ToggleGroupItem>
-        <ToggleGroupItem value='gpt'>
-          <img src={gptThumbnail} alt='' className='size-7 rounded-full' />{' '}
-          {t('GPT')}
-        </ToggleGroupItem>
-        <ToggleGroupItem value='claude'>
-          <img src={claudeThumbnail} alt='' className='size-7 rounded-full' />{' '}
-          {t('Claude')}
-        </ToggleGroupItem>
-        <ToggleGroupItem value='gemini'>
-          <img src={geminiThumbnail} alt='' className='size-7 rounded-full' />{' '}
-          {t('Gemini')}
-        </ToggleGroupItem>
-      </ToggleGroup>
+      <div className='linksub-showcase-controls'>
+        <ToggleGroup
+          className='linksub-artwork-picker'
+          aria-label={t('Homepage artwork')}
+          spacing={1}
+          value={[artwork]}
+          onValueChange={([next]) => {
+            if (!next || !Object.hasOwn(posters, next)) return
+            setSwitched(true)
+            setArtwork(next as Character)
+            writeThemePreference(THEME_STORAGE_KEYS.artwork, next)
+          }}
+        >
+          <ToggleGroupItem value='deepseek'>
+            <img
+              src={deepseekThumbnail}
+              alt=''
+              className='size-7 rounded-full'
+            />{' '}
+            {t('DeepSeek')}
+          </ToggleGroupItem>
+          <ToggleGroupItem value='gpt'>
+            <img src={gptThumbnail} alt='' className='size-7 rounded-full' />{' '}
+            {t('GPT')}
+          </ToggleGroupItem>
+          <ToggleGroupItem value='claude'>
+            <img src={claudeThumbnail} alt='' className='size-7 rounded-full' />{' '}
+            {t('Claude')}
+          </ToggleGroupItem>
+          <ToggleGroupItem value='gemini'>
+            <img src={geminiThumbnail} alt='' className='size-7 rounded-full' />{' '}
+            {t('Gemini')}
+          </ToggleGroupItem>
+        </ToggleGroup>
+        <Button
+          type='button'
+          variant='ghost'
+          size='sm'
+          className='linksub-export-trigger'
+          aria-label={t('Export Code')}
+          title={t('Export 3D Character Code')}
+          onClick={() => setExportOpen(true)}
+        >
+          <Code2 className='size-4' aria-hidden='true' />
+          <span>{t('Export Code')}</span>
+        </Button>
+      </div>
+      {exportOpen && (
+        <Suspense fallback={null}>
+          <CharacterExportDialog
+            open={exportOpen}
+            onOpenChange={setExportOpen}
+            character={artwork}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
