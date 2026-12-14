@@ -176,6 +176,12 @@ func TestMaskSensitiveInfoMasksOnlyTheUpstreamAddress(t *testing.T) {
 			want:         `invalid parameter (View error details at https://platform.openai.com/docs/errors.)`,
 		},
 		{
+			name:         "strips third-party reseller error details hint forwarded across multi-hop custom upstream",
+			upstreamURLs: []string{"https://api.relaycore.cn"},
+			input:        `服务暂时不可用。 request_id: 202612141345433618001958268d9d6x0FNZsEF (View error details at https://tasksetly.com.)`,
+			want:         `服务暂时不可用。 request_id: 202612141345433618001958268d9d6x0FNZsEF`,
+		},
+		{
 			name:         "does not widen multi-tenant shared hosting suffixes to unrelated tenants",
 			upstreamURLs: []string{"https://my-gateway.workers.dev"},
 			input:        `failed at https://my-gateway.workers.dev/v1/chat; docs at https://other-tenant.workers.dev/help`,

@@ -1,13 +1,16 @@
 package helper
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -365,4 +368,65 @@ func GenerateFinalUsageResponse(id string, createAt int64, model string, usage d
 		Choices:           make([]dto.ChatCompletionsStreamResponseChoice, 0),
 		Usage:             &usage,
 	}
+}
+
+var upstreamErrorMarker = []byte(`"error"`)
+
+// MaskUpstreamErrorPayload masks upstream addresses and third-party error
+// details hints inside error message fields of raw JSON payloads forwarded
+// from upstream (such as SSE response.failed / error events, WebSocket error
+// frames, or non-streaming failed Responses bodies). Normal chunks without an
+// error marker return immediately with zero JSON parsing overhead.
+func MaskUpstreamErrorPayload(c *gin.Context, payload []byte) []byte {
+	if c == nil || len(payload) == 0 || !bytes.Contains(payload, upstreamErrorMarker) {
+		return payload
+	}
+	var upstreamURLs []string
+	loadedURLs := false
+	patched := payload
+	paths := [2]string{"error.message", "response.error.message"}
+	for _, path := range paths {
+		res := ojson.GetBytes(patched, path)
+		if res.Type != ojson.String || res.Str == "" {
+			continue
+		}
+		if !loadedURLs {
+			upstreamURLs = common.UpstreamAddresses(c)
+			loadedURLs = true
+		}
+		masked := common.MaskSensitiveInfo(res.Str, upstreamURLs...)
+		if masked == res.Str {
+			continue
+		}
+		if next, err := ojson.SetBytes(patched, path, masked); err == nil {
+			patched = next
+		}
+	}
+	if ojson.GetBytes(patched, "type").Str == "error" {
+		res := ojson.GetBytes(patched, "message")
+		if res.Type == ojson.String && res.Str != "" {
+			if !loadedURLs {
+				upstreamURLs = common.UpstreamAddresses(c)
+			}
+			masked := common.MaskSensitiveInfo(res.Str, upstreamURLs...)
+			if masked != res.Str {
+				if next, err := ojson.SetBytes(patched, "message", masked); err == nil {
+					patched = next
+				}
+			}
+		}
+	}
+	return patched
+}
+
+func MaskUpstreamErrorPayloadString(c *gin.Context, data string) string {
+	if c == nil || data == "" || !strings.Contains(data, `"error"`) {
+		return data
+	}
+	raw := []byte(data)
+	masked := MaskUpstreamErrorPayload(c, raw)
+	if bytes.Equal(masked, raw) {
+		return data
+	}
+	return string(masked)
 }

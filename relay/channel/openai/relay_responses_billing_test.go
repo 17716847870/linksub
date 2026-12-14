@@ -706,3 +706,99 @@ func TestAzureHostedWebSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestOaiResponsesMasksUpstreamErrorHintsInStreamAndJSON(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+	})
+	const upstreamMsg = "服务暂时不可用。 request_id: 202612141345433618001958268d9d6x0FNZsEF (View error details at https://tasksetly.com.)"
+	const cleanMsg = "服务暂时不可用。 request_id: 202612141345433618001958268d9d6x0FNZsEF"
+
+	tests := []struct {
+		name        string
+		baseURL     string
+		stream      bool
+		contentType string
+		body        string
+		wantContain []string
+		wantAbsent  []string
+	}{
+		{
+			name:        "stream response.failed strips same-root upstream hint and preserves assistant delta text",
+			baseURL:     "https://z.tasksetly.com",
+			stream:      true,
+			contentType: "text/event-stream",
+			body: "event: response.output_text.delta\n" +
+				`data: {"type":"response.output_text.delta","delta":"keep literal \"error\" text https://tasksetly.com"}` + "\n\n" +
+				"event: response.failed\n" +
+				`data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"` + upstreamMsg + `"}}}` + "\n\n",
+			wantContain: []string{cleanMsg, `keep literal \"error\" text https://tasksetly.com`},
+			wantAbsent:  []string{"View error details at https://tasksetly.com"},
+		},
+		{
+			name:        "stream error event strips multi-hop reseller hint",
+			baseURL:     "https://api.relaycore.cn",
+			stream:      true,
+			contentType: "text/event-stream",
+			body: "event: error\n" +
+				`data: {"type":"error","error":{"code":"server_error","message":"` + upstreamMsg + `"}}` + "\n\n",
+			wantContain: []string{cleanMsg},
+			wantAbsent:  []string{"tasksetly.com"},
+		},
+		{
+			name:        "non-streaming failed response without error.type strips hint",
+			baseURL:     "https://z.tasksetly.com",
+			stream:      false,
+			contentType: "application/json",
+			body:        `{"id":"resp_1","object":"response","model":"gpt-6.3-astra","status":"failed","error":{"code":"server_error","message":"` + upstreamMsg + `"}}`,
+			wantContain: []string{cleanMsg},
+			wantAbsent:  []string{"tasksetly.com"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeSub2API)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, tc.baseURL)
+			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, tc.baseURL)
+
+			info := &relaycommon.RelayInfo{
+				RelayMode:       relayconstant.RelayModeResponses,
+				RelayFormat:     types.RelayFormatOpenAIResponses,
+				OriginModelName: "gpt-6.3-astra",
+				IsStream:        tc.stream,
+				DisablePing:     true,
+				ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeSub2API, UpstreamModelName: "gpt-6.3-astra"},
+			}
+			adaptor := &Adaptor{}
+			adaptor.Init(info)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+				Header:     http.Header{"Content-Type": []string{tc.contentType}},
+			}
+
+			var apiErr *types.NewAPIError
+			if tc.stream {
+				_, apiErr = OaiResponsesStreamHandler(c, info, resp)
+			} else {
+				_, apiErr = OaiResponsesHandler(c, info, resp)
+			}
+			require.Nil(t, apiErr)
+
+			out := rec.Body.String()
+			for _, want := range tc.wantContain {
+				assert.Contains(t, out, want)
+			}
+			for _, forbidden := range tc.wantAbsent {
+				assert.NotContains(t, out, forbidden)
+			}
+		})
+	}
+}

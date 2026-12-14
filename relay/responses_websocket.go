@@ -403,6 +403,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return nil
 			}
 			info.SetFirstResponseTime()
+			incoming.body = helper.MaskUpstreamErrorPayload(c, incoming.body)
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`

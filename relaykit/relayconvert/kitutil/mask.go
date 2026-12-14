@@ -52,7 +52,61 @@ var (
 		"vercel.app":                  {},
 		"workers.dev":                 {},
 	}
+	// officialProviderDocsDomains are official AI model/cloud provider domains
+	// whose documentation links inside "(View error details at ...)" remain
+	// helpful to callers. Third-party reseller/relay hints on custom upstream
+	// channels are stripped even when forwarded across multi-hop resellers.
+	officialProviderDocsDomains = map[string]struct{}{
+		"ai.google.dev":    {},
+		"alibabacloud.com": {},
+		"aliyun.com":       {},
+		"amazonaws.com":    {},
+		"anthropic.com":    {},
+		"aws.amazon.com":   {},
+		"azure.com":        {},
+		"baidubce.com":     {},
+		"bigmodel.cn":      {},
+		"claude.ai":        {},
+		"cloudflare.com":   {},
+		"cohere.com":       {},
+		"deepseek.com":     {},
+		"fireworks.ai":     {},
+		"github.com":       {},
+		"google.com":       {},
+		"googleapis.com":   {},
+		"groq.com":         {},
+		"huggingface.co":   {},
+		"microsoft.com":    {},
+		"minimax.io":       {},
+		"minimaxi.com":     {},
+		"mistral.ai":       {},
+		"moonshot.cn":      {},
+		"openai.com":       {},
+		"openrouter.ai":    {},
+		"perplexity.ai":    {},
+		"siliconflow.cn":   {},
+		"tencent.com":      {},
+		"together.ai":      {},
+		"volcengine.com":   {},
+		"x.ai":             {},
+	}
 )
+
+func isOfficialProviderDocsHost(host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if lower == "" {
+		return false
+	}
+	if _, ok := officialProviderDocsDomains[lower]; ok {
+		return true
+	}
+	for domain := range officialProviderDocsDomains {
+		if hasDomainSuffix(lower, domain) {
+			return true
+		}
+	}
+	return false
+}
 
 type upstreamMaskScope struct {
 	host string
@@ -217,9 +271,10 @@ func MaskSensitiveInfo(str string, upstreamURLs ...string) string {
 		}
 	}
 
-	// Strip parenthetical "view error details" tails that point to a configured
-	// upstream host or its registrable root domain, preserving the underlying
-	// error message cleanly.
+	// Strip parenthetical "view error details" tails when relaying through a
+	// custom upstream: always strip the configured upstream host (and its root
+	// domain), and also strip third-party reseller hints from multi-hop
+	// upstreams while preserving official provider documentation links.
 	if len(scopes) > 0 {
 		stripped := maskUpstreamDetailsHintPattern.ReplaceAllStringFunc(str, func(match string) string {
 			submatches := maskUpstreamDetailsHintPattern.FindStringSubmatch(match)
@@ -231,7 +286,8 @@ func MaskSensitiveInfo(str string, upstreamURLs ...string) string {
 			if err != nil {
 				return match
 			}
-			if !matchesUpstreamHost(u.Hostname(), scopes) {
+			host := u.Hostname()
+			if !matchesUpstreamHost(host, scopes) && isOfficialProviderDocsHost(host) {
 				return match
 			}
 			return ""
