@@ -139,14 +139,15 @@ func TestGetDeepSeekBalanceUSD(t *testing.T) {
 
 func TestUpdateChannelNewAPIBalanceUsesTheSmallerRemainingQuota(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		usage   string
-		want    float64
-		wantErr string
+		name             string
+		usage            string
+		want             float64
+		wantUpstreamUsed *float64
+		wantErr          string
 	}{
-		{name: "user quota below the key quota", usage: `{"code":true,"data":{"total_available":2000000,"unlimited_quota":false,"user_quota":{"total_available":500000}}}`, want: 0.5},
-		{name: "key quota below the user quota", usage: `{"code":true,"data":{"total_available":500000,"unlimited_quota":false,"user_quota":{"total_available":2000000}}}`, want: 0.5},
-		{name: "unlimited key uses the user quota", usage: `{"code":true,"data":{"total_available":0,"unlimited_quota":true,"user_quota":{"total_available":3000000}}}`, want: 3},
+		{name: "user quota below the key quota", usage: `{"code":true,"data":{"total_used":1250000,"total_available":2000000,"unlimited_quota":false,"user_quota":{"total_available":500000}}}`, want: 0.5, wantUpstreamUsed: new(1.25)},
+		{name: "key quota below the user quota", usage: `{"code":true,"data":{"total_used":0,"total_available":500000,"unlimited_quota":false,"user_quota":{"total_available":2000000}}}`, want: 0.5, wantUpstreamUsed: new(0.0)},
+		{name: "unlimited key uses the user quota", usage: `{"code":true,"data":{"total_used":4500000,"total_available":0,"unlimited_quota":true,"user_quota":{"total_available":3000000}}}`, want: 3, wantUpstreamUsed: new(4.5)},
 		{name: "key quota alone without user quota", usage: `{"code":true,"data":{"total_available":1500000,"unlimited_quota":false}}`, want: 1.5},
 		{name: "unlimited key without user quota", usage: `{"code":true,"data":{"total_available":0,"unlimited_quota":true}}`, wantErr: "Allow querying user quota"},
 		{name: "upstream rejects the key", usage: `{"success":false,"message":"invalid token"}`, wantErr: "invalid token"},
@@ -178,6 +179,40 @@ func TestUpdateChannelNewAPIBalanceUsesTheSmallerRemainingQuota(t *testing.T) {
 			require.NoError(t, err)
 			assert.InDelta(t, tc.want, result.Balance, 1e-9)
 			assert.InDelta(t, tc.want, channel.Balance, 1e-9)
+			if tc.wantUpstreamUsed == nil {
+				assert.Nil(t, result.UpstreamUsed)
+				assert.Nil(t, channel.UpstreamUsed)
+			} else {
+				require.NotNil(t, result.UpstreamUsed)
+				require.NotNil(t, channel.UpstreamUsed)
+				assert.InDelta(t, *tc.wantUpstreamUsed, *result.UpstreamUsed, 1e-9)
+				assert.InDelta(t, *tc.wantUpstreamUsed, *channel.UpstreamUsed, 1e-9)
+			}
 		})
 	}
+}
+
+func TestUpdateStandardChannelBalanceCustomCapturesUpstreamUsed(t *testing.T) {
+	setupSub2APIBalanceTest(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/dashboard/billing/subscription":
+			_, _ = w.Write([]byte(`{"hard_limit_usd": 100.0, "has_payment_method": true}`))
+		case "/v1/dashboard/billing/usage":
+			_, _ = w.Write([]byte(`{"total_usage": 2345}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	baseURL := server.URL
+	channel := &model.Channel{Type: constant.ChannelTypeCustom, BaseURL: &baseURL, Key: "sk-custom", Name: "custom-upstream"}
+	require.NoError(t, model.DB.Create(channel).Error)
+
+	result, err := updateChannelBalance(channel)
+	require.NoError(t, err)
+	assert.InDelta(t, 76.55, result.Balance, 1e-9)
+	require.NotNil(t, result.UpstreamUsed)
+	assert.InDelta(t, 23.45, *result.UpstreamUsed, 1e-9)
 }

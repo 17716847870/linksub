@@ -22,26 +22,29 @@ import (
 )
 
 type Channel struct {
-	Id                 int     `json:"id"`
-	Type               int     `json:"type" gorm:"default:0"`
-	Key                string  `json:"key" gorm:"not null"`
-	OpenAIOrganization *string `json:"openai_organization"`
-	TestModel          *string `json:"test_model"`
-	Status             int     `json:"status" gorm:"default:1"`
-	Name               string  `json:"name" gorm:"index"`
-	Weight             *uint   `json:"weight" gorm:"default:0"`
-	CreatedTime        int64   `json:"created_time" gorm:"bigint"`
-	TestTime           int64   `json:"test_time" gorm:"bigint"`
-	ResponseTime       int     `json:"response_time"` // in milliseconds
-	BaseURL            *string `json:"base_url" gorm:"column:base_url;default:''"`
-	Other              string  `json:"other"`
-	Balance            float64 `json:"balance"` // in USD
-	BalanceUpdatedTime int64   `json:"balance_updated_time" gorm:"bigint"`
-	Models             string  `json:"models"`
-	Group              string  `json:"group" gorm:"type:varchar(64);default:'default'"`
-	UsedQuota          int64   `json:"used_quota" gorm:"bigint;default:0"`
-	TodayUsedQuota     int64   `json:"today_used_quota" gorm:"-"`
-	ModelMapping       *string `json:"model_mapping" gorm:"type:text"`
+	Id                      int      `json:"id"`
+	Type                    int      `json:"type" gorm:"default:0"`
+	Key                     string   `json:"key" gorm:"not null"`
+	OpenAIOrganization      *string  `json:"openai_organization"`
+	TestModel               *string  `json:"test_model"`
+	Status                  int      `json:"status" gorm:"default:1"`
+	Name                    string   `json:"name" gorm:"index"`
+	Weight                  *uint    `json:"weight" gorm:"default:0"`
+	CreatedTime             int64    `json:"created_time" gorm:"bigint"`
+	TestTime                int64    `json:"test_time" gorm:"bigint"`
+	ResponseTime            int      `json:"response_time"` // in milliseconds
+	BaseURL                 *string  `json:"base_url" gorm:"column:base_url;default:''"`
+	Other                   string   `json:"other"`
+	Balance                 float64  `json:"balance"` // in USD
+	BalanceUpdatedTime      int64    `json:"balance_updated_time" gorm:"bigint"`
+	UpstreamUsed            *float64 `json:"upstream_used"`       // cumulative upstream spend in USD
+	UpstreamTodayUsed       *float64 `json:"upstream_today_used"` // today's upstream spend in USD
+	UpstreamUsedUpdatedTime int64    `json:"upstream_used_updated_time" gorm:"bigint"`
+	Models                  string   `json:"models"`
+	Group                   string   `json:"group" gorm:"type:varchar(64);default:'default'"`
+	UsedQuota               int64    `json:"used_quota" gorm:"bigint;default:0"`
+	TodayUsedQuota          int64    `json:"today_used_quota" gorm:"-"`
+	ModelMapping            *string  `json:"model_mapping" gorm:"type:text"`
 	//MaxInputTokens     *int    `json:"max_input_tokens" gorm:"default:0"`
 	StatusCodeMapping *string `json:"status_code_mapping" gorm:"type:varchar(1024);default:''"`
 	Priority          *int64  `json:"priority" gorm:"bigint;default:0"`
@@ -624,12 +627,59 @@ func (channel *Channel) UpdateResponseTime(responseTime int64) {
 }
 
 func (channel *Channel) UpdateBalance(balance float64) {
-	err := DB.Model(channel).Select("balance_updated_time", "balance").Updates(Channel{
-		BalanceUpdatedTime: common.GetTimestamp(),
-		Balance:            balance,
-	}).Error
+	channel.UpdateBalanceWithUsage(balance, nil, nil)
+}
+
+func (channel *Channel) UpdateBalanceWithUsage(balance float64, upstreamUsed *float64, upstreamTodayUsed *float64) {
+	now := common.GetTimestamp()
+	updates := map[string]any{
+		"balance_updated_time": now,
+		"balance":              balance,
+	}
+	channel.BalanceUpdatedTime = now
+	channel.Balance = balance
+	if upstreamUsed != nil || upstreamTodayUsed != nil {
+		updates["upstream_used_updated_time"] = now
+		channel.UpstreamUsedUpdatedTime = now
+	}
+	if upstreamUsed != nil {
+		v := *upstreamUsed
+		updates["upstream_used"] = v
+		channel.UpstreamUsed = &v
+	}
+	if upstreamTodayUsed != nil {
+		v := *upstreamTodayUsed
+		updates["upstream_today_used"] = v
+		channel.UpstreamTodayUsed = &v
+	}
+	err := DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
 	if err != nil {
 		common.SysLog(common.LogText("failed to update balance: channel_id=%d, error=%v", channel.Id, err))
+	}
+}
+
+func (channel *Channel) UpdateUpstreamUsage(upstreamUsed *float64, upstreamTodayUsed *float64) {
+	if upstreamUsed == nil && upstreamTodayUsed == nil {
+		return
+	}
+	now := common.GetTimestamp()
+	updates := map[string]any{
+		"upstream_used_updated_time": now,
+	}
+	channel.UpstreamUsedUpdatedTime = now
+	if upstreamUsed != nil {
+		v := *upstreamUsed
+		updates["upstream_used"] = v
+		channel.UpstreamUsed = &v
+	}
+	if upstreamTodayUsed != nil {
+		v := *upstreamTodayUsed
+		updates["upstream_today_used"] = v
+		channel.UpstreamTodayUsed = &v
+	}
+	err := DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	if err != nil {
+		common.SysLog(common.LogText("failed to update upstream usage: channel_id=%d, error=%v", channel.Id, err))
 	}
 }
 

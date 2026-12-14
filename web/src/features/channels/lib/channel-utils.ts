@@ -677,6 +677,9 @@ export function aggregateChannelsByTag(
         test_time: 0,
         created_time: 0,
         balance_updated_time: 0,
+        upstream_used: null,
+        upstream_today_used: null,
+        upstream_used_updated_time: 0,
         models: '',
         children: [],
       } as TagRow
@@ -712,6 +715,29 @@ export function aggregateChannelsByTag(
 
     if (channel.balance > 0) {
       tagRow.balance += channel.balance
+    }
+
+    if (
+      typeof channel.upstream_used === 'number' &&
+      Number.isFinite(channel.upstream_used)
+    ) {
+      tagRow.upstream_used = (tagRow.upstream_used ?? 0) + channel.upstream_used
+    }
+
+    if (
+      typeof channel.upstream_used_updated_time === 'number' &&
+      channel.upstream_used_updated_time >
+        (tagRow.upstream_used_updated_time ?? 0)
+    ) {
+      tagRow.upstream_used_updated_time = channel.upstream_used_updated_time
+    }
+
+    if (
+      typeof channel.upstream_today_used === 'number' &&
+      Number.isFinite(channel.upstream_today_used)
+    ) {
+      tagRow.upstream_today_used =
+        (tagRow.upstream_today_used ?? 0) + channel.upstream_today_used
     }
 
     if (channel.test_time > tagRow.test_time) {

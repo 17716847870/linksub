@@ -613,6 +613,7 @@ func GetChannel(c *gin.Context) {
 	}
 	if channel != nil {
 		clearChannelInfo(channel)
+		attachChannelTodayUsedQuota(c, []*model.Channel{channel})
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1774,6 +1775,10 @@ func CopyChannel(c *gin.Context) {
 	clone.ResponseTime = 0
 	if resetBalance {
 		clone.Balance = 0
+		clone.BalanceUpdatedTime = 0
+		clone.UpstreamUsed = nil
+		clone.UpstreamTodayUsed = nil
+		clone.UpstreamUsedUpdatedTime = 0
 		clone.UsedQuota = 0
 	}
 

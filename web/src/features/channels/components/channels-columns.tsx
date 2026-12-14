@@ -60,6 +60,10 @@ import {
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn, truncateText } from '@/lib/utils'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+} from '@/stores/system-config-store'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -85,6 +89,9 @@ import {
   handleUpdateTagField,
   createChannelFieldUpdateScheduler,
   isTagAggregateRow,
+  computeChannelProfit,
+  formatSignedCurrencyFromUSD,
+  getProfitToneClass,
   type TagRow,
 } from '../lib'
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
@@ -344,10 +351,18 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const queryClient = useQueryClient()
   const layout = useContext(ChannelRowActionsLayoutContext)
   const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
+  const quotaPerUnit = useSystemConfigStore(
+    (s) =>
+      s.config?.currency?.quotaPerUnit ?? DEFAULT_CURRENCY_CONFIG.quotaPerUnit
+  )
   const isTagRow = isTagAggregateRow(channel)
   const balance = channel.balance || 0
   const usedQuota = channel.used_quota || 0
   const todayUsedQuota = channel.today_used_quota || 0
+  const profit = useMemo(
+    () => computeChannelProfit(channel, quotaPerUnit),
+    [channel, quotaPerUnit]
+  )
   const [isUpdating, setIsUpdating] = useState(false)
   const [rawBalanceResponse, setRawBalanceResponse] = useState<string | null>(
     null
@@ -424,13 +439,127 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const maskedTodayUsedLabel = `${t('Today used:')} ${SENSITIVE_MASK}`
   const maskedRemainingLabel = `${t('Remaining:')} ${SENSITIVE_MASK}`
 
+  const formatCompactAmount = (amountUSD: number) => {
+    const full = withSuffix(
+      formatCurrencyFromUSD(amountUSD, {
+        digitsLarge: 2,
+        digitsSmall: 4,
+        abbreviate: true,
+        locale,
+        showSymbol: layout !== 'card',
+      })
+    )
+    if (full.length > MAX_INLINE_BALANCE_CHARS) {
+      return withSuffix(
+        formatCurrencyFromUSD(amountUSD, {
+          compact: true,
+          locale,
+          showSymbol: layout !== 'card',
+        })
+      )
+    }
+    return full
+  }
+
+  const formatCompactSignedAmount = (amountUSD: number) => {
+    const full = withSuffix(
+      formatSignedCurrencyFromUSD(amountUSD, {
+        digitsLarge: 2,
+        digitsSmall: 4,
+        abbreviate: true,
+        locale,
+        showSymbol: layout !== 'card',
+      })
+    )
+    if (full.length > MAX_INLINE_BALANCE_CHARS + 1) {
+      return withSuffix(
+        formatSignedCurrencyFromUSD(amountUSD, {
+          compact: true,
+          locale,
+          showSymbol: layout !== 'card',
+        })
+      )
+    }
+    return full
+  }
+
+  const formatPreciseAmount = (amountUSD: number) =>
+    withSuffix(
+      formatCurrencyFromUSD(amountUSD, {
+        digitsLarge: 2,
+        digitsSmall: 4,
+        abbreviate: false,
+        locale,
+      })
+    )
+
+  const formatPreciseSignedAmount = (amountUSD: number) =>
+    withSuffix(
+      formatSignedCurrencyFromUSD(amountUSD, {
+        digitsLarge: 2,
+        digitsSmall: 4,
+        abbreviate: false,
+        locale,
+      })
+    )
+
+  const hasTodayProfit = profit.today.profitUSD !== null
+  const hasHistoryUpstream = profit.history.upstreamUSD !== null
+  const todayProfitDisplay =
+    profit.today.profitUSD !== null
+      ? formatCompactSignedAmount(profit.today.profitUSD)
+      : null
+  const historyUpstreamDisplay =
+    profit.history.upstreamUSD !== null
+      ? formatCompactAmount(profit.history.upstreamUSD)
+      : null
+  const historyProfitDisplay =
+    profit.history.profitUSD !== null
+      ? formatCompactSignedAmount(profit.history.profitUSD)
+      : null
+
+  const openProfitDialog = () => {
+    setCurrentRow(channel)
+    setOpen('balance-query')
+  }
+
+  const todayTooltipLine =
+    profit.today.upstreamUSD !== null && profit.today.profitUSD !== null
+      ? `${t('Today')}: ${t('Site Sold')} ${todayUsedFull} / ${t('Upstream Spent')} ${formatPreciseAmount(profit.today.upstreamUSD)} / ${t('Profit')} ${formatPreciseSignedAmount(profit.today.profitUSD)}`
+      : todayUsedLabel
+  const historyTooltipLine =
+    profit.history.upstreamUSD !== null && profit.history.profitUSD !== null
+      ? `${t('History')}: ${t('Site Sold')} ${usedFull} / ${t('Upstream Spent')} ${formatPreciseAmount(profit.history.upstreamUSD)} / ${t('Profit')} ${formatPreciseSignedAmount(profit.history.profitUSD)}`
+      : usedLabel
+
+  const profitTooltipContent = (
+    <TooltipContent>
+      {sensitiveVisible ? (
+        <div className='space-y-1 text-xs tabular-nums'>
+          <p>{todayTooltipLine}</p>
+          <p>{historyTooltipLine}</p>
+          <p className='text-muted-foreground'>
+            {t('Click to view balance & profit details')}
+          </p>
+        </div>
+      ) : (
+        <>
+          <p>{maskedTodayUsedLabel}</p>
+          <p>{maskedUsedLabel}</p>
+        </>
+      )}
+    </TooltipContent>
+  )
+
   const todayUsedRow = (
     <Tooltip>
       <TooltipTrigger
         render={
-          <span
+          <button
+            type='button'
+            onClick={openProfitDialog}
             className={cn(
-              'inline-flex w-fit cursor-help items-center gap-1 text-[11px] leading-tight tabular-nums',
+              'inline-flex w-fit cursor-pointer items-center gap-1 rounded text-left text-[11px] leading-tight whitespace-nowrap tabular-nums transition-opacity hover:opacity-80',
               layout === 'card' ? 'px-0' : 'px-1.5',
               todayUsedQuota > 0
                 ? 'text-info font-medium'
@@ -439,17 +568,64 @@ export function BalanceCell({ channel }: { channel: Channel }) {
           >
             <span>{t('Today')}</span>
             <span>{sensitiveVisible ? todayUsedDisplay : SENSITIVE_MASK}</span>
-          </span>
+            {hasTodayProfit && todayProfitDisplay && (
+              <>
+                <span className='text-muted-foreground/60' aria-hidden='true'>
+                  ·
+                </span>
+                <span
+                  className={cn(
+                    'font-medium',
+                    getProfitToneClass(profit.today.profitUSD)
+                  )}
+                >
+                  {sensitiveVisible ? todayProfitDisplay : SENSITIVE_MASK}
+                </span>
+              </>
+            )}
+          </button>
         }
       />
-      <TooltipContent>
-        <p>{sensitiveVisible ? todayUsedLabel : maskedTodayUsedLabel}</p>
-        <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-      </TooltipContent>
+      {profitTooltipContent}
     </Tooltip>
   )
 
-  // Tag row: show cumulative and today used quota
+  const historyUpstreamRow =
+    hasHistoryUpstream && historyUpstreamDisplay && historyProfitDisplay ? (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type='button'
+              onClick={openProfitDialog}
+              className={cn(
+                'text-muted-foreground inline-flex w-fit cursor-pointer items-center gap-1 rounded text-left text-[11px] leading-tight whitespace-nowrap tabular-nums transition-opacity hover:opacity-80',
+                layout === 'card' ? 'px-0' : 'px-1.5'
+              )}
+            >
+              <span>{t('Upstream')}</span>
+              <span>
+                {sensitiveVisible ? historyUpstreamDisplay : SENSITIVE_MASK}
+              </span>
+              <span className='text-muted-foreground/60' aria-hidden='true'>
+                ·
+              </span>
+              <span
+                className={cn(
+                  'font-medium',
+                  getProfitToneClass(profit.history.profitUSD)
+                )}
+              >
+                {sensitiveVisible ? historyProfitDisplay : SENSITIVE_MASK}
+              </span>
+            </button>
+          }
+        />
+        {profitTooltipContent}
+      </Tooltip>
+    ) : null
+
+  // Tag row: show cumulative, today used quota, and aggregated upstream/profit
   if (isTagRow) {
     return (
       <TooltipProvider>
@@ -467,16 +643,15 @@ export function BalanceCell({ channel }: { channel: Channel }) {
                   size='sm'
                   copyable={false}
                   showDot={false}
-                  className='w-fit cursor-help'
+                  className='w-fit cursor-pointer'
+                  onClick={openProfitDialog}
                 />
               }
             />
-            <TooltipContent>
-              <p>{sensitiveVisible ? todayUsedLabel : maskedTodayUsedLabel}</p>
-              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-            </TooltipContent>
+            {profitTooltipContent}
           </Tooltip>
           {todayUsedRow}
+          {historyUpstreamRow}
         </div>
       </TooltipProvider>
     )
@@ -590,14 +765,12 @@ export function BalanceCell({ channel }: { channel: Channel }) {
                   size='sm'
                   copyable={false}
                   showDot={false}
-                  className='cursor-help'
+                  className='cursor-pointer'
+                  onClick={openProfitDialog}
                 />
               }
             />
-            <TooltipContent>
-              <p>{sensitiveVisible ? todayUsedLabel : maskedTodayUsedLabel}</p>
-              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-            </TooltipContent>
+            {profitTooltipContent}
           </Tooltip>
           <Tooltip>
             <TooltipTrigger
@@ -626,6 +799,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
           </Tooltip>
         </div>
         {todayUsedRow}
+        {historyUpstreamRow}
       </div>
 
       <CodexUsageDialog
@@ -1331,7 +1505,7 @@ export function useChannelsColumns(
         accessorKey: 'balance',
         header: t('Used / Remaining'),
         cell: ({ row }) => <BalanceCell channel={row.original} />,
-        size: 180,
+        size: 220,
       },
 
       // Response Time column

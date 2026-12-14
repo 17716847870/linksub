@@ -245,3 +245,161 @@ func TestGetChannelsUsedQuotaByRangeDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelUpstreamUsageColumnsDatabaseMatrix(t *testing.T) {
+	type legacyChannel struct {
+		Id                 int    `gorm:"primaryKey"`
+		Type               int    `gorm:"default:0"`
+		Key                string `gorm:"not null"`
+		Status             int    `gorm:"default:1"`
+		Name               string `gorm:"index"`
+		Balance            float64
+		BalanceUpdatedTime int64       `gorm:"bigint"`
+		UsedQuota          int64       `gorm:"bigint;default:0"`
+		Group              string      `gorm:"type:varchar(64);default:'default'"`
+		ChannelInfo        ChannelInfo `gorm:"type:json"`
+	}
+
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				if os.Getenv("TEST_MYSQL_DSN") == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+			case "postgres":
+				if os.Getenv("TEST_POSTGRES_DSN") == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+			}
+
+			db, err := gorm.Open(driver, &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: "ch_upstream_usage_test_"},
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+
+			oldDB := DB
+			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			DB = db
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&Channel{}))
+				DB = oldDB
+				common.SetDatabaseTypes(oldMainType, oldLogType)
+				initCol()
+				require.NoError(t, sqlDB.Close())
+			})
+
+			// 1. Upgrade path: create legacy channels table without upstream usage columns, insert data,
+			// then AutoMigrate twice to verify idempotency and data preservation.
+			require.NoError(t, db.Table("ch_upstream_usage_test_channels").AutoMigrate(&legacyChannel{}))
+			legacyRow := legacyChannel{
+				Type:      59,
+				Key:       "sk-legacy",
+				Status:    common.ChannelStatusEnabled,
+				Name:      "legacy-sub2api",
+				Balance:   12.5,
+				UsedQuota: 500000,
+				Group:     "default",
+			}
+			require.NoError(t, db.Table("ch_upstream_usage_test_channels").Create(&legacyRow).Error)
+
+			require.NoError(t, db.AutoMigrate(&Channel{}))
+			require.NoError(t, db.AutoMigrate(&Channel{}))
+
+			var upgraded Channel
+			require.NoError(t, db.First(&upgraded, legacyRow.Id).Error)
+			assert.InDelta(t, 12.5, upgraded.Balance, 1e-9)
+			assert.Equal(t, int64(500000), upgraded.UsedQuota)
+			assert.Nil(t, upgraded.UpstreamUsed)
+			assert.Nil(t, upgraded.UpstreamTodayUsed)
+			assert.Zero(t, upgraded.UpstreamUsedUpdatedTime)
+
+			// 2. Explicit zero upstream spend persists as non-nil 0.0 (distinct from NULL).
+			zero := 0.0
+			upgraded.UpdateBalanceWithUsage(10.25, &zero, &zero)
+			var afterZero Channel
+			require.NoError(t, db.First(&afterZero, upgraded.Id).Error)
+			assert.InDelta(t, 10.25, afterZero.Balance, 1e-9)
+			require.NotNil(t, afterZero.UpstreamUsed)
+			require.NotNil(t, afterZero.UpstreamTodayUsed)
+			assert.InDelta(t, 0.0, *afterZero.UpstreamUsed, 1e-9)
+			assert.InDelta(t, 0.0, *afterZero.UpstreamTodayUsed, 1e-9)
+			assert.Greater(t, afterZero.UpstreamUsedUpdatedTime, int64(0))
+
+			// 3. Non-zero upstream spend updates cleanly.
+			used := 42.75
+			todayUsed := 6.5
+			afterZero.UpdateBalanceWithUsage(8.5, &used, &todayUsed)
+			var afterUsage Channel
+			require.NoError(t, db.First(&afterUsage, upgraded.Id).Error)
+			assert.InDelta(t, 8.5, afterUsage.Balance, 1e-9)
+			require.NotNil(t, afterUsage.UpstreamUsed)
+			require.NotNil(t, afterUsage.UpstreamTodayUsed)
+			assert.InDelta(t, 42.75, *afterUsage.UpstreamUsed, 1e-9)
+			assert.InDelta(t, 6.5, *afterUsage.UpstreamTodayUsed, 1e-9)
+
+			// 4. Usage-only update preserves Balance.
+			used2 := 50.25
+			todayUsed2 := 9.75
+			afterUsage.UpdateUpstreamUsage(&used2, &todayUsed2)
+			var afterUsageOnly Channel
+			require.NoError(t, db.First(&afterUsageOnly, upgraded.Id).Error)
+			assert.InDelta(t, 8.5, afterUsageOnly.Balance, 1e-9)
+			require.NotNil(t, afterUsageOnly.UpstreamUsed)
+			require.NotNil(t, afterUsageOnly.UpstreamTodayUsed)
+			assert.InDelta(t, 50.25, *afterUsageOnly.UpstreamUsed, 1e-9)
+			assert.InDelta(t, 9.75, *afterUsageOnly.UpstreamTodayUsed, 1e-9)
+
+			// 5. Fresh database creation + idempotent double AutoMigrate (separate table prefix
+			// so PostgreSQL prepared-statement plan cache does not see a dropped/recreated table).
+			freshDB, err := gorm.Open(driver, &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: "ch_upstream_usage_fresh_"},
+			})
+			require.NoError(t, err)
+			freshSQLDB, err := freshDB.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				freshSQLDB.SetMaxOpenConns(1)
+			}
+			t.Cleanup(func() {
+				require.NoError(t, freshDB.Migrator().DropTable(&Channel{}))
+				require.NoError(t, freshSQLDB.Close())
+			})
+			require.NoError(t, freshDB.AutoMigrate(&Channel{}))
+			require.NoError(t, freshDB.AutoMigrate(&Channel{}))
+			freshUsed := 18.5
+			freshToday := 3.25
+			freshChannel := Channel{
+				Type:                    59,
+				Key:                     "sk-fresh",
+				Status:                  common.ChannelStatusEnabled,
+				Name:                    "fresh-sub2api",
+				Balance:                 100,
+				UpstreamUsed:            &freshUsed,
+				UpstreamTodayUsed:       &freshToday,
+				UpstreamUsedUpdatedTime: 1700000000,
+				Group:                   "default",
+			}
+			require.NoError(t, freshDB.Create(&freshChannel).Error)
+			var loadedFresh Channel
+			require.NoError(t, freshDB.First(&loadedFresh, freshChannel.Id).Error)
+			require.NotNil(t, loadedFresh.UpstreamUsed)
+			require.NotNil(t, loadedFresh.UpstreamTodayUsed)
+			assert.InDelta(t, 18.5, *loadedFresh.UpstreamUsed, 1e-9)
+			assert.InDelta(t, 3.25, *loadedFresh.UpstreamTodayUsed, 1e-9)
+			assert.Equal(t, int64(1700000000), loadedFresh.UpstreamUsedUpdatedTime)
+		})
+	}
+}

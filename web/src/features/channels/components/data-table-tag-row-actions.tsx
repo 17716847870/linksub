@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
-import { Power, PowerOff, Pencil, Edit, Layers } from 'lucide-react'
+import { Power, PowerOff, Pencil, Edit, Layers, DollarSign } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
@@ -45,7 +45,7 @@ interface DataTableTagRowActionsProps {
 export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
   const { t } = useTranslation()
   const tag = row.original.tag
-  const { setOpen, setCurrentTag } = useChannels()
+  const { setOpen, setCurrentRow, setCurrentTag } = useChannels()
   const queryClient = useQueryClient()
 
   if (!tag) return null
@@ -73,6 +73,11 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
     setOpen('edit-tag')
   }
 
+  const handleQueryBalance = () => {
+    setCurrentRow(row.original)
+    setOpen('balance-query')
+  }
+
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
       <Tooltip>
@@ -97,6 +102,14 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
           {t('Manage Multi-Group Channel')}
           <DropdownMenuShortcut>
             <Layers size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
+        {/* Balance & Profit */}
+        <DropdownMenuItem onClick={handleQueryBalance}>
+          {t('Balance & Profit')}
+          <DropdownMenuShortcut>
+            <DollarSign size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
 

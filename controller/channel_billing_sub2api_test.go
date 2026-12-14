@@ -3,10 +3,13 @@ package controller
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,10 +60,12 @@ func TestUpdateChannelSub2APIBalanceRemainingPreferred(t *testing.T) {
 	defer server.Close()
 
 	channel := newSub2APITestChannel(t, server.URL)
-	balance, err := updateChannelSub2APIBalance(channel)
+	result, err := updateChannelSub2APIBalance(channel)
 	require.NoError(t, err)
-	assert.InDelta(t, 986.17194888, balance, 1e-9)
+	assert.InDelta(t, 986.17194888, result.Balance, 1e-9)
 	assert.InDelta(t, 986.17194888, channel.Balance, 1e-9)
+	assert.Nil(t, result.UpstreamUsed)
+	assert.Nil(t, result.UpstreamTodayUsed)
 }
 
 func TestUpdateChannelSub2APIBalanceWalletFallback(t *testing.T) {
@@ -72,9 +77,9 @@ func TestUpdateChannelSub2APIBalanceWalletFallback(t *testing.T) {
 	defer server.Close()
 
 	channel := newSub2APITestChannel(t, server.URL)
-	balance, err := updateChannelSub2APIBalance(channel)
+	result, err := updateChannelSub2APIBalance(channel)
 	require.NoError(t, err)
-	assert.InDelta(t, 42.5, balance, 1e-9)
+	assert.InDelta(t, 42.5, result.Balance, 1e-9)
 }
 
 func TestUpdateChannelSub2APIBalanceSubscriptionKeyMissingFields(t *testing.T) {
@@ -131,9 +136,9 @@ func TestUpdateChannelSub2APIBalanceNegativeWalletBalance(t *testing.T) {
 	defer server.Close()
 
 	channel := newSub2APITestChannel(t, server.URL)
-	balance, err := updateChannelSub2APIBalance(channel)
+	result, err := updateChannelSub2APIBalance(channel)
 	require.NoError(t, err)
-	assert.InDelta(t, -1, balance, 1e-9)
+	assert.InDelta(t, -1, result.Balance, 1e-9)
 }
 
 func TestUpdateChannelSub2APIBalanceMissingBaseURL(t *testing.T) {
@@ -156,4 +161,157 @@ func TestUpdateStandardChannelBalanceRoutesSub2API(t *testing.T) {
 	result, err := updateChannelBalance(channel)
 	require.NoError(t, err)
 	assert.InDelta(t, 77.7, result.Balance, 1e-9)
+}
+
+func TestUpdateChannelSub2APIParsesUpstreamSpend(t *testing.T) {
+	cases := []struct {
+		name              string
+		payload           string
+		initialBalance    float64
+		wantBalance       float64
+		wantUpstreamUsed  *float64
+		wantUpstreamToday *float64
+	}{
+		{
+			name: "prefers actual_cost over list cost for today and total",
+			payload: `{
+				"isValid": true,
+				"remaining": 150.25,
+				"balance": 150.25,
+				"usage": {
+					"today": {"cost": 12.0, "actual_cost": 4.25},
+					"total": {"cost": 120.0, "actual_cost": 42.5}
+				}
+			}`,
+			wantBalance:       150.25,
+			wantUpstreamUsed:  new(42.5),
+			wantUpstreamToday: new(4.25),
+		},
+		{
+			name: "falls back to quota.used and subscription daily_usage_usd when usage block omitted",
+			payload: `{
+				"isValid": true,
+				"mode": "quota_limited",
+				"quota": {"limit": 100.0, "used": 23.4, "remaining": 76.6},
+				"subscription": {"daily_limit_usd": 20.0, "daily_usage_usd": 3.1}
+			}`,
+			wantBalance:       76.6,
+			wantUpstreamUsed:  new(23.4),
+			wantUpstreamToday: new(3.1),
+		},
+		{
+			name: "persists explicit zero actual_cost as non-nil zero",
+			payload: `{
+				"isValid": true,
+				"balance": 50.0,
+				"usage": {
+					"today": {"actual_cost": 0},
+					"total": {"actual_cost": 0}
+				}
+			}`,
+			wantBalance:       50.0,
+			wantUpstreamUsed:  new(0.0),
+			wantUpstreamToday: new(0.0),
+		},
+		{
+			name: "unlimited subscription with usage preserves existing balance and saves usage",
+			payload: `{
+				"isValid": true,
+				"remaining": -1,
+				"mode": "unrestricted",
+				"subscription": {"daily_limit_usd": null, "weekly_limit_usd": null, "monthly_limit_usd": null},
+				"usage": {
+					"today": {"actual_cost": 5.5},
+					"total": {"actual_cost": 88.25}
+				}
+			}`,
+			initialBalance:    12.5,
+			wantBalance:       12.5,
+			wantUpstreamUsed:  new(88.25),
+			wantUpstreamToday: new(5.5),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSub2APIBalanceTest(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer server.Close()
+
+			channel := newSub2APITestChannel(t, server.URL)
+			if tc.initialBalance != 0 {
+				require.NoError(t, model.DB.Model(channel).Update("balance", tc.initialBalance).Error)
+				channel.Balance = tc.initialBalance
+			}
+
+			result, err := updateChannelSub2APIBalance(channel)
+			require.NoError(t, err)
+			assert.InDelta(t, tc.wantBalance, result.Balance, 1e-9)
+
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			assert.InDelta(t, tc.wantBalance, stored.Balance, 1e-9)
+			require.NotNil(t, stored.UpstreamUsed)
+			require.NotNil(t, stored.UpstreamTodayUsed)
+			assert.InDelta(t, *tc.wantUpstreamUsed, *stored.UpstreamUsed, 1e-9)
+			assert.InDelta(t, *tc.wantUpstreamToday, *stored.UpstreamTodayUsed, 1e-9)
+			assert.Greater(t, stored.UpstreamUsedUpdatedTime, int64(0))
+		})
+	}
+}
+
+func TestUpdateChannelBalanceEndpointReturnsUsageAndSiteQuota(t *testing.T) {
+	setupSub2APIBalanceTest(t)
+	originalCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = originalCache
+	})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"isValid": true,
+			"balance": 95.0,
+			"usage": {
+				"today": {"actual_cost": 3.25},
+				"total": {"actual_cost": 18.75}
+			}
+		}`))
+	}))
+	defer server.Close()
+
+	channel := newSub2APITestChannel(t, server.URL)
+	require.NoError(t, model.DB.Model(channel).Update("used_quota", 15000000).Error)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}}
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/update_balance/"+strconv.Itoa(channel.Id)+"?tz_offset=480", nil)
+
+	UpdateChannelBalance(ctx)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var resp struct {
+		Success                 bool     `json:"success"`
+		Balance                 float64  `json:"balance"`
+		UsedQuota               int64    `json:"used_quota"`
+		TodayUsedQuota          int64    `json:"today_used_quota"`
+		UpstreamUsed            *float64 `json:"upstream_used"`
+		UpstreamTodayUsed       *float64 `json:"upstream_today_used"`
+		UpstreamUsedUpdatedTime int64    `json:"upstream_used_updated_time"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+	assert.True(t, resp.Success)
+	assert.InDelta(t, 95.0, resp.Balance, 1e-9)
+	assert.Equal(t, int64(15000000), resp.UsedQuota)
+	require.NotNil(t, resp.UpstreamUsed)
+	require.NotNil(t, resp.UpstreamTodayUsed)
+	assert.InDelta(t, 18.75, *resp.UpstreamUsed, 1e-9)
+	assert.InDelta(t, 3.25, *resp.UpstreamTodayUsed, 1e-9)
+	assert.Greater(t, resp.UpstreamUsedUpdatedTime, int64(0))
 }

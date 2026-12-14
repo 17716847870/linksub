@@ -50,6 +50,9 @@ export const channelSchema = z.object({
   other: z.string().default(''),
   balance: z.number().default(0), // in USD
   balance_updated_time: z.number(),
+  upstream_used: z.number().nullish(),
+  upstream_today_used: z.number().nullish(),
+  upstream_used_updated_time: z.number().optional(),
   models: z.string().default(''),
   group: z.string().default('default'),
   used_quota: z.number().default(0),
@@ -213,6 +216,11 @@ export interface ChannelBalanceResponse {
   success: boolean
   message?: string
   balance?: number
+  used_quota?: number
+  today_used_quota?: number
+  upstream_used?: number | null
+  upstream_today_used?: number | null
+  upstream_used_updated_time?: number
   currency?: string
   raw_response?: string
 }

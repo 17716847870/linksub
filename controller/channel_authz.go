@@ -82,13 +82,16 @@ var channelOperationalFields = map[string]struct{}{
 // channelReadOnlyFields lists server-managed/accounting fields that the general
 // channel edit endpoint must ignore even if a client sends them.
 var channelReadOnlyFields = map[string]struct{}{
-	"created_time":         {},
-	"test_time":            {},
-	"response_time":        {},
-	"balance":              {},
-	"balance_updated_time": {},
-	"used_quota":           {},
-	"today_used_quota":     {},
+	"created_time":               {},
+	"test_time":                  {},
+	"response_time":              {},
+	"balance":                    {},
+	"balance_updated_time":       {},
+	"upstream_used":              {},
+	"upstream_today_used":        {},
+	"upstream_used_updated_time": {},
+	"used_quota":                 {},
+	"today_used_quota":           {},
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
@@ -106,6 +109,15 @@ func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]an
 	}
 	if _, ok := requestData["balance_updated_time"]; ok {
 		channel.BalanceUpdatedTime = 0
+	}
+	if _, ok := requestData["upstream_used"]; ok {
+		channel.UpstreamUsed = nil
+	}
+	if _, ok := requestData["upstream_today_used"]; ok {
+		channel.UpstreamTodayUsed = nil
+	}
+	if _, ok := requestData["upstream_used_updated_time"]; ok {
+		channel.UpstreamUsedUpdatedTime = 0
 	}
 	if _, ok := requestData["used_quota"]; ok {
 		channel.UsedQuota = 0

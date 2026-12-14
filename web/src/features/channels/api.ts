@@ -302,9 +302,10 @@ export async function testChannel(
 export async function updateChannelBalance(
   id: number
 ): Promise<ChannelBalanceResponse> {
+  const tzOffset = -new Date().getTimezoneOffset()
   const res = await api.get(
     `/api/channel/update_balance/${id}`,
-    channelActionConfig()
+    channelActionConfig({ params: { tz_offset: tzOffset } })
   )
   return res.data
 }

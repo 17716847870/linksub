@@ -47,17 +47,39 @@ type OpenAIUsageDailyCost struct {
 }
 
 type OpenAICreditGrants struct {
-	Object         string  `json:"object"`
-	TotalGranted   float64 `json:"total_granted"`
-	TotalUsed      float64 `json:"total_used"`
-	TotalAvailable float64 `json:"total_available"`
+	Object         string   `json:"object"`
+	TotalGranted   float64  `json:"total_granted"`
+	TotalUsed      *float64 `json:"total_used"`
+	TotalAvailable float64  `json:"total_available"`
 }
 
 const maxAdvancedCustomBalanceResponseBytes = 256 << 10
 
 type channelBalanceResult struct {
-	Balance     float64
-	RawResponse string
+	Balance           float64
+	UpstreamUsed      *float64
+	UpstreamTodayUsed *float64
+	RawResponse       string
+}
+
+func finiteNonNegativeFloatPtr(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	v := *value
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return nil
+	}
+	return &v
+}
+
+func firstFiniteNonNegativeFloat(values ...*float64) *float64 {
+	for _, value := range values {
+		if valid := finiteNonNegativeFloatPtr(value); valid != nil {
+			return valid
+		}
+	}
+	return nil
 }
 
 type OpenAIUsageResponse struct {
@@ -83,18 +105,18 @@ type AIProxyUserOverviewResponse struct {
 }
 
 type API2GPTUsageResponse struct {
-	Object         string  `json:"object"`
-	TotalGranted   float64 `json:"total_granted"`
-	TotalUsed      float64 `json:"total_used"`
-	TotalRemaining float64 `json:"total_remaining"`
+	Object         string   `json:"object"`
+	TotalGranted   float64  `json:"total_granted"`
+	TotalUsed      *float64 `json:"total_used"`
+	TotalRemaining float64  `json:"total_remaining"`
 }
 
 type APGC2DGPTUsageResponse struct {
 	//Grants         interface{} `json:"grants"`
-	Object         string  `json:"object"`
-	TotalAvailable float64 `json:"total_available"`
-	TotalGranted   float64 `json:"total_granted"`
-	TotalUsed      float64 `json:"total_used"`
+	Object         string   `json:"object"`
+	TotalAvailable float64  `json:"total_available"`
+	TotalGranted   float64  `json:"total_granted"`
+	TotalUsed      *float64 `json:"total_used"`
 }
 
 type SiliconFlowUsageResponse struct {
@@ -129,8 +151,8 @@ type DeepSeekUsageResponse struct {
 
 type OpenRouterCreditResponse struct {
 	Data struct {
-		TotalCredits float64 `json:"total_credits"`
-		TotalUsage   float64 `json:"total_usage"`
+		TotalCredits float64  `json:"total_credits"`
+		TotalUsage   *float64 `json:"total_usage"`
 	} `json:"data"`
 }
 
@@ -180,20 +202,24 @@ func GetResponseBody(method, url string, channel *model.Channel, headers http.He
 	return body, nil
 }
 
-func updateChannelCloseAIBalance(channel *model.Channel) (float64, error) {
+func updateChannelCloseAIBalance(channel *model.Channel) (channelBalanceResult, error) {
 	url := fmt.Sprintf("%s/dashboard/billing/credit_grants", channel.GetBaseURL())
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	response := OpenAICreditGrants{}
 	err = common.Unmarshal(body, &response)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
-	channel.UpdateBalance(response.TotalAvailable)
-	return response.TotalAvailable, nil
+	upstreamUsed := finiteNonNegativeFloatPtr(response.TotalUsed)
+	channel.UpdateBalanceWithUsage(response.TotalAvailable, upstreamUsed, nil)
+	return channelBalanceResult{
+		Balance:      response.TotalAvailable,
+		UpstreamUsed: upstreamUsed,
+	}, nil
 }
 
 func updateChannelOpenAISBBalance(channel *model.Channel) (float64, error) {
@@ -238,20 +264,24 @@ func updateChannelAIProxyBalance(channel *model.Channel) (float64, error) {
 	return response.Data.TotalPoints, nil
 }
 
-func updateChannelAPI2GPTBalance(channel *model.Channel) (float64, error) {
+func updateChannelAPI2GPTBalance(channel *model.Channel) (channelBalanceResult, error) {
 	url := "https://api.api2gpt.com/dashboard/billing/credit_grants"
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	response := API2GPTUsageResponse{}
 	err = common.Unmarshal(body, &response)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
-	channel.UpdateBalance(response.TotalRemaining)
-	return response.TotalRemaining, nil
+	upstreamUsed := finiteNonNegativeFloatPtr(response.TotalUsed)
+	channel.UpdateBalanceWithUsage(response.TotalRemaining, upstreamUsed, nil)
+	return channelBalanceResult{
+		Balance:      response.TotalRemaining,
+		UpstreamUsed: upstreamUsed,
+	}, nil
 }
 
 func updateChannelSiliconFlowBalance(channel *model.Channel) (float64, error) {
@@ -363,35 +393,47 @@ func updateChannelDeepSeekBalance(channel *model.Channel) (float64, error) {
 	return balance, nil
 }
 
-func updateChannelAIGC2DBalance(channel *model.Channel) (float64, error) {
+func updateChannelAIGC2DBalance(channel *model.Channel) (channelBalanceResult, error) {
 	url := "https://api.aigc2d.com/dashboard/billing/credit_grants"
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	response := APGC2DGPTUsageResponse{}
 	err = common.Unmarshal(body, &response)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
-	channel.UpdateBalance(response.TotalAvailable)
-	return response.TotalAvailable, nil
+	upstreamUsed := finiteNonNegativeFloatPtr(response.TotalUsed)
+	channel.UpdateBalanceWithUsage(response.TotalAvailable, upstreamUsed, nil)
+	return channelBalanceResult{
+		Balance:      response.TotalAvailable,
+		UpstreamUsed: upstreamUsed,
+	}, nil
 }
 
-func updateChannelOpenRouterBalance(channel *model.Channel) (float64, error) {
+func updateChannelOpenRouterBalance(channel *model.Channel) (channelBalanceResult, error) {
 	url := "https://openrouter.ai/api/v1/credits"
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	response := OpenRouterCreditResponse{}
 	err = common.Unmarshal(body, &response)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
-	balance := response.Data.TotalCredits - response.Data.TotalUsage
-	channel.UpdateBalance(balance)
-	return balance, nil
+	totalUsage := 0.0
+	if response.Data.TotalUsage != nil {
+		totalUsage = *response.Data.TotalUsage
+	}
+	balance := response.Data.TotalCredits - totalUsage
+	upstreamUsed := finiteNonNegativeFloatPtr(response.Data.TotalUsage)
+	channel.UpdateBalanceWithUsage(balance, upstreamUsed, nil)
+	return channelBalanceResult{
+		Balance:      balance,
+		UpstreamUsed: upstreamUsed,
+	}, nil
 }
 
 func updateChannelMoonshotBalance(channel *model.Channel) (float64, error) {
@@ -428,81 +470,142 @@ func updateChannelMoonshotBalance(channel *model.Channel) (float64, error) {
 	return availableBalanceUsd, nil
 }
 
-func updateChannelSub2APIBalance(channel *model.Channel) (float64, error) {
+func updateChannelSub2APIBalance(channel *model.Channel) (channelBalanceResult, error) {
 	baseURL := channel.GetBaseURL()
 	if baseURL == "" {
-		return 0, errors.New("Sub2API channel is missing base_url")
+		return channelBalanceResult{}, errors.New("Sub2API channel is missing base_url")
 	}
 	url := fmt.Sprintf("%s/v1/usage", strings.TrimRight(baseURL, "/"))
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 
+	type sub2apiUsageMetrics struct {
+		Cost       *float64 `json:"cost"`
+		ActualCost *float64 `json:"actual_cost"`
+	}
 	type sub2apiUsageResponse struct {
-		Balance      *float64 `json:"balance"`
-		Remaining    *float64 `json:"remaining"`
-		IsValid      *bool    `json:"isValid"`
+		Balance   *float64 `json:"balance"`
+		Remaining *float64 `json:"remaining"`
+		IsValid   *bool    `json:"isValid"`
+		TotalUsed *float64 `json:"total_used"`
+		Quota     *struct {
+			Limit     *float64 `json:"limit"`
+			Used      *float64 `json:"used"`
+			Remaining *float64 `json:"remaining"`
+		} `json:"quota"`
 		Subscription *struct {
 			DailyLimitUSD   *float64 `json:"daily_limit_usd"`
 			WeeklyLimitUSD  *float64 `json:"weekly_limit_usd"`
 			MonthlyLimitUSD *float64 `json:"monthly_limit_usd"`
+			DailyUsageUSD   *float64 `json:"daily_usage_usd"`
 		} `json:"subscription"`
+		Usage *struct {
+			Today *sub2apiUsageMetrics `json:"today"`
+			Total *sub2apiUsageMetrics `json:"total"`
+		} `json:"usage"`
 	}
 	usage := sub2apiUsageResponse{}
 	if err := common.Unmarshal(body, &usage); err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	if usage.IsValid != nil && !*usage.IsValid {
-		return 0, errors.New("Sub2API key is invalid (isValid=false)")
+		return channelBalanceResult{}, errors.New("Sub2API key is invalid (isValid=false)")
 	}
 
+	var usageTotalActual, usageTotalCost, quotaUsed *float64
+	var usageTodayActual, usageTodayCost, subDailyUsage *float64
+	if usage.Usage != nil {
+		if usage.Usage.Total != nil {
+			usageTotalActual = usage.Usage.Total.ActualCost
+			usageTotalCost = usage.Usage.Total.Cost
+		}
+		if usage.Usage.Today != nil {
+			usageTodayActual = usage.Usage.Today.ActualCost
+			usageTodayCost = usage.Usage.Today.Cost
+		}
+	}
+	if usage.Quota != nil {
+		quotaUsed = usage.Quota.Used
+	}
+	if usage.Subscription != nil {
+		subDailyUsage = usage.Subscription.DailyUsageUSD
+	}
+	// Prefer actual_cost (net cost after upstream group multipliers) over list-price cost.
+	upstreamUsed := firstFiniteNonNegativeFloat(usageTotalActual, usageTotalCost, quotaUsed, usage.TotalUsed)
+	upstreamTodayUsed := firstFiniteNonNegativeFloat(usageTodayActual, usageTodayCost, subDailyUsage)
+
 	balance := usage.Remaining
+	if balance == nil && usage.Quota != nil {
+		balance = usage.Quota.Remaining
+	}
 	if balance == nil {
 		balance = usage.Balance
 	}
 	if balance == nil {
-		return 0, errors.New("Sub2API /v1/usage response is missing remaining and balance fields (the key may belong to a subscription group without an available balance)")
+		if upstreamUsed != nil || upstreamTodayUsed != nil {
+			channel.UpdateUpstreamUsage(upstreamUsed, upstreamTodayUsed)
+			return channelBalanceResult{
+				Balance:           channel.Balance,
+				UpstreamUsed:      upstreamUsed,
+				UpstreamTodayUsed: upstreamTodayUsed,
+			}, nil
+		}
+		return channelBalanceResult{}, errors.New("Sub2API /v1/usage response is missing remaining and balance fields (the key may belong to a subscription group without an available balance)")
 	}
 	// Sub2API reports remaining=-1 for a subscription group with no daily, weekly,
 	// or monthly limit. A wallet balance can legitimately be negative, so detect
 	// the unlimited case from the subscription limits rather than the value.
 	subscription := usage.Subscription
 	if subscription != nil && subscription.DailyLimitUSD == nil && subscription.WeeklyLimitUSD == nil && subscription.MonthlyLimitUSD == nil {
-		return 0, errors.New("Sub2API /v1/usage reports an unlimited subscription without a finite balance")
+		if upstreamUsed != nil || upstreamTodayUsed != nil {
+			channel.UpdateUpstreamUsage(upstreamUsed, upstreamTodayUsed)
+			return channelBalanceResult{
+				Balance:           channel.Balance,
+				UpstreamUsed:      upstreamUsed,
+				UpstreamTodayUsed: upstreamTodayUsed,
+			}, nil
+		}
+		return channelBalanceResult{}, errors.New("Sub2API /v1/usage reports an unlimited subscription without a finite balance")
 	}
-	channel.UpdateBalance(*balance)
-	return *balance, nil
+	channel.UpdateBalanceWithUsage(*balance, upstreamUsed, upstreamTodayUsed)
+	return channelBalanceResult{
+		Balance:           *balance,
+		UpstreamUsed:      upstreamUsed,
+		UpstreamTodayUsed: upstreamTodayUsed,
+	}, nil
 }
 
 // updateChannelNewAPIBalance reads the upstream key's remaining quota. When the
 // upstream also returns its owner's quota, the smaller of the two is what the
 // key can still spend. Quota converts to USD with the upstream's quota_per_unit.
-func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
+func updateChannelNewAPIBalance(channel *model.Channel) (channelBalanceResult, error) {
 	baseURL := strings.TrimRight(channel.GetBaseURL(), "/")
 	if baseURL == "" {
-		return 0, errors.New("New API channel is missing base_url")
+		return channelBalanceResult{}, errors.New("New API channel is missing base_url")
 	}
 	body, err := GetResponseBody("GET", baseURL+"/api/usage/token/", channel, GetAuthHeader(channel.Key))
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	var usage struct {
 		Code    bool   `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
-			TotalAvailable float64 `json:"total_available"`
-			UnlimitedQuota bool    `json:"unlimited_quota"`
+			TotalUsed      *float64 `json:"total_used"`
+			TotalAvailable float64  `json:"total_available"`
+			UnlimitedQuota bool     `json:"unlimited_quota"`
 			UserQuota      *struct {
 				TotalAvailable float64 `json:"total_available"`
 			} `json:"user_quota"`
 		} `json:"data"`
 	}
 	if err := common.Unmarshal(body, &usage); err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	if !usage.Code {
-		return 0, fmt.Errorf("New API usage query failed: %s", usage.Message)
+		return channelBalanceResult{}, fmt.Errorf("New API usage query failed: %s", usage.Message)
 	}
 	remaining := usage.Data.TotalAvailable
 	if usage.Data.UnlimitedQuota {
@@ -512,12 +615,12 @@ func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
 		remaining = min(remaining, userQuota.TotalAvailable)
 	}
 	if math.IsInf(remaining, 1) {
-		return 0, common.NewMessage(`The upstream key has unlimited quota. Turn on "Allow querying user quota" for this key on the upstream to see the real balance.`)
+		return channelBalanceResult{}, common.NewMessage(`The upstream key has unlimited quota. Turn on "Allow querying user quota" for this key on the upstream to see the real balance.`)
 	}
 
 	body, err = GetResponseBody("GET", baseURL+"/api/status", channel, nil)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	var status struct {
 		Data struct {
@@ -525,14 +628,22 @@ func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
 		} `json:"data"`
 	}
 	if err := common.Unmarshal(body, &status); err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	if status.Data.QuotaPerUnit <= 0 {
-		return 0, errors.New("New API /api/status response is missing quota_per_unit")
+		return channelBalanceResult{}, errors.New("New API /api/status response is missing quota_per_unit")
 	}
 	balance := remaining / status.Data.QuotaPerUnit
-	channel.UpdateBalance(balance)
-	return balance, nil
+	var upstreamUsed *float64
+	if usage.Data.TotalUsed != nil {
+		usedUSD := *usage.Data.TotalUsed / status.Data.QuotaPerUnit
+		upstreamUsed = finiteNonNegativeFloatPtr(&usedUSD)
+	}
+	channel.UpdateBalanceWithUsage(balance, upstreamUsed, nil)
+	return channelBalanceResult{
+		Balance:      balance,
+		UpstreamUsed: upstreamUsed,
+	}, nil
 }
 
 func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, error) {
@@ -597,6 +708,7 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 		var creditSummary struct {
 			Object         string          `json:"object"`
 			TotalAvailable json.RawMessage `json:"total_available"`
+			TotalUsed      json.RawMessage `json:"total_used"`
 		}
 		if err := common.Unmarshal(body, &creditSummary); err != nil {
 			return channelBalanceResult{}, fmt.Errorf("invalid balance JSON response: %w", err)
@@ -608,8 +720,18 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 				balance >= 0 &&
 				!math.IsNaN(balance) &&
 				!math.IsInf(balance, 0) {
-				channel.UpdateBalance(balance)
-				return channelBalanceResult{Balance: balance}, nil
+				var upstreamUsed *float64
+				if common.GetJsonType(creditSummary.TotalUsed) == "number" {
+					var parsedUsed float64
+					if err := common.Unmarshal(creditSummary.TotalUsed, &parsedUsed); err == nil {
+						upstreamUsed = finiteNonNegativeFloatPtr(&parsedUsed)
+					}
+				}
+				channel.UpdateBalanceWithUsage(balance, upstreamUsed, nil)
+				return channelBalanceResult{
+					Balance:      balance,
+					UpstreamUsed: upstreamUsed,
+				}, nil
 			}
 		}
 	}
@@ -625,11 +747,10 @@ func updateChannelBalance(channel *model.Channel) (channelBalanceResult, error) 
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
 		return fetchAdvancedCustomBalance(channel)
 	}
-	balance, err := updateStandardChannelBalance(channel)
-	return channelBalanceResult{Balance: balance}, err
+	return updateStandardChannelBalance(channel)
 }
 
-func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
+func updateStandardChannelBalance(channel *model.Channel) (channelBalanceResult, error) {
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() == "" {
 		channel.BaseURL = &baseURL
@@ -640,42 +761,46 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 			baseURL = channel.GetBaseURL()
 		}
 	case constant.ChannelTypeAzure:
-		return 0, common.NewMessage("Not implemented yet")
+		return channelBalanceResult{}, common.NewMessage("Not implemented yet")
 	case constant.ChannelTypeCustom:
 		baseURL = channel.GetBaseURL()
 	//case common.ChannelTypeOpenAISB:
 	//	return updateChannelOpenAISBBalance(channel)
 	case constant.ChannelTypeAIProxy:
-		return updateChannelAIProxyBalance(channel)
+		balance, err := updateChannelAIProxyBalance(channel)
+		return channelBalanceResult{Balance: balance}, err
 	case constant.ChannelTypeAPI2GPT:
 		return updateChannelAPI2GPTBalance(channel)
 	case constant.ChannelTypeAIGC2D:
 		return updateChannelAIGC2DBalance(channel)
 	case constant.ChannelTypeSiliconFlow:
-		return updateChannelSiliconFlowBalance(channel)
+		balance, err := updateChannelSiliconFlowBalance(channel)
+		return channelBalanceResult{Balance: balance}, err
 	case constant.ChannelTypeDeepSeek:
-		return updateChannelDeepSeekBalance(channel)
+		balance, err := updateChannelDeepSeekBalance(channel)
+		return channelBalanceResult{Balance: balance}, err
 	case constant.ChannelTypeOpenRouter:
 		return updateChannelOpenRouterBalance(channel)
 	case constant.ChannelTypeMoonshot:
-		return updateChannelMoonshotBalance(channel)
+		balance, err := updateChannelMoonshotBalance(channel)
+		return channelBalanceResult{Balance: balance}, err
 	case constant.ChannelTypeSub2API:
 		return updateChannelSub2APIBalance(channel)
 	case constant.ChannelTypeNewAPI:
 		return updateChannelNewAPIBalance(channel)
 	default:
-		return 0, common.NewMessage("Not implemented yet")
+		return channelBalanceResult{}, common.NewMessage("Not implemented yet")
 	}
 	url := fmt.Sprintf("%s/v1/dashboard/billing/subscription", baseURL)
 
 	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	subscription := OpenAISubscriptionResponse{}
 	err = common.Unmarshal(body, &subscription)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
 	now := time.Now()
 	startDate := fmt.Sprintf("%s-01", now.Format("2006-01"))
@@ -686,16 +811,27 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 	url = fmt.Sprintf("%s/v1/dashboard/billing/usage?start_date=%s&end_date=%s", baseURL, startDate, endDate)
 	body, err = GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
-	usage := OpenAIUsageResponse{}
+	var usage struct {
+		TotalUsage *float64 `json:"total_usage"`
+	}
 	err = common.Unmarshal(body, &usage)
 	if err != nil {
-		return 0, err
+		return channelBalanceResult{}, err
 	}
-	balance := subscription.HardLimitUSD - usage.TotalUsage/100
-	channel.UpdateBalance(balance)
-	return balance, nil
+	usedUSD := 0.0
+	var upstreamUsed *float64
+	if usage.TotalUsage != nil {
+		usedUSD = *usage.TotalUsage / 100
+		upstreamUsed = finiteNonNegativeFloatPtr(&usedUSD)
+	}
+	balance := subscription.HardLimitUSD - usedUSD
+	channel.UpdateBalanceWithUsage(balance, upstreamUsed, nil)
+	return channelBalanceResult{
+		Balance:      balance,
+		UpstreamUsed: upstreamUsed,
+	}, nil
 }
 
 func UpdateChannelBalance(c *gin.Context) {
@@ -727,7 +863,25 @@ func UpdateChannelBalance(c *gin.Context) {
 		"message": "",
 	}
 	if result.RawResponse == "" {
+		usedQuota := channel.UsedQuota
+		var todayUsedQuota int64
+		if fresh, freshErr := model.GetChannelById(id, false); freshErr == nil && fresh != nil {
+			usedQuota = fresh.UsedQuota
+			attachChannelTodayUsedQuota(c, []*model.Channel{fresh})
+			todayUsedQuota = fresh.TodayUsedQuota
+		}
 		response["balance"] = result.Balance
+		response["used_quota"] = usedQuota
+		response["today_used_quota"] = todayUsedQuota
+		if result.UpstreamUsed != nil {
+			response["upstream_used"] = *result.UpstreamUsed
+		}
+		if result.UpstreamTodayUsed != nil {
+			response["upstream_today_used"] = *result.UpstreamTodayUsed
+		}
+		if channel.UpstreamUsedUpdatedTime > 0 {
+			response["upstream_used_updated_time"] = channel.UpstreamUsedUpdatedTime
+		}
 	} else {
 		response["raw_response"] = result.RawResponse
 	}
