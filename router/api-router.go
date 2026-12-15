@@ -512,16 +512,16 @@ func SetApiRouter(router *gin.Engine) {
 		chatRecordsRoute.Use(middleware.AdminAuth())
 		{
 			chatRecordsRoute.GET("/vault/status", middleware.DisableCache(), controller.GetChatVaultStatus)
-			chatRecordsRoute.POST("/vault/challenge", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.CreateChatVaultChallenge)
-			chatRecordsRoute.POST("/vault/setup", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.SetupChatVault)
-			chatRecordsRoute.POST("/vault/unlock", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.UnlockChatVault)
+			chatRecordsRoute.POST("/vault/challenge", middleware.DisableCache(), controller.CreateChatVaultChallenge)
+			chatRecordsRoute.POST("/vault/setup", middleware.UserCriticalRateLimit("chat-vault-setup"), middleware.DisableCache(), controller.SetupChatVault)
+			chatRecordsRoute.POST("/vault/unlock", middleware.UserCriticalRateLimit("chat-vault-unlock"), middleware.DisableCache(), controller.UnlockChatVault)
 			chatRecordsRoute.POST("/vault/lock", middleware.DisableCache(), controller.LockChatVault)
 			chatRecordsRoute.GET("/", middleware.DisableCache(), controller.GetChatRecords)
 			chatRecordsRoute.GET("/targets", middleware.DisableCache(), controller.GetChatRecordTargets)
 			chatRecordsRoute.PUT("/targets/:user_id", controller.UpdateChatRecordTarget)
 			chatRecordsRoute.GET("/:id", middleware.DisableCache(), controller.GetChatRecordDetail)
-			chatRecordsRoute.POST("/export", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.ExportChatRecords)
-			chatRecordsRoute.POST("/export/start", middleware.UserCriticalRateLimit("chat-vault"), middleware.DisableCache(), controller.StartChatRecordsExport)
+			chatRecordsRoute.POST("/export", middleware.DisableCache(), controller.ExportChatRecords)
+			chatRecordsRoute.POST("/export/start", middleware.DisableCache(), controller.StartChatRecordsExport)
 			chatRecordsRoute.POST("/delete", controller.DeleteChatRecords)
 		}
 	}

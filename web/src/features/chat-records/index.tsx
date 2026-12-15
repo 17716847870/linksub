@@ -470,7 +470,7 @@ export function ChatRecords() {
             ...filterPayload,
             delete_all: !hasActiveFilters,
             max_id: effectiveMaxId > 0 ? effectiveMaxId : undefined,
-            batch_limit: 5000,
+            batch_limit: 20000,
           })
           if (!res.success) {
             throw createServerError(res, t('Failed to delete chat records'))

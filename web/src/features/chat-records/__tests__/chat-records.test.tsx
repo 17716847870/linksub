@@ -827,7 +827,7 @@ it('requires secondary confirmation with snapshot max_id for direct Clear All', 
       expect.objectContaining({
         delete_all: true,
         max_id: 42,
-        batch_limit: 5000,
+        batch_limit: 20000,
       }),
       expect.anything()
     )
