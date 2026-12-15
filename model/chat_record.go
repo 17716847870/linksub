@@ -25,7 +25,7 @@ const (
 	ChatRecordFormatGemini          = "gemini"
 
 	defaultChatRecordExportLimit = 5000
-	chatRecordDeleteBatchSize    = 500
+	chatRecordDeleteBatchSize    = 2000
 
 	chatRecordVaultSingletonID = 1
 )
@@ -68,15 +68,15 @@ func (ChatRecordTarget) TableName() string {
 type ChatRecord struct {
 	Id               int      `json:"id" gorm:"primaryKey"`
 	UserId           int      `json:"user_id" gorm:"index:idx_chat_records_user_created,priority:1;not null"`
-	Username         string   `json:"username" gorm:"type:varchar(64);index;default:''"`
-	TokenId          int      `json:"token_id" gorm:"default:0;index"`
+	Username         string   `json:"username" gorm:"type:varchar(64);default:''"`
+	TokenId          int      `json:"token_id" gorm:"default:0"`
 	TokenName        string   `json:"token_name" gorm:"type:varchar(128);default:''"`
-	ChannelId        int      `json:"channel_id" gorm:"default:0;index"`
-	ModelName        string   `json:"model_name" gorm:"type:varchar(128);index;default:''"`
-	Source           string   `json:"source" gorm:"type:varchar(32);index;default:''"`
+	ChannelId        int      `json:"channel_id" gorm:"default:0"`
+	ModelName        string   `json:"model_name" gorm:"type:varchar(128);default:''"`
+	Source           string   `json:"source" gorm:"type:varchar(32);default:''"`
 	Format           string   `json:"format" gorm:"type:varchar(32);default:''"`
 	RequestPath      string   `json:"request_path" gorm:"type:varchar(128);default:''"`
-	RequestId        string   `json:"request_id" gorm:"type:varchar(64);index;default:''"`
+	RequestId        string   `json:"request_id" gorm:"type:varchar(64);default:''"`
 	IsStream         bool     `json:"is_stream"`
 	StatusCode       int      `json:"status_code" gorm:"default:200"`
 	PromptTokens     int      `json:"prompt_tokens" gorm:"default:0"`
@@ -85,7 +85,7 @@ type ChatRecord struct {
 	ResponseContent  LongText `json:"response_content"`
 	ReasoningContent LongText `json:"reasoning_content"`
 	EncryptedPayload LongText `json:"encrypted_payload"`
-	KeyFingerprint   string   `json:"key_fingerprint" gorm:"type:varchar(64);index;default:''"`
+	KeyFingerprint   string   `json:"key_fingerprint" gorm:"type:varchar(64);default:''"`
 	Truncated        bool     `json:"truncated"`
 	CreatedAt        int64    `json:"created_at" gorm:"bigint;index:idx_chat_records_user_created,priority:2;index"`
 }
@@ -483,14 +483,14 @@ func FetchChatRecordsExportBatch(
 		return []*ChatRecord{}, afterID, false, nil
 	}
 	if maxRows <= 0 {
-		maxRows = 500
+		maxRows = 1000
 	}
 	if maxBytes <= 0 {
-		maxBytes = 4 * 1024 * 1024
+		maxBytes = 16 * 1024 * 1024
 	}
-	const subPageSize = 50
+	const subPageSize = 200
 
-	collected := make([]*ChatRecord, 0, min(maxRows, subPageSize*2))
+	collected := make([]*ChatRecord, 0, min(maxRows, subPageSize))
 	cursor := afterID
 	totalBytes := 0
 	hasMore := false
@@ -537,22 +537,86 @@ func FetchChatRecordsExportBatch(
 	return collected, cursor, hasMore, nil
 }
 
-// DeleteChatRecordsByIDsPaced deletes exported record IDs in small primary-key sub-batches
-// with brief pauses between batches so live production traffic is never blocked.
+// EnsureChatRecordTableOptimizations drops legacy redundant B-Tree indexes on chat_records
+// (which slowed every INSERT/DELETE without serving LIKE/unfiltered queries) and, on PostgreSQL,
+// sets EXTERNAL TOAST storage for already-compressed ciphertext plus aggressive autovacuum
+// parameters to prevent multi-GB TOAST bloat under high insert/delete churn.
+func EnsureChatRecordTableOptimizations() error {
+	if DB == nil || !DB.Migrator().HasTable(&ChatRecord{}) {
+		return nil
+	}
+
+	legacyIndexes := []string{
+		"idx_chat_records_username",
+		"idx_chat_records_token_id",
+		"idx_chat_records_channel_id",
+		"idx_chat_records_model_name",
+		"idx_chat_records_source",
+		"idx_chat_records_request_id",
+		"idx_chat_records_key_fingerprint",
+	}
+	for _, idxName := range legacyIndexes {
+		if !DB.Migrator().HasIndex(&ChatRecord{}, idxName) {
+			continue
+		}
+		if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+			if err := DB.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + idxName).Error; err != nil {
+				if fallbackErr := DB.Migrator().DropIndex(&ChatRecord{}, idxName); fallbackErr != nil {
+					common.SysError("failed to drop redundant chat_records index " + idxName + ": " + fallbackErr.Error())
+				}
+			}
+			continue
+		}
+		if err := DB.Migrator().DropIndex(&ChatRecord{}, idxName); err != nil {
+			common.SysError("failed to drop redundant chat_records index " + idxName + ": " + err.Error())
+		}
+	}
+
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("SET LOCAL lock_timeout = '3s'").Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("ALTER TABLE chat_records ALTER COLUMN encrypted_payload SET STORAGE EXTERNAL").Error; err != nil {
+				return err
+			}
+			return tx.Exec(
+				"ALTER TABLE chat_records SET (" +
+					"autovacuum_vacuum_scale_factor = 0.02, " +
+					"autovacuum_vacuum_threshold = 500, " +
+					"autovacuum_vacuum_cost_delay = 0, " +
+					"toast.autovacuum_vacuum_scale_factor = 0.02, " +
+					"toast.autovacuum_vacuum_threshold = 500, " +
+					"toast.autovacuum_vacuum_cost_delay = 0" +
+					")",
+			).Error
+		})
+		if err != nil {
+			common.SysError("failed to apply PostgreSQL storage tuning on chat_records: " + err.Error())
+		}
+	}
+	return nil
+}
+
+// DeleteChatRecordsByIDsPaced deletes exported record IDs in primary-key sub-batches
+// with optional pauses between sub-batches so live production traffic is never blocked.
 func DeleteChatRecordsByIDsPaced(ctx context.Context, ids []int, batchSize int, pause time.Duration) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if batchSize <= 0 {
-		batchSize = 100
+		batchSize = 500
 	}
 	var totalDeleted int64
 	for start := 0; start < len(ids); start += batchSize {
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return totalDeleted, ctx.Err()
 		}
 		end := min(start+batchSize, len(ids))
-		res := DB.Where("id IN ?", ids[start:end]).Delete(&ChatRecord{})
+		res := DB.WithContext(ctx).Where("id IN ?", ids[start:end]).Delete(&ChatRecord{})
 		if res.Error != nil {
 			return totalDeleted, res.Error
 		}
@@ -586,24 +650,108 @@ func DeleteChatRecordsByIDs(ids []int) (int64, error) {
 	return totalDeleted, nil
 }
 
-func DeleteChatRecordsByFilter(filter ChatRecordFilter) (int64, error) {
+// ClearAllChatRecords removes every row from chat_records using the fastest storage-reclaiming
+// path for each database engine: TRUNCATE TABLE on PostgreSQL/MySQL (reclaiming TOAST/InnoDB
+// disk space immediately in milliseconds) with a safe fallback to batched delete if locked,
+// and an unconditional DELETE on SQLite (which activates SQLite's truncate optimization).
+func ClearAllChatRecords(ctx context.Context) (int64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	switch {
+	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
+		var deleted int64
+		err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("SET LOCAL lock_timeout = '3s'").Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("LOCK TABLE chat_records IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&ChatRecord{}).Count(&deleted).Error; err != nil {
+				return err
+			}
+			return tx.Exec("TRUNCATE TABLE chat_records").Error
+		})
+		if err == nil {
+			return deleted, true, nil
+		}
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		deleted, _, err = DeleteChatRecordsByFilterBatch(ctx, ChatRecordFilter{}, 0)
+		return deleted, false, err
+	case common.UsingMainDatabase(common.DatabaseTypeMySQL):
+		var deleted int64
+		if err := DB.WithContext(ctx).Model(&ChatRecord{}).Count(&deleted).Error; err != nil {
+			return 0, false, err
+		}
+		if err := DB.WithContext(ctx).Exec("TRUNCATE TABLE chat_records").Error; err == nil {
+			return deleted, true, nil
+		}
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		deleted, _, err := DeleteChatRecordsByFilterBatch(ctx, ChatRecordFilter{}, 0)
+		return deleted, false, err
+	default:
+		res := DB.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&ChatRecord{})
+		if res.Error != nil {
+			return 0, false, res.Error
+		}
+		return res.RowsAffected, true, nil
+	}
+}
+
+// DeleteChatRecordsByFilterBatch deletes matching chat records using keyset pagination (id > lastID)
+// so consecutive batches never rescan dead index entries. When maxRows > 0, at most maxRows rows
+// are deleted per call and hasMore indicates whether additional matching rows remain.
+func DeleteChatRecordsByFilterBatch(ctx context.Context, filter ChatRecordFilter, maxRows int) (int64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var totalDeleted int64
+	lastID := 0
 	for {
+		if ctx.Err() != nil {
+			return totalDeleted, true, ctx.Err()
+		}
+		limit := chatRecordDeleteBatchSize
+		if maxRows > 0 {
+			remaining := maxRows - int(totalDeleted)
+			if remaining <= 0 {
+				var probe []int
+				probeTx := applyChatRecordFilter(DB.WithContext(ctx).Model(&ChatRecord{}).Where("id > ?", lastID), filter)
+				if err := probeTx.Order("id ASC").Limit(1).Pluck("id", &probe).Error; err != nil {
+					return totalDeleted, false, err
+				}
+				return totalDeleted, len(probe) > 0, nil
+			}
+			limit = min(limit, remaining)
+		}
 		var batchIDs []int
-		tx := applyChatRecordFilter(DB.Model(&ChatRecord{}), filter)
-		if err := tx.Order("id ASC").Limit(chatRecordDeleteBatchSize).Pluck("id", &batchIDs).Error; err != nil {
-			return totalDeleted, err
+		tx := applyChatRecordFilter(DB.WithContext(ctx).Model(&ChatRecord{}).Where("id > ?", lastID), filter)
+		if err := tx.Order("id ASC").Limit(limit).Pluck("id", &batchIDs).Error; err != nil {
+			return totalDeleted, false, err
 		}
 		if len(batchIDs) == 0 {
-			break
+			return totalDeleted, false, nil
 		}
-		res := DB.Where("id IN ?", batchIDs).Delete(&ChatRecord{})
+		lastID = batchIDs[len(batchIDs)-1]
+		res := DB.WithContext(ctx).Where("id IN ?", batchIDs).Delete(&ChatRecord{})
 		if res.Error != nil {
-			return totalDeleted, res.Error
+			return totalDeleted, false, res.Error
 		}
 		totalDeleted += res.RowsAffected
+		if len(batchIDs) < limit {
+			return totalDeleted, false, nil
+		}
 	}
-	return totalDeleted, nil
+}
+
+func DeleteChatRecordsByFilter(filter ChatRecordFilter) (int64, error) {
+	deleted, _, err := DeleteChatRecordsByFilterBatch(context.Background(), filter, 0)
+	return deleted, err
 }
 
 func GetChatRecordStats() (ChatRecordStats, error) {

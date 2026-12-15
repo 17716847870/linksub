@@ -27,9 +27,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
+import { decodeChatExportBinaryChunk } from '../api'
 import { ChatRecords } from '../index'
 import {
   base64UrlToBytes,
+  decryptChatRecordBinaryItem,
   decryptChatRecordWireItem,
   generateLocalVaultKeyFile,
   parseLocalVaultKeyFile,
@@ -266,6 +268,99 @@ it('writes standard DEFLATE-compressed ZIP archives with valid headers, CRC32, a
   expect(files.get('manifest.json')).toContain(GO_VECTOR_KEY_FILE.fingerprint)
 })
 
+function packBinaryExportChunk(
+  items: ChatRecordWireItem[],
+  opts: {
+    batchSeq: number
+    hasMore: boolean
+    exportedCount: number
+    deletedCount: number
+    totalCount: number
+  }
+): ArrayBuffer {
+  const rawParts: Uint8Array[] = []
+  let rawTotal = 0
+  const metaItems = items.map((item) => {
+    const env = JSON.parse(item.encrypted_payload) as {
+      v: number
+      z?: number
+      epk: string
+      salt: string
+      iv: string
+      ct: string
+    }
+    const epk = base64UrlToBytes(env.epk)
+    const salt = base64UrlToBytes(env.salt)
+    const iv = base64UrlToBytes(env.iv)
+    const ct = base64UrlToBytes(env.ct)
+    rawParts.push(epk, salt, iv, ct)
+    rawTotal += epk.byteLength + salt.byteLength + iv.byteLength + ct.byteLength
+    const { encrypted_payload: _ignored, ...rest } = item
+    return {
+      ...rest,
+      enc_v: env.v,
+      enc_z: env.z,
+      epk_len: epk.byteLength,
+      salt_len: salt.byteLength,
+      iv_len: iv.byteLength,
+      ct_len: ct.byteLength,
+    }
+  })
+
+  const metaBytes = new TextEncoder().encode(
+    JSON.stringify({
+      format: 'markdown',
+      batch_seq: opts.batchSeq,
+      has_more: opts.hasMore,
+      exported_count: opts.exportedCount,
+      deleted_count: opts.deletedCount,
+      total_count: opts.totalCount,
+      items: metaItems,
+    })
+  )
+
+  const frame = new Uint8Array(9 + metaBytes.byteLength + rawTotal)
+  frame.set([0x4e, 0x43, 0x52, 0x42, 1], 0)
+  new DataView(frame.buffer).setUint32(5, metaBytes.byteLength, false)
+  frame.set(metaBytes, 9)
+  let offset = 9 + metaBytes.byteLength
+  for (const part of rawParts) {
+    frame.set(part, offset)
+    offset += part.byteLength
+  }
+  return frame.buffer
+}
+
+it('decodes NCRB v1 binary export frames and decrypts raw ciphertext without base64 overhead', async () => {
+  const key = await parseLocalVaultKeyFile(
+    JSON.stringify(GO_VECTOR_KEY_FILE),
+    'vault-key.json'
+  )
+  const frame = packBinaryExportChunk([GO_VECTOR_WIRE_RECORD], {
+    batchSeq: 1,
+    hasMore: false,
+    exportedCount: 1,
+    deletedCount: 0,
+    totalCount: 1,
+  })
+
+  const decoded = decodeChatExportBinaryChunk(frame)
+  expect(decoded.batch_seq).toBe(1)
+  expect(decoded.has_more).toBe(false)
+  expect(decoded.items).toHaveLength(1)
+  expect(decoded.items[0].ct?.byteLength).toBeGreaterThan(0)
+
+  const decrypted = await decryptChatRecordBinaryItem(
+    key.encryptPrivateKey,
+    decoded.items[0]
+  )
+  expect(decrypted.decryption_error).toBeUndefined()
+  expect(decrypted.messages[1]?.content).toBe('Explain how caching works')
+  expect(decrypted.response_content).toContain(
+    'Caching stores frequently accessed data in fast memory.'
+  )
+})
+
 it('locks page behind local private key, decrypts in browser, requires fresh private key for export, and locks cleanly', async () => {
   let unlocked = false
   let records: ChatRecordWireItem[] = [GO_VECTOR_WIRE_RECORD]
@@ -418,18 +513,14 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
       if (url === '/api/chat_records/export/chunk') {
         const exported = [...records]
         return {
-          data: {
-            success: true,
-            message: '',
-            data: {
-              format: 'markdown',
-              items: exported,
-              has_more: false,
-              exported_count: exported.length,
-              deleted_count: 0,
-              total_count: exported.length,
-            },
-          },
+          headers: { 'content-type': 'application/octet-stream' },
+          data: packBinaryExportChunk(exported, {
+            batchSeq: 1,
+            hasMore: false,
+            exportedCount: exported.length,
+            deletedCount: 0,
+            totalCount: exported.length,
+          }),
         }
       }
       if (url === '/api/chat_records/export/finish') {
@@ -526,6 +617,7 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
       expect.objectContaining({
         job_token: 'job-export-1',
         ack_delete_last_batch: true,
+        ack_batch_seqs: [1],
       }),
       expect.anything()
     )

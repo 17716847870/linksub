@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
 	"net/http"
@@ -116,8 +117,10 @@ func setupChatRecordTestDB(t *testing.T) *gorm.DB {
 		&model.ChatRecordVault{},
 	}
 	require.NoError(t, db.AutoMigrate(modelsToMigrate...))
-	// Second AutoMigrate verifies idempotency across SQLite, MySQL, and PostgreSQL.
+	require.NoError(t, model.EnsureChatRecordTableOptimizations())
+	// Second AutoMigrate + optimization pass verifies idempotency across SQLite, MySQL, and PostgreSQL.
 	require.NoError(t, db.AutoMigrate(modelsToMigrate...))
+	require.NoError(t, model.EnsureChatRecordTableOptimizations())
 	model.SyncChatRecordTargetCache()
 
 	versionQuery := "SELECT version()"
@@ -1159,6 +1162,9 @@ func TestChatRecordChunkedExportJobLifecycle(t *testing.T) {
 	})
 	cancelStartW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/start", string(cancelStartBody), adminSess, StartChatRecordsExport, nil)
 	require.Equal(t, http.StatusOK, cancelStartW.Code, cancelStartW.Body.String())
+	if nextCookie := findVaultCookie(cancelStartW); nextCookie != nil {
+		adminSess.vaultCookie = nextCookie
+	}
 	var cancelStartResp struct {
 		Data struct {
 			JobToken string `json:"job_token"`
@@ -1176,4 +1182,176 @@ func TestChatRecordChunkedExportJobLifecycle(t *testing.T) {
 
 	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
 	assert.EqualValues(t, 1, dbCount, "cancelled job must never delete un-acked records")
+
+	// 6. Binary NCRB v1 framing + pipelined multi-batch ack_batch_seqs safety + chunked & ClearAll delete.
+	seedEncryptedRecord(7)
+	seedEncryptedRecord(8)
+	seedEncryptedRecord(9)
+	// Total in DB: #6, #7, #8, #9 (4 records).
+
+	binChal := requestChatVaultChallenge(t, adminSess, ChatVaultChallengeRequest{
+		Purpose: service.ChatVaultPurposeExport,
+		ExportContext: &ChatVaultExportContext{
+			Format:            "jsonl",
+			DeleteAfterExport: true,
+		},
+	})
+	binMsg := service.BuildChatVaultSigningMessage(
+		service.ChatVaultPurposeExport, binChal.Data.UserID, binChal.Data.SessionID,
+		binChal.Data.Challenge, binChal.Data.ContextHash,
+	)
+	binStartBody, _ := common.Marshal(ExportChatRecordsRequest{
+		Format:            "jsonl",
+		DeleteAfterExport: &deleteTrue,
+		VaultFlowToken:    binChal.Data.FlowToken,
+		VaultSignature:    vaultKeys.signP1363(t, binMsg),
+	})
+	binStartW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/start", string(binStartBody), adminSess, StartChatRecordsExport, nil)
+	require.Equal(t, http.StatusOK, binStartW.Code, binStartW.Body.String())
+	if nextCookie := findVaultCookie(binStartW); nextCookie != nil {
+		adminSess.vaultCookie = nextCookie
+	}
+	var binStartResp struct {
+		Data struct {
+			JobToken string `json:"job_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(binStartW.Body.Bytes(), &binStartResp))
+
+	callBinaryChunk := func(ackSeqs []int, batchSize int) (int, chatExportBinaryChunkHeader, []byte) {
+		body, _ := common.Marshal(ChatRecordsExportChunkRequest{
+			JobToken:     binStartResp.Data.JobToken,
+			AckBatchSeqs: ackSeqs,
+			BatchSize:    batchSize,
+			Binary:       true,
+		})
+		w := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/chunk", string(body), adminSess, FetchChatRecordsExportChunk, nil)
+		if w.Code != http.StatusOK {
+			return w.Code, chatExportBinaryChunkHeader{}, nil
+		}
+		assert.Equal(t, "application/octet-stream", w.Header().Get("Content-Type"))
+		assert.Equal(t, "ncrb-v1", w.Header().Get("X-Chat-Export-Format"))
+		raw := w.Body.Bytes()
+		require.GreaterOrEqual(t, len(raw), 9)
+		assert.Equal(t, "NCRB", string(raw[0:4]))
+		assert.Equal(t, byte(1), raw[4])
+		metaLen := int(binary.BigEndian.Uint32(raw[5:9]))
+		require.LessOrEqual(t, 9+metaLen, len(raw))
+		var hdr chatExportBinaryChunkHeader
+		require.NoError(t, common.Unmarshal(raw[9:9+metaLen], &hdr))
+		return w.Code, hdr, raw[9+metaLen:]
+	}
+
+	// Prefetch seq=1 and seq=2 ahead without acking either: all 4 rows remain in DB.
+	bCode1, hdr1, binBody1 := callBinaryChunk(nil, 2)
+	require.Equal(t, http.StatusOK, bCode1)
+	assert.Equal(t, 1, hdr1.BatchSeq)
+	require.Len(t, hdr1.Items, 2)
+	assert.True(t, hdr1.HasMore)
+	assert.Greater(t, hdr1.Items[0].CtLen, 0)
+	assert.Equal(t, hdr1.Items[0].EpkLen+hdr1.Items[0].SaltLen+hdr1.Items[0].IvLen+hdr1.Items[0].CtLen+
+		hdr1.Items[1].EpkLen+hdr1.Items[1].SaltLen+hdr1.Items[1].IvLen+hdr1.Items[1].CtLen, len(binBody1))
+
+	// Tampered/unknown ack_batch_seqs=[999] must delete NOTHING when fetching seq=2.
+	bCode2, hdr2, _ := callBinaryChunk([]int{999}, 2)
+	require.Equal(t, http.StatusOK, bCode2)
+	assert.Equal(t, 2, hdr2.BatchSeq)
+	require.Len(t, hdr2.Items, 2)
+	assert.False(t, hdr2.HasMore)
+	assert.EqualValues(t, 0, hdr2.DeletedCount)
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 4, dbCount)
+
+	// Ack ONLY seq=1 via a trailing chunk check; seq=2 stays intact until finish acks [2].
+	bCode3, hdr3, _ := callBinaryChunk([]int{1}, 2)
+	require.Equal(t, http.StatusOK, bCode3)
+	assert.Empty(t, hdr3.Items)
+	assert.False(t, hdr3.HasMore)
+	assert.EqualValues(t, 2, hdr3.DeletedCount)
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 2, dbCount)
+
+	binFinishBody, _ := common.Marshal(ChatRecordsExportFinishRequest{
+		JobToken:     binStartResp.Data.JobToken,
+		AckBatchSeqs: []int{2},
+	})
+	binFinishW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/export/finish", string(binFinishBody), adminSess, FinishChatRecordsExport, nil)
+	require.Equal(t, http.StatusOK, binFinishW.Code, binFinishW.Body.String())
+	assert.Contains(t, binFinishW.Body.String(), `"deleted_count":4`)
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 0, dbCount)
+
+	// 7. Chunked filtered delete (batch_limit) + fast ClearAllChatRecords (delete_all=true).
+	for i := 10; i <= 14; i++ {
+		seedEncryptedRecord(i)
+	}
+	batchDelW1 := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/delete",
+		fmt.Sprintf(`{"user_id":%d,"batch_limit":2}`, alice.Id), adminSess, DeleteChatRecords, nil)
+	require.Equal(t, http.StatusOK, batchDelW1.Code)
+	assert.Contains(t, batchDelW1.Body.String(), `"deleted":2`)
+	assert.Contains(t, batchDelW1.Body.String(), `"has_more":true`)
+
+	clearAllW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/delete",
+		`{"delete_all":true}`, adminSess, DeleteChatRecords, nil)
+	require.Equal(t, http.StatusOK, clearAllW.Code)
+	assert.Contains(t, clearAllW.Body.String(), `"deleted":3`)
+	assert.Contains(t, clearAllW.Body.String(), `"truncated":true`)
+	assert.Contains(t, clearAllW.Body.String(), `"has_more":false`)
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 0, dbCount)
+
+	// 8. Legacy 10-index upgrade + idempotency + PostgreSQL TOAST/autovacuum verification.
+	legacyCols := []struct {
+		idx string
+		col string
+	}{
+		{"idx_chat_records_username", "username"},
+		{"idx_chat_records_token_id", "token_id"},
+		{"idx_chat_records_channel_id", "channel_id"},
+		{"idx_chat_records_model_name", "model_name"},
+		{"idx_chat_records_source", "source"},
+		{"idx_chat_records_request_id", "request_id"},
+		{"idx_chat_records_key_fingerprint", "key_fingerprint"},
+	}
+	preservedRec := seedEncryptedRecord(99)
+	for _, legacy := range legacyCols {
+		createSQL := fmt.Sprintf("CREATE INDEX %s ON chat_records (%s)", legacy.idx, legacy.col)
+		require.NoError(t, db.Exec(createSQL).Error)
+		require.True(t, db.Migrator().HasIndex(&model.ChatRecord{}, legacy.idx))
+	}
+	require.NoError(t, db.AutoMigrate(&model.ChatRecord{}))
+	require.NoError(t, model.EnsureChatRecordTableOptimizations())
+	// Second pass proves idempotency on upgraded database.
+	require.NoError(t, db.AutoMigrate(&model.ChatRecord{}))
+	require.NoError(t, model.EnsureChatRecordTableOptimizations())
+
+	for _, legacy := range legacyCols {
+		assert.False(t, db.Migrator().HasIndex(&model.ChatRecord{}, legacy.idx), "redundant index %s should be dropped", legacy.idx)
+	}
+	assert.True(t, db.Migrator().HasIndex(&model.ChatRecord{}, "idx_chat_records_user_created"))
+	assert.True(t, db.Migrator().HasIndex(&model.ChatRecord{}, "idx_chat_records_created_at"))
+
+	gotPreserved, err := model.GetChatRecordByID(preservedRec.Id)
+	require.NoError(t, err)
+	assert.Equal(t, preservedRec.RequestId, gotPreserved.RequestId)
+
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		var storage string
+		require.NoError(t, db.Raw(
+			"SELECT attstorage::text FROM pg_attribute WHERE attrelid = 'chat_records'::regclass AND attname = 'encrypted_payload'",
+		).Scan(&storage).Error)
+		assert.Equal(t, "e", storage, "encrypted_payload should use EXTERNAL TOAST storage on PostgreSQL")
+
+		var relOpts string
+		require.NoError(t, db.Raw(
+			"SELECT COALESCE(array_to_string(reloptions, ','), '') FROM pg_class WHERE oid = 'chat_records'::regclass",
+		).Scan(&relOpts).Error)
+		assert.Contains(t, relOpts, "autovacuum_vacuum_cost_delay=0")
+
+		var toastOpts string
+		require.NoError(t, db.Raw(
+			"SELECT COALESCE(array_to_string(t.reloptions, ','), '') FROM pg_class c JOIN pg_class t ON c.reltoastrelid = t.oid WHERE c.oid = 'chat_records'::regclass",
+		).Scan(&toastOpts).Error)
+		assert.Contains(t, toastOpts, "autovacuum_vacuum_cost_delay=0")
+	}
 }

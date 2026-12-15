@@ -22,6 +22,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,15 +41,15 @@ const (
 	ChatVaultPurposeUnlock = "unlock"
 	ChatVaultPurposeExport = "export"
 
-	chatVaultChallengeTTL       = 2 * time.Minute
-	chatVaultSessionTTL         = 15 * time.Minute
-	chatVaultExportJobIdleTTL   = 15 * time.Minute
-	chatVaultExportJobMaxWindow = 6 * time.Hour
-	chatVaultExportSlotIdleTTL  = 2 * time.Minute
-	chatVaultExportDeleteBatch  = 100
-	chatVaultExportDeletePause  = 25 * time.Millisecond
-	chatVaultChallengeSize      = 32
-	chatVaultE2EEInfo           = "new-api-chat-record-e2ee-v1"
+	chatVaultChallengeTTL           = 2 * time.Minute
+	chatVaultSessionTTL             = 15 * time.Minute
+	chatVaultExportJobIdleTTL       = 15 * time.Minute
+	chatVaultExportJobMaxWindow     = 6 * time.Hour
+	chatVaultExportSlotIdleTTL      = 2 * time.Minute
+	chatVaultExportDeleteBatch      = 500
+	chatVaultExportMaxInFlightBatch = 8
+	chatVaultChallengeSize          = 32
+	chatVaultE2EEInfo               = "new-api-chat-record-e2ee-v1"
 )
 
 var (
@@ -59,21 +60,28 @@ var (
 	ErrChatExportJobInvalid       = errors.New("Chat records export session is invalid or expired")
 )
 
+type ChatVaultExportPendingBatch struct {
+	Seq int   `json:"seq"`
+	IDs []int `json:"ids"`
+}
+
 type ChatVaultExportJobState struct {
-	Fingerprint       string                 `json:"fingerprint"`
-	UserAuthVersion   int64                  `json:"auth_version"`
-	SessionVersion    int64                  `json:"session_version"`
-	Format            string                 `json:"format"`
-	DeleteAfterExport bool                   `json:"delete_after_export"`
-	IDs               []int                  `json:"ids,omitempty"`
-	Filter            model.ChatRecordFilter `json:"filter"`
-	SnapshotMaxID     int                    `json:"snapshot_max_id"`
-	TotalCount        int64                  `json:"total_count"`
-	LastCursorID      int                    `json:"last_cursor_id"`
-	PendingDeleteIDs  []int                  `json:"pending_delete_ids,omitempty"`
-	ExportedCount     int64                  `json:"exported_count"`
-	DeletedCount      int64                  `json:"deleted_count"`
-	StartedAt         int64                  `json:"started_at"`
+	Fingerprint       string                        `json:"fingerprint"`
+	UserAuthVersion   int64                         `json:"auth_version"`
+	SessionVersion    int64                         `json:"session_version"`
+	Format            string                        `json:"format"`
+	DeleteAfterExport bool                          `json:"delete_after_export"`
+	IDs               []int                         `json:"ids,omitempty"`
+	Filter            model.ChatRecordFilter        `json:"filter"`
+	SnapshotMaxID     int                           `json:"snapshot_max_id"`
+	TotalCount        int64                         `json:"total_count"`
+	LastCursorID      int                           `json:"last_cursor_id"`
+	NextBatchSeq      int                           `json:"next_batch_seq,omitempty"`
+	PendingDeleteIDs  []int                         `json:"pending_delete_ids,omitempty"`
+	PendingBatches    []ChatVaultExportPendingBatch `json:"pending_batches,omitempty"`
+	ExportedCount     int64                         `json:"exported_count"`
+	DeletedCount      int64                         `json:"deleted_count"`
+	StartedAt         int64                         `json:"started_at"`
 }
 
 var (
@@ -690,6 +698,7 @@ func CreateChatVaultExportJob(
 }
 
 type ChatVaultExportChunkResult struct {
+	BatchSeq      int
 	Records       []*model.ChatRecord
 	HasMore       bool
 	ExportedCount int64
@@ -698,20 +707,60 @@ type ChatVaultExportChunkResult struct {
 	Format        string
 }
 
+func claimAckedExportBatchIDs(state *ChatVaultExportJobState, ackDeleteLastBatch bool, ackBatchSeqs []int) []int {
+	if !state.DeleteAfterExport {
+		state.PendingBatches = nil
+		state.PendingDeleteIDs = nil
+		return nil
+	}
+	var claimed []int
+	if len(ackBatchSeqs) > 0 {
+		remaining := make([]ChatVaultExportPendingBatch, 0, len(state.PendingBatches))
+		for _, batch := range state.PendingBatches {
+			if slices.Contains(ackBatchSeqs, batch.Seq) {
+				claimed = append(claimed, batch.IDs...)
+			} else {
+				remaining = append(remaining, batch)
+			}
+		}
+		state.PendingBatches = remaining
+		if len(remaining) == 0 {
+			state.PendingDeleteIDs = nil
+		} else {
+			state.PendingDeleteIDs = remaining[len(remaining)-1].IDs
+		}
+		return claimed
+	}
+	if ackDeleteLastBatch {
+		if len(state.PendingBatches) > 0 {
+			for _, batch := range state.PendingBatches {
+				claimed = append(claimed, batch.IDs...)
+			}
+			state.PendingBatches = nil
+			state.PendingDeleteIDs = nil
+			return claimed
+		}
+		if len(state.PendingDeleteIDs) > 0 {
+			claimed = append([]int(nil), state.PendingDeleteIDs...)
+			state.PendingDeleteIDs = nil
+		}
+	}
+	return claimed
+}
+
 func AdvanceChatVaultExportJob(
 	ctx context.Context,
 	identity AuthIdentity,
 	vault *model.ChatRecordVault,
 	jobToken string,
 	ackDeleteLastBatch bool,
+	ackBatchSeqs []int,
 	maxRows int,
 	maxBytes int,
 ) (*ChatVaultExportChunkResult, error) {
 	if strings.TrimSpace(jobToken) == "" || vault == nil || !validateLiveAdminSessionForExport(identity) {
 		return nil, ErrChatExportJobInvalid
 	}
-	chatExportRunMu.Lock()
-	defer chatExportRunMu.Unlock()
 
 	match := model.AuthFlowMatch{
 		Purpose:   model.AuthFlowPurposeChatVaultExportJob,
@@ -722,9 +771,16 @@ func AdvanceChatVaultExportJob(
 
 	var state ChatVaultExportJobState
 	var pendingToDelete []int
+	var records []*model.ChatRecord
+	var hasMore bool
+	var batchSeq int
 
-	// Phase 1: Atomically claim any previously acked batch IDs to delete, without holding DB locks during paced delete.
-	_, err := model.UpdateAuthFlowWithAction(jobToken, match, func(tx *gorm.DB, flow *model.AuthFlow) (string, time.Time, error) {
+	// Critical section: claim acked batch IDs, fetch next primary-key cursor slice, and persist
+	// updated cursor/pending batches atomically, then immediately release the lock before
+	// executing row deletion or streaming large responses so concurrent prefetch chunks overlap.
+	chatExportRunMu.Lock()
+	var err error
+	_, err = model.UpdateAuthFlowWithAction(jobToken, match, func(tx *gorm.DB, flow *model.AuthFlow) (string, time.Time, error) {
 		if err := common.Unmarshal([]byte(flow.Payload), &state); err != nil {
 			return "", time.Time{}, ErrChatExportJobInvalid
 		}
@@ -733,10 +789,7 @@ func AdvanceChatVaultExportJob(
 			state.SessionVersion != identity.SessionVersion {
 			return "", time.Time{}, ErrChatExportJobInvalid
 		}
-		if ackDeleteLastBatch && state.DeleteAfterExport && len(state.PendingDeleteIDs) > 0 {
-			pendingToDelete = append([]int(nil), state.PendingDeleteIDs...)
-			state.PendingDeleteIDs = nil
-		}
+		pendingToDelete = claimAckedExportBatchIDs(&state, ackDeleteLastBatch, ackBatchSeqs)
 		encoded, err := common.Marshal(state)
 		if err != nil {
 			return "", time.Time{}, err
@@ -744,62 +797,107 @@ func AdvanceChatVaultExportJob(
 		return string(encoded), computeChatExportJobNextExpiry(state.StartedAt), nil
 	})
 	if err != nil {
+		chatExportRunMu.Unlock()
 		return nil, ErrChatExportJobInvalid
 	}
 	touchChatExportSlot(jobToken)
 
-	// Phase 2: Gently delete already-exported/acked IDs in small paced batches outside the auth_flows transaction.
-	var deletedNow int64
-	if len(pendingToDelete) > 0 {
-		deletedNow, err = model.DeleteChatRecordsByIDsPaced(ctx, pendingToDelete, chatVaultExportDeleteBatch, chatVaultExportDeletePause)
+	if state.DeleteAfterExport && len(state.PendingBatches) >= chatVaultExportMaxInFlightBatch {
+		chatExportRunMu.Unlock()
+		return nil, errors.New("too many unacknowledged export batches in flight")
+	}
+
+	if state.LastCursorID < state.SnapshotMaxID {
+		var nextCursor int
+		records, nextCursor, hasMore, err = model.FetchChatRecordsExportBatch(
+			state.Filter,
+			state.IDs,
+			state.LastCursorID,
+			state.SnapshotMaxID,
+			maxRows,
+			maxBytes,
+		)
 		if err != nil {
+			chatExportRunMu.Unlock()
 			return nil, err
 		}
-	}
 
-	// Phase 3: Fetch next batch using O(log N) primary-key cursor pagination with row & byte limits.
-	records, nextCursor, hasMore, err := model.FetchChatRecordsExportBatch(
-		state.Filter,
-		state.IDs,
-		state.LastCursorID,
-		state.SnapshotMaxID,
-		maxRows,
-		maxBytes,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	nextPending := make([]int, 0, len(records))
-	if state.DeleteAfterExport {
-		for _, rec := range records {
-			nextPending = append(nextPending, rec.Id)
+		nextPending := make([]int, 0, len(records))
+		if state.DeleteAfterExport {
+			for _, rec := range records {
+				nextPending = append(nextPending, rec.Id)
+			}
 		}
-	}
 
-	// Phase 4: Persist updated cursor, counters, and next pending-delete batch atomically.
-	_, err = model.UpdateAuthFlowWithAction(jobToken, match, func(tx *gorm.DB, flow *model.AuthFlow) (string, time.Time, error) {
-		var latest ChatVaultExportJobState
-		if err := common.Unmarshal([]byte(flow.Payload), &latest); err != nil {
-			return "", time.Time{}, ErrChatExportJobInvalid
-		}
-		latest.LastCursorID = nextCursor
-		latest.ExportedCount += int64(len(records))
-		latest.DeletedCount += deletedNow
-		latest.PendingDeleteIDs = nextPending
-		state = latest
-		encoded, err := common.Marshal(latest)
+		_, err = model.UpdateAuthFlowWithAction(jobToken, match, func(tx *gorm.DB, flow *model.AuthFlow) (string, time.Time, error) {
+			var latest ChatVaultExportJobState
+			if err := common.Unmarshal([]byte(flow.Payload), &latest); err != nil {
+				return "", time.Time{}, ErrChatExportJobInvalid
+			}
+			if len(records) > 0 {
+				latest.NextBatchSeq++
+				batchSeq = latest.NextBatchSeq
+			}
+			if !hasMore {
+				latest.LastCursorID = latest.SnapshotMaxID
+			} else {
+				latest.LastCursorID = nextCursor
+			}
+			latest.ExportedCount += int64(len(records))
+			if latest.DeleteAfterExport && len(nextPending) > 0 {
+				latest.PendingBatches = append(latest.PendingBatches, ChatVaultExportPendingBatch{
+					Seq: batchSeq,
+					IDs: nextPending,
+				})
+				latest.PendingDeleteIDs = nextPending
+			} else if len(records) == 0 && !hasMore && len(latest.PendingBatches) == 0 {
+				latest.PendingDeleteIDs = nil
+			}
+			state = latest
+			encoded, err := common.Marshal(latest)
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			return string(encoded), computeChatExportJobNextExpiry(latest.StartedAt), nil
+		})
 		if err != nil {
-			return "", time.Time{}, err
+			chatExportRunMu.Unlock()
+			return nil, ErrChatExportJobInvalid
 		}
-		return string(encoded), computeChatExportJobNextExpiry(latest.StartedAt), nil
-	})
-	if err != nil {
-		return nil, ErrChatExportJobInvalid
+		touchChatExportSlot(jobToken)
 	}
-	touchChatExportSlot(jobToken)
+	chatExportRunMu.Unlock()
+
+	// Delete claimed acked IDs outside chatExportRunMu so sibling prefetches are never blocked.
+	if len(pendingToDelete) > 0 {
+		deletedNow, delErr := model.DeleteChatRecordsByIDsPaced(ctx, pendingToDelete, chatVaultExportDeleteBatch, 0)
+		if delErr != nil {
+			return nil, delErr
+		}
+		if deletedNow > 0 {
+			chatExportRunMu.Lock()
+			_, updateErr := model.UpdateAuthFlowWithAction(jobToken, match, func(tx *gorm.DB, flow *model.AuthFlow) (string, time.Time, error) {
+				var latest ChatVaultExportJobState
+				if err := common.Unmarshal([]byte(flow.Payload), &latest); err != nil {
+					return "", time.Time{}, ErrChatExportJobInvalid
+				}
+				latest.DeletedCount += deletedNow
+				state.DeletedCount = latest.DeletedCount
+				encoded, err := common.Marshal(latest)
+				if err != nil {
+					return "", time.Time{}, err
+				}
+				return string(encoded), computeChatExportJobNextExpiry(latest.StartedAt), nil
+			})
+			chatExportRunMu.Unlock()
+			if updateErr != nil {
+				state.DeletedCount += deletedNow
+			}
+		}
+	}
 
 	return &ChatVaultExportChunkResult{
+		BatchSeq:      batchSeq,
 		Records:       records,
 		HasMore:       hasMore,
 		ExportedCount: state.ExportedCount,
@@ -815,6 +913,7 @@ func FinishChatVaultExportJob(
 	vault *model.ChatRecordVault,
 	jobToken string,
 	ackDeleteLastBatch bool,
+	ackBatchSeqs []int,
 ) (*ChatVaultExportJobState, error) {
 	if strings.TrimSpace(jobToken) == "" || vault == nil || !validateLiveAdminSessionForExport(identity) {
 		return nil, ErrChatExportJobInvalid
@@ -852,14 +951,16 @@ func FinishChatVaultExportJob(
 		return nil, ErrChatExportJobInvalid
 	}
 
-	if ackDeleteLastBatch && state.DeleteAfterExport && len(state.PendingDeleteIDs) > 0 {
-		deletedNow, delErr := model.DeleteChatRecordsByIDsPaced(ctx, state.PendingDeleteIDs, chatVaultExportDeleteBatch, chatVaultExportDeletePause)
+	toDelete := claimAckedExportBatchIDs(&state, ackDeleteLastBatch, ackBatchSeqs)
+	if len(toDelete) > 0 {
+		deletedNow, delErr := model.DeleteChatRecordsByIDsPaced(ctx, toDelete, chatVaultExportDeleteBatch, 0)
 		state.DeletedCount += deletedNow
 		if delErr != nil {
 			return &state, delErr
 		}
 	}
 	state.PendingDeleteIDs = nil
+	state.PendingBatches = nil
 	return &state, nil
 }
 

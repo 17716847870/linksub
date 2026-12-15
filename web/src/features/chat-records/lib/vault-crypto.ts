@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { triggerBlobDownload } from '../api'
 import type {
+  ChatExportBinaryItem,
   ChatRecordDecryptedItem,
   ChatRecordDecryptedPayload,
   ChatRecordExportFormat,
@@ -103,7 +104,23 @@ function getSubtleCrypto(): SubtleCrypto {
   return subtle
 }
 
+function asBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return bytes as Uint8Array<ArrayBuffer>
+  }
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return copy
+}
+
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer
+  }
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer
@@ -430,21 +447,156 @@ function pickRequestPreview(messages: ChatRecordMessage[]): string {
   return last ? summarizePreview(last.content) : ''
 }
 
+const VAULT_E2EE_INFO_BYTES = textEncoder.encode(VAULT_E2EE_INFO)
+
+type ChatRecordDecryptedBase = Omit<
+  ChatRecordDecryptedItem,
+  | 'messages'
+  | 'response_content'
+  | 'reasoning_content'
+  | 'request_preview'
+  | 'response_preview'
+  | 'message_count'
+  | 'has_reasoning'
+  | 'decryption_error'
+>
+
+async function decryptRawEnvelopeToRecord(
+  encryptPrivateKey: CryptoKey,
+  base: ChatRecordDecryptedBase,
+  encZ: number | undefined,
+  epkBytes: Uint8Array,
+  saltBytes: Uint8Array,
+  ivBytes: Uint8Array,
+  ctBytes: Uint8Array
+): Promise<ChatRecordDecryptedItem> {
+  const subtle = getSubtleCrypto()
+  const ephemeralPub = await subtle.importKey(
+    'raw',
+    asBufferSource(epkBytes),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  )
+  const sharedSecret = await subtle.deriveBits(
+    { name: 'ECDH', public: ephemeralPub },
+    encryptPrivateKey,
+    256
+  )
+  const hkdfKey = await subtle.importKey('raw', sharedSecret, 'HKDF', false, [
+    'deriveKey',
+  ])
+  const aesKey = await subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: asBufferSource(saltBytes),
+      info: asBufferSource(VAULT_E2EE_INFO_BYTES),
+    },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt']
+  )
+
+  const aadText = `v1|uid=${base.user_id}|model=${base.model_name}|req=${base.request_id}|ts=${base.created_at}|fp=${base.key_fingerprint}`
+  const plainBuffer = await subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: asBufferSource(ivBytes),
+      additionalData: asBufferSource(textEncoder.encode(aadText)),
+    },
+    aesKey,
+    asBufferSource(ctBytes)
+  )
+
+  const plainBytes =
+    encZ === 1
+      ? await gunzipBytes(new Uint8Array(plainBuffer))
+      : new Uint8Array(plainBuffer)
+  const payload = JSON.parse(
+    textDecoder.decode(plainBytes)
+  ) as Partial<ChatRecordDecryptedPayload>
+  const messages = Array.isArray(payload.messages) ? payload.messages : []
+  const responseContent = payload.response_content ?? ''
+  const reasoningContent = payload.reasoning_content ?? ''
+
+  return {
+    ...base,
+    messages,
+    response_content: responseContent,
+    reasoning_content: reasoningContent,
+    request_preview: payload.request_preview ?? pickRequestPreview(messages),
+    response_preview:
+      payload.response_preview ?? summarizePreview(responseContent),
+    message_count: payload.message_count ?? messages.length,
+    has_reasoning: payload.has_reasoning ?? reasoningContent.trim() !== '',
+  }
+}
+
+export async function decryptChatRecordBinaryItem(
+  encryptPrivateKey: CryptoKey,
+  binaryItem: ChatExportBinaryItem
+): Promise<ChatRecordDecryptedItem> {
+  const { meta, epk, salt, iv, ct } = binaryItem
+  if (epk && salt && iv && ct && meta.enc_v === 1) {
+    const base: ChatRecordDecryptedBase = {
+      id: meta.id,
+      user_id: meta.user_id,
+      username: meta.username,
+      token_id: meta.token_id,
+      token_name: meta.token_name,
+      channel_id: meta.channel_id,
+      model_name: meta.model_name,
+      source: meta.source,
+      format: meta.format,
+      request_path: meta.request_path,
+      request_id: meta.request_id,
+      is_stream: meta.is_stream,
+      status_code: meta.status_code,
+      prompt_tokens: meta.prompt_tokens,
+      completion_tokens: meta.completion_tokens,
+      key_fingerprint: meta.key_fingerprint,
+      truncated: meta.truncated,
+      created_at: meta.created_at,
+    }
+    try {
+      return await decryptRawEnvelopeToRecord(
+        encryptPrivateKey,
+        base,
+        meta.enc_z,
+        epk,
+        salt,
+        iv,
+        ct
+      )
+    } catch (error) {
+      return {
+        ...base,
+        messages: [],
+        response_content: '',
+        reasoning_content: '',
+        request_preview: '',
+        response_preview: '',
+        message_count: 0,
+        has_reasoning: false,
+        decryption_error:
+          error instanceof Error ? error.message : 'Decryption failed',
+      }
+    }
+  }
+
+  return decryptChatRecordWireItem(encryptPrivateKey, {
+    ...meta,
+    encrypted_payload: meta.encrypted_payload ?? '',
+  })
+}
+
 export async function decryptChatRecordWireItem(
   encryptPrivateKey: CryptoKey,
   item: ChatRecordWireItem
 ): Promise<ChatRecordDecryptedItem> {
-  const base: Omit<
-    ChatRecordDecryptedItem,
-    | 'messages'
-    | 'response_content'
-    | 'reasoning_content'
-    | 'request_preview'
-    | 'response_preview'
-    | 'message_count'
-    | 'has_reasoning'
-    | 'decryption_error'
-  > = {
+  const base: ChatRecordDecryptedBase = {
     id: item.id,
     user_id: item.user_id,
     username: item.username,
@@ -483,7 +635,6 @@ export async function decryptChatRecordWireItem(
   }
 
   try {
-    const subtle = getSubtleCrypto()
     const env = JSON.parse(item.encrypted_payload) as Partial<EncryptedEnvelope>
     if (
       env.v !== 1 ||
@@ -495,72 +646,15 @@ export async function decryptChatRecordWireItem(
       throw new Error('Unsupported encrypted payload format')
     }
 
-    const epkBytes = base64UrlToBytes(env.epk)
-    const saltBytes = base64UrlToBytes(env.salt)
-    const ivBytes = base64UrlToBytes(env.iv)
-    const ctBytes = base64UrlToBytes(env.ct)
-
-    const ephemeralPub = await subtle.importKey(
-      'raw',
-      toArrayBuffer(epkBytes),
-      { name: 'ECDH', namedCurve: 'P-256' },
-      false,
-      []
-    )
-    const sharedSecret = await subtle.deriveBits(
-      { name: 'ECDH', public: ephemeralPub },
+    return await decryptRawEnvelopeToRecord(
       encryptPrivateKey,
-      256
+      base,
+      env.z,
+      base64UrlToBytes(env.epk),
+      base64UrlToBytes(env.salt),
+      base64UrlToBytes(env.iv),
+      base64UrlToBytes(env.ct)
     )
-    const hkdfKey = await subtle.importKey('raw', sharedSecret, 'HKDF', false, [
-      'deriveKey',
-    ])
-    const aesKey = await subtle.deriveKey(
-      {
-        name: 'HKDF',
-        hash: 'SHA-256',
-        salt: toArrayBuffer(saltBytes),
-        info: toArrayBuffer(textEncoder.encode(VAULT_E2EE_INFO)),
-      },
-      hkdfKey,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['decrypt']
-    )
-
-    const aadText = `v1|uid=${item.user_id}|model=${item.model_name}|req=${item.request_id}|ts=${item.created_at}|fp=${item.key_fingerprint}`
-    const plainBuffer = await subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: toArrayBuffer(ivBytes),
-        additionalData: toArrayBuffer(textEncoder.encode(aadText)),
-      },
-      aesKey,
-      toArrayBuffer(ctBytes)
-    )
-
-    const plainBytes =
-      env.z === 1
-        ? await gunzipBytes(new Uint8Array(plainBuffer))
-        : new Uint8Array(plainBuffer)
-    const payload = JSON.parse(
-      textDecoder.decode(plainBytes)
-    ) as Partial<ChatRecordDecryptedPayload>
-    const messages = Array.isArray(payload.messages) ? payload.messages : []
-    const responseContent = payload.response_content ?? ''
-    const reasoningContent = payload.reasoning_content ?? ''
-
-    return {
-      ...base,
-      messages,
-      response_content: responseContent,
-      reasoning_content: reasoningContent,
-      request_preview: payload.request_preview ?? pickRequestPreview(messages),
-      response_preview:
-        payload.response_preview ?? summarizePreview(responseContent),
-      message_count: payload.message_count ?? messages.length,
-      has_reasoning: payload.has_reasoning ?? reasoningContent.trim() !== '',
-    }
   } catch (error) {
     return {
       ...base,

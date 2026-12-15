@@ -50,12 +50,12 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import {
   cancelChatRecordsExport,
   createChatVaultChallenge,
-  fetchChatRecordsExportChunk,
+  fetchChatRecordsExportChunkBinary,
   finishChatRecordsExport,
   startChatRecordsExport,
 } from '../api'
 import {
-  decryptChatRecordWireItem,
+  decryptChatRecordBinaryItem,
   formatShortFingerprint,
   parseLocalVaultKeyFile,
   signVaultChallenge,
@@ -68,7 +68,11 @@ import {
   openDirectDiskZipSink,
   supportsDirectDiskStreamExport,
 } from '../lib/zip-stream'
-import type { ChatRecordExportFormat, ChatVaultExportContext } from '../types'
+import type {
+  ChatExportDecodedChunk,
+  ChatRecordExportFormat,
+  ChatVaultExportContext,
+} from '../types'
 
 interface ExportChatRecordsDialogProps {
   open: boolean
@@ -89,8 +93,13 @@ interface ExportProgressState {
   total: number
   deleted: number
   compressedBytes: number
+  recordsPerSec: number
   stopping: boolean
 }
+
+const EXPORT_PREFETCH_CONCURRENCY = 3
+const EXPORT_MAX_BUFFERED_CHUNKS = 4
+const EXPORT_BATCH_SIZE = 1000
 
 const FORMAT_LABELS: Record<ChatRecordExportFormat, string> = {
   markdown: 'Markdown (.md) — Easy to read',
@@ -130,6 +139,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const cancelRequestedRef = useRef(false)
+  const wakeConsumerRef = useRef<(() => void) | null>(null)
 
   const [format, setFormat] = useState<ChatRecordExportFormat>('markdown')
   const [deleteAfterExport, setDeleteAfterExport] = useState(true)
@@ -193,6 +203,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
   const handleStopExport = () => {
     cancelRequestedRef.current = true
     setProgress((prev) => (prev ? { ...prev, stopping: true } : prev))
+    wakeConsumerRef.current?.()
   }
 
   const handleConfirm = async () => {
@@ -281,61 +292,150 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
 
       activeJobToken = startRes.data.job_token
       const totalToExport = startRes.data.total_count
+      const exportStartedAt = performance.now()
       setProgress({
         exported: 0,
         total: totalToExport,
         deleted: 0,
         compressedBytes: 0,
+        recordsPerSec: 0,
         stopping: false,
       })
 
-      let hasMore = true
-      let hasUnackedBatch = false
+      // Pipelined binary prefetch: keep up to 3 chunks downloading in parallel over the
+      // network while the browser decrypts and compresses previously arrived chunks in
+      // strict batch_seq order. Server deletion is only acknowledged AFTER local write.
+      const readyToAckSeqs: number[] = []
+      const bufferedChunks = new Map<number, ChatExportDecodedChunk>()
+      const inFlight = new Set<Promise<void>>()
+      let nextExpectedSeq = 1
+      let serverExhausted = false
+      let seenMultiChunk = totalToExport > 20
       let cancelled = false
+      let fetchError: unknown = null
+      let writtenTotal = 0
+      let serverTotalCount = totalToExport
 
-      while (hasMore) {
+      let notifyConsumer: (() => void) | null = null
+      const wakeConsumer = () => {
+        if (notifyConsumer) {
+          const resolve = notifyConsumer
+          notifyConsumer = null
+          resolve()
+        }
+      }
+      wakeConsumerRef.current = wakeConsumer
+      const waitForChunkEvent = () =>
+        new Promise<void>((resolve) => {
+          notifyConsumer = resolve
+        })
+
+      const launchPrefetches = () => {
+        const concurrency = seenMultiChunk ? EXPORT_PREFETCH_CONCURRENCY : 1
+        while (
+          !serverExhausted &&
+          !cancelRequestedRef.current &&
+          fetchError === null &&
+          inFlight.size < concurrency &&
+          inFlight.size + bufferedChunks.size < EXPORT_MAX_BUFFERED_CHUNKS
+        ) {
+          const ackSeqs = readyToAckSeqs.splice(0, readyToAckSeqs.length)
+          const requestPromise = fetchChatRecordsExportChunkBinary({
+            job_token: activeJobToken,
+            ack_delete_last_batch: false,
+            ack_batch_seqs: ackSeqs.length > 0 ? ackSeqs : undefined,
+            batch_size: EXPORT_BATCH_SIZE,
+          })
+            .then((chunk) => {
+              deletedTotal = Math.max(deletedTotal, chunk.deleted_count)
+              if (chunk.total_count > 0) {
+                serverTotalCount = chunk.total_count
+              }
+              if (chunk.has_more) {
+                seenMultiChunk = true
+              } else {
+                serverExhausted = true
+              }
+              if (chunk.batch_seq > 0 && chunk.items.length > 0) {
+                bufferedChunks.set(chunk.batch_seq, chunk)
+              }
+            })
+            .catch((err) => {
+              if (fetchError === null) {
+                fetchError = err
+              }
+            })
+            .finally(() => {
+              inFlight.delete(requestPromise)
+              launchPrefetches()
+              wakeConsumer()
+            })
+          inFlight.add(requestPromise)
+        }
+      }
+
+      launchPrefetches()
+
+      for (;;) {
         if (cancelRequestedRef.current) {
           cancelled = true
           break
         }
+        if (fetchError !== null) {
+          break
+        }
 
-        const chunkRes = requireServerSuccess(
-          await fetchChatRecordsExportChunk({
-            job_token: activeJobToken,
-            ack_delete_last_batch: hasUnackedBatch,
-            batch_size: 500,
-          })
-        )
+        const nextChunk = bufferedChunks.get(nextExpectedSeq)
+        if (nextChunk) {
+          bufferedChunks.delete(nextExpectedSeq)
+          const currentSeq = nextExpectedSeq
+          nextExpectedSeq++
+          // Immediately refill the download pipeline before spending CPU on decrypt/ZIP.
+          launchPrefetches()
 
-        deletedTotal = chunkRes.data.deleted_count
-        const wireItems = chunkRes.data.items
-        if (wireItems.length > 0) {
           const decryptedItems = await Promise.all(
-            wireItems.map((wire) =>
-              decryptChatRecordWireItem(verifiedKey.encryptPrivateKey, wire)
+            nextChunk.items.map((item) =>
+              decryptChatRecordBinaryItem(verifiedKey.encryptPrivateKey, item)
             )
           )
           await exporter.appendRecords(decryptedItems)
-          hasUnackedBatch = true
-        } else {
-          hasUnackedBatch = false
-        }
+          writtenTotal += decryptedItems.length
+          if (deleteAfterExport) {
+            readyToAckSeqs.push(currentSeq)
+          }
 
-        hasMore = chunkRes.data.has_more
-        setProgress({
-          exported: chunkRes.data.exported_count,
-          total: chunkRes.data.total_count,
-          deleted: chunkRes.data.deleted_count,
-          compressedBytes: exporter.writtenCompressedBytes,
-          stopping: cancelRequestedRef.current,
-        })
-
-        // Yield briefly to keep UI responsive and avoid starving server/browser event loops.
-        if (hasMore && !cancelRequestedRef.current) {
-          await new Promise<void>((resolve) => {
-            window.setTimeout(resolve, 10)
+          const elapsedSec = Math.max(
+            0.05,
+            (performance.now() - exportStartedAt) / 1000
+          )
+          setProgress({
+            exported: writtenTotal,
+            total: serverTotalCount,
+            deleted: deletedTotal,
+            compressedBytes: exporter.writtenCompressedBytes,
+            recordsPerSec: Math.round(writtenTotal / elapsedSec),
+            stopping: cancelRequestedRef.current,
           })
+
+          launchPrefetches()
+          continue
         }
+
+        if (inFlight.size === 0 && !bufferedChunks.has(nextExpectedSeq)) {
+          break
+        }
+
+        await waitForChunkEvent()
+      }
+
+      wakeConsumerRef.current = null
+
+      if (inFlight.size > 0) {
+        await Promise.allSettled(inFlight)
+      }
+
+      if (fetchError !== null && !cancelled) {
+        throw fetchError
       }
 
       if (cancelled) {
@@ -357,12 +457,14 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
         return
       }
 
-      // Flush and close the ZIP archive to disk BEFORE acknowledging deletion of the final batch.
+      // Flush and close the ZIP archive to disk BEFORE acknowledging deletion of remaining batches.
       const archiveStats = await exporter.finish()
+      const finalAckSeqs = readyToAckSeqs.splice(0, readyToAckSeqs.length)
       const finishRes = requireServerSuccess(
         await finishChatRecordsExport({
           job_token: activeJobToken,
-          ack_delete_last_batch: hasUnackedBatch,
+          ack_delete_last_batch: deleteAfterExport && finalAckSeqs.length > 0,
+          ack_batch_seqs: finalAckSeqs.length > 0 ? finalAckSeqs : undefined,
         })
       )
       activeJobToken = ''
@@ -410,6 +512,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       }
       handleServerError(error, t('Failed to export chat records'))
     } finally {
+      wakeConsumerRef.current = null
       setIsExporting(false)
       setProgress(null)
       cancelRequestedRef.current = false
@@ -623,7 +726,11 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
                 )}
               </span>
               <span className='text-muted-foreground tabular-nums'>
-                {formatArchiveBytes(progress.compressedBytes)}
+                {progress.recordsPerSec > 0
+                  ? `${t('{{rate}} records/s', {
+                      rate: formatNumber(progress.recordsPerSec, locale),
+                    })} · ${formatArchiveBytes(progress.compressedBytes)}`
+                  : formatArchiveBytes(progress.compressedBytes)}
               </span>
             </div>
             <div

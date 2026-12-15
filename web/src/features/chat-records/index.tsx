@@ -163,6 +163,7 @@ export function ChatRecords() {
   const [deleteTargetIds, setDeleteTargetIds] = useState<number[] | null>(null)
   const [deleteFilteredOpen, setDeleteFilteredOpen] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
+  const [deleteProgressCount, setDeleteProgressCount] = useState(0)
 
   const vaultStatusQuery = useQuery({
     queryKey: chatRecordsQueryKeys.vaultStatus(),
@@ -379,17 +380,34 @@ export function ChatRecords() {
 
   const handleConfirmDeleteFiltered = async () => {
     setIsDeleting(true)
+    setDeleteProgressCount(0)
     try {
-      const res = await deleteChatRecords({
-        ...filterPayload,
-        delete_all: !hasActiveFilters,
-      })
-      if (!res.success) {
-        throw createServerError(res, t('Failed to delete chat records'))
+      let totalDeleted = 0
+      if (!hasActiveFilters) {
+        const res = await deleteChatRecords({ delete_all: true })
+        if (!res.success) {
+          throw createServerError(res, t('Failed to delete chat records'))
+        }
+        totalDeleted = res.data?.deleted ?? 0
+      } else {
+        let hasMore = true
+        while (hasMore) {
+          const res = await deleteChatRecords({
+            ...filterPayload,
+            batch_limit: 5000,
+          })
+          if (!res.success) {
+            throw createServerError(res, t('Failed to delete chat records'))
+          }
+          const batchDeleted = res.data?.deleted ?? 0
+          totalDeleted += batchDeleted
+          setDeleteProgressCount(totalDeleted)
+          hasMore = Boolean(res.data?.has_more) && batchDeleted > 0
+        }
       }
       toast.success(
         t('Deleted {{count}} chat record(s) from the server.', {
-          count: res.data?.deleted ?? 0,
+          count: totalDeleted,
         })
       )
       setDetailRecordId(null)
@@ -403,6 +421,7 @@ export function ChatRecords() {
       handleServerError(error, t('Failed to delete chat records'))
     } finally {
       setIsDeleting(false)
+      setDeleteProgressCount(0)
     }
   }
 
@@ -1113,10 +1132,20 @@ export function ChatRecords() {
             ? t('Delete Filtered Chat Records')
             : t('Clear All Chat Records')
         }
-        desc={t(
-          'Permanently delete {{count}} matching chat record(s) from the server? Usage logs are not affected.',
-          { count: totalCount }
-        )}
+        desc={
+          isDeleting && deleteProgressCount > 0
+            ? t(
+                'Deleting matching chat records... ({{deleted}} / {{total}} removed)',
+                {
+                  deleted: formatNumber(deleteProgressCount, locale),
+                  total: formatNumber(totalCount, locale),
+                }
+              )
+            : t(
+                'Permanently delete {{count}} matching chat record(s) from the server? Usage logs are not affected.',
+                { count: formatNumber(totalCount, locale) }
+              )
+        }
         confirmText={t('Delete')}
         destructive
         isLoading={isDeleting}

@@ -40,8 +40,17 @@ const CRC32_TABLE = (() => {
 
 export function computeCrc32(bytes: Uint8Array): number {
   let crc = 0xffffffff
-  for (const byte of bytes) {
-    crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  const len = bytes.byteLength
+  let i = 0
+  const unrolledEnd = len - 3
+  for (; i < unrolledEnd; i += 4) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)
+    crc = CRC32_TABLE[(crc ^ bytes[i + 1]) & 0xff] ^ (crc >>> 8)
+    crc = CRC32_TABLE[(crc ^ bytes[i + 2]) & 0xff] ^ (crc >>> 8)
+    crc = CRC32_TABLE[(crc ^ bytes[i + 3]) & 0xff] ^ (crc >>> 8)
+  }
+  for (; i < len; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)
   }
   return (crc ^ 0xffffffff) >>> 0
 }
@@ -98,6 +107,13 @@ function toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
 }
 
 function toSafeArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer
+  }
   const copy = new Uint8Array(bytes.byteLength)
   copy.set(bytes)
   return copy.buffer
@@ -149,8 +165,10 @@ export class StreamingZipWriter {
     }
     const rawBytes =
       typeof content === 'string' ? textEncoder.encode(content) : content
+    // Overlap native background deflate-raw stream with synchronous JS CRC32 computation.
+    const deflatePromise = deflateRaw(rawBytes)
     const crc = computeCrc32(rawBytes)
-    const deflated = await deflateRaw(rawBytes)
+    const deflated = await deflatePromise
     const payload = deflated ?? rawBytes
     const method = deflated ? 8 : 0
 

@@ -244,12 +244,62 @@ export interface ChatRecordsExportChunkResponse {
   message: string
   data: {
     format: ChatRecordExportFormat
+    batch_seq?: number
     items: ChatRecordWireItem[]
     has_more: boolean
     exported_count: number
     deleted_count: number
     total_count: number
   }
+}
+
+export interface ChatExportBinaryRecordMeta {
+  id: number
+  user_id: number
+  username: string
+  token_id: number
+  token_name: string
+  channel_id: number
+  model_name: string
+  source: string
+  format: string
+  request_path: string
+  request_id: string
+  is_stream: boolean
+  status_code: number
+  prompt_tokens: number
+  completion_tokens: number
+  key_fingerprint: string
+  truncated: boolean
+  created_at: number
+  enc_v?: number
+  enc_z?: number
+  epk_len?: number
+  salt_len?: number
+  iv_len?: number
+  ct_len?: number
+  encrypted_payload?: string
+  messages?: ChatRecordMessage[]
+  response_content?: string
+  reasoning_content?: string
+}
+
+export interface ChatExportBinaryItem {
+  meta: ChatExportBinaryRecordMeta
+  epk?: Uint8Array
+  salt?: Uint8Array
+  iv?: Uint8Array
+  ct?: Uint8Array
+}
+
+export interface ChatExportDecodedChunk {
+  format: ChatRecordExportFormat
+  batch_seq: number
+  items: ChatExportBinaryItem[]
+  has_more: boolean
+  exported_count: number
+  deleted_count: number
+  total_count: number
 }
 
 export interface FinishChatRecordsExportResponse {
@@ -273,4 +323,5 @@ export interface DeleteChatRecordsPayload {
   start_timestamp?: number
   end_timestamp?: number
   delete_all?: boolean
+  batch_limit?: number
 }

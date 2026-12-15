@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"slices"
@@ -100,12 +102,15 @@ type ExportChatRecordsRequest struct {
 type ChatRecordsExportChunkRequest struct {
 	JobToken           string `json:"job_token"`
 	AckDeleteLastBatch bool   `json:"ack_delete_last_batch"`
+	AckBatchSeqs       []int  `json:"ack_batch_seqs"`
 	BatchSize          int    `json:"batch_size"`
+	Binary             bool   `json:"binary"`
 }
 
 type ChatRecordsExportFinishRequest struct {
 	JobToken           string `json:"job_token"`
 	AckDeleteLastBatch bool   `json:"ack_delete_last_batch"`
+	AckBatchSeqs       []int  `json:"ack_batch_seqs"`
 }
 
 type DeleteChatRecordsRequest struct {
@@ -119,6 +124,162 @@ type DeleteChatRecordsRequest struct {
 	StartTimestamp int64  `json:"start_timestamp"`
 	EndTimestamp   int64  `json:"end_timestamp"`
 	DeleteAll      bool   `json:"delete_all"`
+	BatchLimit     int    `json:"batch_limit"`
+}
+
+const (
+	chatExportBinaryMagic          = "NCRB"
+	chatExportBinaryVersion        = 1
+	chatExportChunkMaxRows         = 1000
+	chatExportChunkMaxRawTextBytes = 16 * 1024 * 1024
+)
+
+type chatExportBinaryRecordMeta struct {
+	Id               int                         `json:"id"`
+	UserId           int                         `json:"user_id"`
+	Username         string                      `json:"username"`
+	TokenId          int                         `json:"token_id"`
+	TokenName        string                      `json:"token_name"`
+	ChannelId        int                         `json:"channel_id"`
+	ModelName        string                      `json:"model_name"`
+	Source           string                      `json:"source"`
+	Format           string                      `json:"format"`
+	RequestPath      string                      `json:"request_path"`
+	RequestId        string                      `json:"request_id"`
+	IsStream         bool                        `json:"is_stream"`
+	StatusCode       int                         `json:"status_code"`
+	PromptTokens     int                         `json:"prompt_tokens"`
+	CompletionTokens int                         `json:"completion_tokens"`
+	KeyFingerprint   string                      `json:"key_fingerprint"`
+	Truncated        bool                        `json:"truncated"`
+	CreatedAt        int64                       `json:"created_at"`
+	EncV             int                         `json:"enc_v,omitempty"`
+	EncZ             int                         `json:"enc_z,omitempty"`
+	EpkLen           int                         `json:"epk_len,omitempty"`
+	SaltLen          int                         `json:"salt_len,omitempty"`
+	IvLen            int                         `json:"iv_len,omitempty"`
+	CtLen            int                         `json:"ct_len,omitempty"`
+	EncryptedPayload string                      `json:"encrypted_payload,omitempty"`
+	Messages         []service.ChatRecordMessage `json:"messages,omitempty"`
+	ResponseContent  string                      `json:"response_content,omitempty"`
+	ReasoningContent string                      `json:"reasoning_content,omitempty"`
+}
+
+type chatExportBinaryChunkHeader struct {
+	Format        string                       `json:"format"`
+	BatchSeq      int                          `json:"batch_seq"`
+	HasMore       bool                         `json:"has_more"`
+	ExportedCount int64                        `json:"exported_count"`
+	DeletedCount  int64                        `json:"deleted_count"`
+	TotalCount    int64                        `json:"total_count"`
+	Items         []chatExportBinaryRecordMeta `json:"items"`
+}
+
+func decodeBase64URLCompat(value string) ([]byte, error) {
+	cleaned := strings.TrimRight(strings.TrimSpace(value), "=")
+	return base64.RawURLEncoding.DecodeString(cleaned)
+}
+
+func writeChatExportBinaryChunk(c *gin.Context, result *service.ChatVaultExportChunkResult) error {
+	estRawBytes := 0
+	for _, rec := range result.Records {
+		if len(rec.EncryptedPayload) > 0 {
+			estRawBytes += (len(rec.EncryptedPayload) * 3) / 4
+		}
+	}
+	rawBuf := make([]byte, 0, estRawBytes)
+	items := make([]chatExportBinaryRecordMeta, 0, len(result.Records))
+
+	for _, rec := range result.Records {
+		meta := chatExportBinaryRecordMeta{
+			Id:               rec.Id,
+			UserId:           rec.UserId,
+			Username:         rec.Username,
+			TokenId:          rec.TokenId,
+			TokenName:        rec.TokenName,
+			ChannelId:        rec.ChannelId,
+			ModelName:        rec.ModelName,
+			Source:           rec.Source,
+			Format:           rec.Format,
+			RequestPath:      rec.RequestPath,
+			RequestId:        rec.RequestId,
+			IsStream:         rec.IsStream,
+			StatusCode:       rec.StatusCode,
+			PromptTokens:     rec.PromptTokens,
+			CompletionTokens: rec.CompletionTokens,
+			KeyFingerprint:   rec.KeyFingerprint,
+			Truncated:        rec.Truncated,
+			CreatedAt:        rec.CreatedAt,
+		}
+		packedBinary := false
+		if len(rec.EncryptedPayload) > 0 {
+			var env service.ChatRecordEncryptedEnvelope
+			if err := common.Unmarshal([]byte(rec.EncryptedPayload), &env); err == nil &&
+				env.Version == 1 && env.EPK != "" && env.Salt != "" && env.IV != "" && env.CT != "" {
+				epk, epkErr := decodeBase64URLCompat(env.EPK)
+				salt, saltErr := decodeBase64URLCompat(env.Salt)
+				iv, ivErr := decodeBase64URLCompat(env.IV)
+				ct, ctErr := decodeBase64URLCompat(env.CT)
+				if epkErr == nil && saltErr == nil && ivErr == nil && ctErr == nil {
+					meta.EncV = env.Version
+					meta.EncZ = env.Z
+					meta.EpkLen = len(epk)
+					meta.SaltLen = len(salt)
+					meta.IvLen = len(iv)
+					meta.CtLen = len(ct)
+					rawBuf = append(rawBuf, epk...)
+					rawBuf = append(rawBuf, salt...)
+					rawBuf = append(rawBuf, iv...)
+					rawBuf = append(rawBuf, ct...)
+					packedBinary = true
+				}
+			}
+		}
+		if !packedBinary {
+			wire := buildChatRecordWireItem(rec)
+			meta.EncryptedPayload = wire.EncryptedPayload
+			meta.Messages = wire.Messages
+			meta.ResponseContent = wire.ResponseContent
+			meta.ReasoningContent = wire.ReasoningContent
+		}
+		items = append(items, meta)
+	}
+
+	header := chatExportBinaryChunkHeader{
+		Format:        result.Format,
+		BatchSeq:      result.BatchSeq,
+		HasMore:       result.HasMore,
+		ExportedCount: result.ExportedCount,
+		DeletedCount:  result.DeletedCount,
+		TotalCount:    result.TotalCount,
+		Items:         items,
+	}
+	metaJSON, err := common.Marshal(header)
+	if err != nil {
+		return err
+	}
+
+	var prefix [9]byte
+	copy(prefix[0:4], chatExportBinaryMagic)
+	prefix[4] = chatExportBinaryVersion
+	binary.BigEndian.PutUint32(prefix[5:9], uint32(len(metaJSON)))
+
+	c.Header("Content-Type", "application/octet-stream")
+	c.Header("X-Chat-Export-Format", "ncrb-v1")
+	c.Header("Content-Length", strconv.Itoa(len(prefix)+len(metaJSON)+len(rawBuf)))
+	c.Status(http.StatusOK)
+	if _, err := c.Writer.Write(prefix[:]); err != nil {
+		return err
+	}
+	if _, err := c.Writer.Write(metaJSON); err != nil {
+		return err
+	}
+	if len(rawBuf) > 0 {
+		if _, err := c.Writer.Write(rawBuf); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func normalizeChatVaultExportContext(ctx ChatVaultExportContext) (ChatVaultExportContext, error) {
@@ -952,8 +1113,8 @@ func FetchChatRecordsExportChunk(c *gin.Context) {
 		return
 	}
 	batchSize := req.BatchSize
-	if batchSize <= 0 || batchSize > 500 {
-		batchSize = 500
+	if batchSize <= 0 || batchSize > chatExportChunkMaxRows {
+		batchSize = chatExportChunkMaxRows
 	}
 
 	result, err := service.AdvanceChatVaultExportJob(
@@ -962,8 +1123,9 @@ func FetchChatRecordsExportChunk(c *gin.Context) {
 		vault,
 		req.JobToken,
 		req.AckDeleteLastBatch,
+		req.AckBatchSeqs,
 		batchSize,
-		4*1024*1024,
+		chatExportChunkMaxRawTextBytes,
 	)
 	if err != nil {
 		if errors.Is(err, service.ErrChatExportJobInvalid) {
@@ -977,6 +1139,13 @@ func FetchChatRecordsExportChunk(c *gin.Context) {
 		return
 	}
 
+	if req.Binary || strings.Contains(c.GetHeader("Accept"), "application/octet-stream") {
+		if writeErr := writeChatExportBinaryChunk(c, result); writeErr != nil {
+			common.SysError("failed to stream binary chat export chunk: " + writeErr.Error())
+		}
+		return
+	}
+
 	items := make([]ChatRecordWireItem, 0, len(result.Records))
 	for _, rec := range result.Records {
 		items = append(items, buildChatRecordWireItem(rec))
@@ -987,6 +1156,7 @@ func FetchChatRecordsExportChunk(c *gin.Context) {
 		"message": "",
 		"data": gin.H{
 			"format":         result.Format,
+			"batch_seq":      result.BatchSeq,
 			"items":          items,
 			"has_more":       result.HasMore,
 			"exported_count": result.ExportedCount,
@@ -1022,6 +1192,7 @@ func FinishChatRecordsExport(c *gin.Context) {
 		vault,
 		req.JobToken,
 		req.AckDeleteLastBatch,
+		req.AckBatchSeqs,
 	)
 	if err != nil {
 		if errors.Is(err, service.ErrChatExportJobInvalid) {
@@ -1104,6 +1275,8 @@ func DeleteChatRecords(c *gin.Context) {
 	}
 
 	var deleted int64
+	var hasMore bool
+	var truncated bool
 	var err error
 	if len(req.IDs) > 0 {
 		deleted, err = model.DeleteChatRecordsByIDs(req.IDs)
@@ -1130,7 +1303,15 @@ func DeleteChatRecords(c *gin.Context) {
 			common.ApiErrorT(c, "Please select records, specify filters, or confirm deleting all chat records")
 			return
 		}
-		deleted, err = model.DeleteChatRecordsByFilter(filter)
+		if !hasFilter && req.DeleteAll {
+			deleted, truncated, err = model.ClearAllChatRecords(c.Request.Context())
+		} else {
+			batchLimit := req.BatchLimit
+			if batchLimit < 0 {
+				batchLimit = 0
+			}
+			deleted, hasMore, err = model.DeleteChatRecordsByFilterBatch(c.Request.Context(), filter, batchLimit)
+		}
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -1138,14 +1319,18 @@ func DeleteChatRecords(c *gin.Context) {
 	}
 
 	recordManageAudit(c, "chat_record.delete", map[string]any{
-		"deleted": deleted,
+		"deleted":   deleted,
+		"truncated": truncated,
+		"has_more":  hasMore,
 	})
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"deleted": deleted,
+			"deleted":   deleted,
+			"has_more":  hasMore,
+			"truncated": truncated,
 		},
 	})
 }
