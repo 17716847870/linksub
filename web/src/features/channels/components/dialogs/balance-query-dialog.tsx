@@ -47,6 +47,7 @@ import { CHANNEL_STATUS } from '../../constants'
 import {
   channelsQueryKeys,
   computeChannelProfit,
+  computeTagAggregateBalance,
   formatSignedCurrencyFromUSD,
   getProfitToneClass,
   isMultiKeyChannel,
@@ -304,12 +305,10 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
         const nextChildren = tagRow.children.map(
           (child) => updatedMap.get(child.id) ?? child
         )
-        let nextBalance = 0
         let nextUsedQuota = 0
         let nextTodayUsedQuota = 0
         let nextUpdatedTime = tagRow.balance_updated_time
         for (const child of nextChildren) {
-          if (child.balance > 0) nextBalance += child.balance
           nextUsedQuota += child.used_quota || 0
           nextTodayUsedQuota += child.today_used_quota || 0
           if (child.balance_updated_time > nextUpdatedTime) {
@@ -318,7 +317,7 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
         }
         setCurrentRow({
           ...tagRow,
-          balance: nextBalance,
+          balance: computeTagAggregateBalance(nextChildren),
           used_quota: nextUsedQuota,
           today_used_quota: nextTodayUsedQuota,
           balance_updated_time: nextUpdatedTime,

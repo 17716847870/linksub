@@ -26,7 +26,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
-import { aggregateChannelsByTag } from '../../lib'
+import { aggregateChannelsByTag, computeTagAggregateBalance } from '../../lib'
 import type { Channel } from '../../types'
 import { ProfitCell } from '../channels-columns'
 import { ChannelsProvider, useChannels } from '../channels-provider'
@@ -203,6 +203,7 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       id: 201,
       name: 'group-a',
       tag: 'upstream-pool',
+      base_url: 'https://z.tasksetly.com',
       used_quota: 20_000_000, // $40
       today_used_quota: 5_000_000, // $10
     })
@@ -210,6 +211,7 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       id: 202,
       name: 'group-b',
       tag: 'upstream-pool',
+      base_url: 'https://z.tasksetly.com',
       used_quota: 30_000_000, // $60
       today_used_quota: 10_000_000, // $20
     })
@@ -220,7 +222,7 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
         return {
           data: {
             success: true,
-            balance: 42,
+            balance: 213.94,
             used_quota: 20_000_000,
             today_used_quota: 5_000_000,
             upstream_used: 25,
@@ -232,7 +234,7 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       return {
         data: {
           success: true,
-          balance: 63,
+          balance: 213.93,
           used_quota: 30_000_000,
           today_used_quota: 10_000_000,
           upstream_used: 35,
@@ -259,9 +261,99 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
 
     // Aggregated today profit: ($10 + $20) - ($6 + $12) = +$12
     // Aggregated history profit: ($40 + $60) - ($25 + $35) = +$40
-    // Aggregated balance: $42 + $63 = $105
+    // Shared Sub2API account wallet balance must NOT be multiplied by sub-channel count ($213.93, not $427.87)
     expect(await screen.findByText('+$12')).toBeInTheDocument()
     expect(screen.getByText('+$40')).toBeInTheDocument()
-    expect(screen.getByText('$105')).toBeInTheDocument()
+    expect(screen.getByText('$213.93')).toBeInTheDocument()
+    expect(screen.queryByText('$427.87')).not.toBeInTheDocument()
+  })
+
+  it('deduplicates shared upstream wallet balances while summing independent accounts', () => {
+    // Sub2API same base_url with stale & fresh children -> picks latest updated balance
+    expect(
+      computeTagAggregateBalance([
+        makeChannel({
+          id: 1,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 280,
+          balance_updated_time: 1000,
+        }),
+        makeChannel({
+          id: 2,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 213.93,
+          balance_updated_time: 2000,
+        }),
+        makeChannel({
+          id: 3,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 0,
+          balance_updated_time: 0,
+        }),
+      ])
+    ).toBe(213.93)
+
+    // New API same base_url with shared unlimited-quota account balance -> deduplicated
+    expect(
+      computeTagAggregateBalance([
+        makeChannel({
+          id: 4,
+          type: 60,
+          base_url: 'https://relay.example.com',
+          balance: 120,
+          balance_updated_time: 1000,
+        }),
+        makeChannel({
+          id: 5,
+          type: 60,
+          base_url: 'https://relay.example.com',
+          balance: 119.95,
+          balance_updated_time: 1005,
+        }),
+      ])
+    ).toBe(119.95)
+
+    // Distinct per-key budgets on New API -> summed
+    expect(
+      computeTagAggregateBalance([
+        makeChannel({
+          id: 6,
+          type: 60,
+          base_url: 'https://relay.example.com',
+          balance: 12.5,
+          balance_updated_time: 1000,
+        }),
+        makeChannel({
+          id: 7,
+          type: 60,
+          base_url: 'https://relay.example.com',
+          balance: 7.5,
+          balance_updated_time: 1000,
+        }),
+      ])
+    ).toBe(20)
+
+    // Different base_urls -> summed even if amounts match
+    expect(
+      computeTagAggregateBalance([
+        makeChannel({
+          id: 8,
+          type: 59,
+          base_url: 'https://a.example.com',
+          balance: 100,
+          balance_updated_time: 1000,
+        }),
+        makeChannel({
+          id: 9,
+          type: 59,
+          base_url: 'https://b.example.com',
+          balance: 100,
+          balance_updated_time: 1000,
+        }),
+      ])
+    ).toBe(200)
   })
 })

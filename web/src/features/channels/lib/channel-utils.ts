@@ -631,6 +631,94 @@ export function getChannelTableRowId(row: Channel | TagRow): string {
   return `channel:${row.id}`
 }
 
+const SUB2API_CHANNEL_TYPE = 59
+
+function normalizeUpstreamBaseUrl(raw: string | null | undefined): string {
+  return (raw ?? '').trim().replace(/\/+$/, '').toLowerCase()
+}
+
+/**
+ * Computes the effective balance for a TagRow representing multiple sub-channels.
+ *
+ * When all sub-channels point to the same custom upstream host and share one
+ * upstream wallet (e.g. Sub2API multi-group keys on one account, or multiple
+ * unlimited-quota tokens on the same New API account reporting nearly identical
+ * balances), summing each child's balance multiplies the real balance by N.
+ * In that case, pick the most recently updated child's balance instead.
+ * Independent accounts or distinct per-key budgets continue to sum.
+ */
+export function computeTagAggregateBalance(children: Channel[]): number {
+  if (children.length === 0) return 0
+  if (children.length === 1) {
+    return Number.isFinite(children[0].balance) && children[0].balance > 0
+      ? children[0].balance
+      : 0
+  }
+
+  const firstType = children[0].type
+  const firstBaseUrl = normalizeUpstreamBaseUrl(children[0].base_url)
+  const sameUpstream =
+    firstBaseUrl !== '' &&
+    children.every(
+      (child) =>
+        child.type === firstType &&
+        normalizeUpstreamBaseUrl(child.base_url) === firstBaseUrl
+    )
+
+  let isSharedWallet = false
+  if (sameUpstream) {
+    if (firstType === SUB2API_CHANNEL_TYPE) {
+      isSharedWallet = true
+    } else {
+      const positives = children
+        .map((child) => child.balance)
+        .filter((val) => Number.isFinite(val) && val > 0)
+      if (positives.length >= 2) {
+        const minBal = Math.min(...positives)
+        const maxBal = Math.max(...positives)
+        const tolerance = Math.max(0.5, maxBal * 0.01)
+        if (maxBal - minBal <= tolerance) {
+          isSharedWallet = true
+        }
+      }
+    }
+  }
+
+  if (isSharedWallet) {
+    const queried = children.filter(
+      (child) =>
+        (child.balance_updated_time || 0) > 0 ||
+        (Number.isFinite(child.balance) && child.balance > 0)
+    )
+    if (queried.length === 0) return 0
+    let latest = queried[0]
+    for (let i = 1; i < queried.length; i += 1) {
+      const candidate = queried[i]
+      const latestTime = latest.balance_updated_time || 0
+      const candidateTime = candidate.balance_updated_time || 0
+      if (
+        candidateTime > latestTime ||
+        (candidateTime === latestTime &&
+          candidate.balance >= 0 &&
+          candidate.balance < latest.balance)
+      ) {
+        latest = candidate
+      }
+    }
+    return Number.isFinite(latest.balance) && latest.balance > 0
+      ? latest.balance
+      : 0
+  }
+
+  let total = 0
+  for (const child of children) {
+    if (Number.isFinite(child.balance) && child.balance > 0) {
+      total += child.balance
+    }
+  }
+  return total
+}
+
 /**
  * Aggregate channels by tag for merged/tag mode display.
  * Channels sharing a non-empty tag fold into a collapsible TagRow while
@@ -713,8 +801,10 @@ export function aggregateChannelsByTag(
     tagRow.today_used_quota =
       (tagRow.today_used_quota || 0) + (channel.today_used_quota || 0)
 
-    if (channel.balance > 0) {
-      tagRow.balance += channel.balance
+    if (
+      (channel.balance_updated_time || 0) > (tagRow.balance_updated_time || 0)
+    ) {
+      tagRow.balance_updated_time = channel.balance_updated_time
     }
 
     if (
@@ -784,6 +874,10 @@ export function aggregateChannelsByTag(
     } else if (tagRow.status === undefined) {
       tagRow.status = channel.status
     }
+  }
+
+  for (const tagRow of tagMap.values()) {
+    tagRow.balance = computeTagAggregateBalance(tagRow.children)
   }
 
   return result
