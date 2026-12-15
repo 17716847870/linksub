@@ -103,6 +103,7 @@ type ChatRecordFilter struct {
 	Keyword        string
 	StartTimestamp int64
 	EndTimestamp   int64
+	MaxID          int
 }
 
 type ChatRecordTargetSummary struct {
@@ -119,6 +120,7 @@ type ChatRecordTargetSummary struct {
 type ChatRecordStats struct {
 	StoredTotal      int64   `json:"stored_total"`
 	EnabledUserCount int64   `json:"enabled_user_count"`
+	MaxID            int     `json:"max_id"`
 	StoredBytes      int64   `json:"stored_bytes"`
 	DiskTotalBytes   uint64  `json:"disk_total_bytes"`
 	DiskUsedBytes    uint64  `json:"disk_used_bytes"`
@@ -372,6 +374,9 @@ func applyChatRecordFilter(tx *gorm.DB, filter ChatRecordFilter) *gorm.DB {
 	}
 	if filter.EndTimestamp > 0 {
 		tx = tx.Where("created_at <= ?", filter.EndTimestamp)
+	}
+	if filter.MaxID > 0 {
+		tx = tx.Where("id <= ?", filter.MaxID)
 	}
 	if keyword := strings.TrimSpace(filter.Keyword); keyword != "" {
 		pattern := escapeChatRecordLike(keyword)
@@ -650,6 +655,51 @@ func DeleteChatRecordsByIDs(ids []int) (int64, error) {
 	return totalDeleted, nil
 }
 
+var errChatRecordsNewerThanMaxID = errors.New("chat_records contains rows newer than max_id")
+
+// TryTruncateChatRecordsUpTo atomically truncates chat_records on PostgreSQL when no row with
+// id > maxID exists (reclaiming TOAST/index disk space immediately without touching newer rows).
+// Returns (deleted, true, nil) if truncated, or (0, false, nil) when caller should fall back
+// to keyset-batched `WHERE id <= maxID` deletion.
+func TryTruncateChatRecordsUpTo(ctx context.Context, maxID int) (int64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		return 0, false, nil
+	}
+	var deleted int64
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL lock_timeout = '3s'").Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("LOCK TABLE chat_records IN ACCESS EXCLUSIVE MODE").Error; err != nil {
+			return err
+		}
+		var currentMaxID int
+		if err := tx.Model(&ChatRecord{}).Select("COALESCE(MAX(id), 0)").Scan(&currentMaxID).Error; err != nil {
+			return err
+		}
+		if maxID > 0 && currentMaxID > maxID {
+			return errChatRecordsNewerThanMaxID
+		}
+		if err := tx.Model(&ChatRecord{}).Count(&deleted).Error; err != nil {
+			return err
+		}
+		return tx.Exec("TRUNCATE TABLE chat_records").Error
+	})
+	if err == nil {
+		return deleted, true, nil
+	}
+	if errors.Is(err, errChatRecordsNewerThanMaxID) {
+		return 0, false, nil
+	}
+	if ctx.Err() != nil {
+		return 0, false, ctx.Err()
+	}
+	return 0, false, nil
+}
+
 // ClearAllChatRecords removes every row from chat_records using the fastest storage-reclaiming
 // path for each database engine: TRUNCATE TABLE on PostgreSQL/MySQL (reclaiming TOAST/InnoDB
 // disk space immediately in milliseconds) with a safe fallback to batched delete if locked,
@@ -758,6 +808,11 @@ func GetChatRecordStats() (ChatRecordStats, error) {
 	var stats ChatRecordStats
 	if err := DB.Model(&ChatRecord{}).Count(&stats.StoredTotal).Error; err != nil {
 		return stats, err
+	}
+	if stats.StoredTotal > 0 {
+		if err := DB.Model(&ChatRecord{}).Select("COALESCE(MAX(id), 0)").Scan(&stats.MaxID).Error; err != nil {
+			return stats, err
+		}
 	}
 	if err := DB.Model(&ChatRecordTarget{}).Count(&stats.EnabledUserCount).Error; err != nil {
 		return stats, err

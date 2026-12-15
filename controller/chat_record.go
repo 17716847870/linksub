@@ -123,6 +123,7 @@ type DeleteChatRecordsRequest struct {
 	Keyword        string `json:"keyword"`
 	StartTimestamp int64  `json:"start_timestamp"`
 	EndTimestamp   int64  `json:"end_timestamp"`
+	MaxID          int    `json:"max_id"`
 	DeleteAll      bool   `json:"delete_all"`
 	BatchLimit     int    `json:"batch_limit"`
 }
@@ -1223,9 +1224,10 @@ func FinishChatRecordsExport(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"format":         state.Format,
-			"exported_count": state.ExportedCount,
-			"deleted_count":  state.DeletedCount,
+			"format":          state.Format,
+			"exported_count":  state.ExportedCount,
+			"deleted_count":   state.DeletedCount,
+			"snapshot_max_id": state.SnapshotMaxID,
 		},
 	})
 }
@@ -1290,6 +1292,7 @@ func DeleteChatRecords(c *gin.Context) {
 			Keyword:        req.Keyword,
 			StartTimestamp: req.StartTimestamp,
 			EndTimestamp:   req.EndTimestamp,
+			MaxID:          req.MaxID,
 		}
 		hasFilter := filter.UserId > 0 ||
 			strings.TrimSpace(filter.Username) != "" ||
@@ -1303,13 +1306,22 @@ func DeleteChatRecords(c *gin.Context) {
 			common.ApiErrorT(c, "Please select records, specify filters, or confirm deleting all chat records")
 			return
 		}
+		batchLimit := req.BatchLimit
+		if batchLimit < 0 {
+			batchLimit = 0
+		}
 		if !hasFilter && req.DeleteAll {
-			deleted, truncated, err = model.ClearAllChatRecords(c.Request.Context())
-		} else {
-			batchLimit := req.BatchLimit
-			if batchLimit < 0 {
-				batchLimit = 0
+			if filter.MaxID > 0 {
+				// Fast lossless path: on PostgreSQL, if no rows newer than MaxID exist yet,
+				// atomically TRUNCATE to reclaim TOAST space without deleting any newer rows.
+				deleted, truncated, err = model.TryTruncateChatRecordsUpTo(c.Request.Context(), filter.MaxID)
+				if err == nil && !truncated {
+					deleted, hasMore, err = model.DeleteChatRecordsByFilterBatch(c.Request.Context(), filter, batchLimit)
+				}
+			} else {
+				deleted, truncated, err = model.ClearAllChatRecords(c.Request.Context())
 			}
+		} else {
 			deleted, hasMore, err = model.DeleteChatRecordsByFilterBatch(c.Request.Context(), filter, batchLimit)
 		}
 	}
@@ -1322,6 +1334,7 @@ func DeleteChatRecords(c *gin.Context) {
 		"deleted":   deleted,
 		"truncated": truncated,
 		"has_more":  hasMore,
+		"max_id":    req.MaxID,
 	})
 
 	c.JSON(http.StatusOK, gin.H{

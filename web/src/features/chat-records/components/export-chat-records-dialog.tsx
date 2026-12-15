@@ -74,6 +74,14 @@ import type {
   ChatVaultExportContext,
 } from '../types'
 
+export interface ChatRecordsExportCompletedResult {
+  exportedCount: number
+  deletedCount: number
+  deleteAfterExport: boolean
+  snapshotMaxId: number
+  cancelled: boolean
+}
+
 interface ExportChatRecordsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -84,7 +92,7 @@ interface ExportChatRecordsDialogProps {
     'format' | 'delete_after_export' | 'ids'
   >
   totalFiltered: number
-  onCompleted: (deletedCount: number) => void
+  onCompleted: (result: ChatRecordsExportCompletedResult) => void
   onVaultLocked?: () => void
 }
 
@@ -253,6 +261,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
 
     let activeJobToken = ''
     let deletedTotal = 0
+    let snapshotMaxId = 0
 
     try {
       const exportContext: ChatVaultExportContext = hasSelection
@@ -291,6 +300,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       )
 
       activeJobToken = startRes.data.job_token
+      snapshotMaxId = startRes.data.snapshot_max_id
       const totalToExport = startRes.data.total_count
       const exportStartedAt = performance.now()
       setProgress({
@@ -452,7 +462,13 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
           )
         )
         setVerifiedKey(null)
-        props.onCompleted(finalDeleted)
+        props.onCompleted({
+          exportedCount: archiveStats.totalRecords,
+          deletedCount: finalDeleted,
+          deleteAfterExport,
+          snapshotMaxId,
+          cancelled: true,
+        })
         props.onOpenChange(false)
         return
       }
@@ -469,6 +485,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       )
       activeJobToken = ''
       deletedTotal = finishRes.data.deleted_count
+      const finalSnapshotMaxId = finishRes.data.snapshot_max_id ?? snapshotMaxId
 
       if (deleteAfterExport) {
         toast.success(
@@ -494,7 +511,13 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       }
 
       setVerifiedKey(null)
-      props.onCompleted(deletedTotal)
+      props.onCompleted({
+        exportedCount: finishRes.data.exported_count,
+        deletedCount: deletedTotal,
+        deleteAfterExport,
+        snapshotMaxId: finalSnapshotMaxId,
+        cancelled: false,
+      })
       props.onOpenChange(false)
     } catch (error) {
       if (activeJobToken) {
@@ -504,7 +527,13 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       }
       await exporter.abort().catch(() => {})
       if (deletedTotal > 0) {
-        props.onCompleted(deletedTotal)
+        props.onCompleted({
+          exportedCount: 0,
+          deletedCount: deletedTotal,
+          deleteAfterExport,
+          snapshotMaxId,
+          cancelled: true,
+        })
       }
       if (isVaultLockedAxiosError(error)) {
         props.onOpenChange(false)

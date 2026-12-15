@@ -397,6 +397,7 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
             stats: {
               stored_total: records.length,
               enabled_user_count: 1,
+              max_id: records[0]?.id ?? 0,
               stored_bytes: 2_684_354_560,
               disk_total_bytes: 107_374_182_400,
               disk_used_bytes: 42_949_672_960,
@@ -523,6 +524,21 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
           }),
         }
       }
+      if (url === '/api/chat_records/delete') {
+        const count = records.length
+        records = []
+        return {
+          data: {
+            success: true,
+            message: '',
+            data: {
+              deleted: count,
+              has_more: false,
+              truncated: false,
+            },
+          },
+        }
+      }
       if (url === '/api/chat_records/export/finish') {
         const count = records.length
         records = []
@@ -534,6 +550,7 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
               format: 'markdown',
               exported_count: count,
               deleted_count: count,
+              snapshot_max_id: 42,
             },
           },
         }
@@ -628,4 +645,160 @@ it('locks page behind local private key, decrypts in browser, requires fresh pri
   // 5. Clicking Lock Vault locks the server session and immediately clears local key state.
   await userEvent.click(screen.getByRole('button', { name: 'Lock Vault' }))
   expect(await screen.findByText('Chat Records Vault Locked')).toBeVisible()
+})
+
+it('requires secondary confirmation with snapshot max_id for direct Clear All', async () => {
+  let records: ChatRecordWireItem[] = [GO_VECTOR_WIRE_RECORD]
+  let unlocked = true
+
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/chat_records/vault/status') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            configured: true,
+            fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+            unlocked,
+            unlock_expires_at: 1797200000,
+          },
+        },
+      }
+    }
+    if (url === '/api/chat_records/') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            items: records,
+            total: records.length,
+            page: 1,
+            page_size: 20,
+            stats: {
+              stored_total: records.length,
+              enabled_user_count: 1,
+              max_id: records[0]?.id ?? 0,
+              stored_bytes: 2_684_354_560,
+              disk_total_bytes: 107_374_182_400,
+              disk_used_bytes: 42_949_672_960,
+              disk_free_bytes: 64_424_509_440,
+              disk_used_percent: 40,
+            },
+          },
+        },
+      }
+    }
+    if (url === '/api/chat_records/targets') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            targets: [],
+            stats: {
+              stored_total: records.length,
+              enabled_user_count: 1,
+              max_id: records[0]?.id ?? 0,
+              stored_bytes: 2_684_354_560,
+            },
+          },
+        },
+      }
+    }
+    throw new Error(`Unexpected GET ${url}`)
+  })
+
+  const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/chat_records/vault/challenge') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            flow_token: 'flow-unlock-direct-del',
+            challenge: 'chal-direct-del',
+            context_hash: '',
+            user_id: 1,
+            session_id: 'sid-direct-del',
+            expires_at: 1797200000,
+          },
+        },
+      }
+    }
+    if (url === '/api/chat_records/vault/unlock') {
+      unlocked = true
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            configured: true,
+            fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+            unlocked: true,
+            unlock_expires_at: 1797200000,
+          },
+        },
+      }
+    }
+    if (url === '/api/chat_records/delete') {
+      const count = records.length
+      records = []
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            deleted: count,
+            has_more: false,
+            truncated: false,
+          },
+        },
+      }
+    }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+
+  renderChatRecords()
+  const gateInput = (await screen.findByLabelText(
+    'Select Local Private Key File'
+  )) as HTMLInputElement
+  await userEvent.upload(
+    gateInput,
+    makeJsonFile(GO_VECTOR_KEY_FILE, 'vault-key.json')
+  )
+  expect(await screen.findByText('Explain how caching works')).toBeVisible()
+
+  await userEvent.click(screen.getByRole('button', { name: 'Clear All' }))
+  expect(
+    await screen.findByText(
+      'You have not exported these chat records yet. Deleting them permanently cannot be undone!'
+    )
+  ).toBeVisible()
+
+  const confirmBtn = screen.getByRole('button', {
+    name: 'Confirm Delete (≤ #42)',
+  })
+  expect(confirmBtn).toBeDisabled()
+
+  await userEvent.click(
+    screen.getByRole('checkbox', {
+      name: 'I understand these records have not been exported and confirm permanent deletion',
+    })
+  )
+  await waitFor(() => expect(confirmBtn).toBeEnabled())
+  await userEvent.click(confirmBtn)
+
+  await waitFor(() =>
+    expect(postSpy).toHaveBeenCalledWith(
+      '/api/chat_records/delete',
+      expect.objectContaining({
+        delete_all: true,
+        max_id: 42,
+        batch_limit: 5000,
+      }),
+      expect.anything()
+    )
+  )
 })

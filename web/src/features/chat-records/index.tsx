@@ -23,7 +23,9 @@ import type {
   RowSelectionState,
 } from '@tanstack/react-table'
 import {
+  AlertTriangle,
   Brain,
+  CheckCircle2,
   Database,
   Download,
   Eye,
@@ -52,6 +54,7 @@ import { SectionPageLayout } from '@/components/layout'
 import { StatusBadge } from '@/components/status-badge'
 import { TableId } from '@/components/table-id'
 import { TruncatedText } from '@/components/truncated-text'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -59,6 +62,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -99,6 +103,21 @@ import type {
   ChatRecordListParams,
   ChatVaultStatus,
 } from './types'
+
+const RECLAIMABLE_EMPTY_STORAGE_BYTES = 64 * 1024 * 1024
+
+interface LastExportSnapshot {
+  snapshotMaxId: number
+  exportedCount: number
+  filterSignature: string
+}
+
+interface PendingBulkDeleteContext {
+  maxId: number
+  estimatedCount: number
+  fromExport: boolean
+  reclaimEmptyOnly: boolean
+}
 
 const SOURCE_LABELS: Record<string, string> = {
   all: 'All Sources',
@@ -162,6 +181,12 @@ export function ChatRecords() {
   )
   const [deleteTargetIds, setDeleteTargetIds] = useState<number[] | null>(null)
   const [deleteFilteredOpen, setDeleteFilteredOpen] = useState(false)
+  const [deleteSnapshot, setDeleteSnapshot] =
+    useState<PendingBulkDeleteContext | null>(null)
+  const [deleteSecondConfirmed, setDeleteSecondConfirmed] = useState(false)
+  const [deleteIncludeNewer, setDeleteIncludeNewer] = useState(false)
+  const [lastExportSnapshot, setLastExportSnapshot] =
+    useState<LastExportSnapshot | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [deleteProgressCount, setDeleteProgressCount] = useState(0)
 
@@ -183,6 +208,10 @@ export function ChatRecords() {
     setTargetsDialogOpen(false)
     setDeleteTargetIds(null)
     setDeleteFilteredOpen(false)
+    setDeleteSnapshot(null)
+    setDeleteSecondConfirmed(false)
+    setDeleteIncludeNewer(false)
+    setLastExportSnapshot(null)
     setRowSelection({})
     queryClient.removeQueries({
       queryKey: chatRecordsQueryKeys.all,
@@ -292,6 +321,41 @@ export function ChatRecords() {
     sourceFilter !== 'all'
   )
 
+  const currentFilterSignature = useMemo(
+    () => JSON.stringify(filterPayload),
+    [filterPayload]
+  )
+
+  const matchingExportSnapshot =
+    lastExportSnapshot &&
+    lastExportSnapshot.filterSignature === currentFilterSignature &&
+    lastExportSnapshot.snapshotMaxId > 0
+      ? lastExportSnapshot
+      : null
+
+  const openBulkDeleteDialog = (reclaimEmptyOnly = false) => {
+    setDeleteSecondConfirmed(false)
+    setDeleteIncludeNewer(false)
+    if (!reclaimEmptyOnly && matchingExportSnapshot) {
+      setDeleteSnapshot({
+        maxId: matchingExportSnapshot.snapshotMaxId,
+        estimatedCount: matchingExportSnapshot.exportedCount,
+        fromExport: true,
+        reclaimEmptyOnly: false,
+      })
+    } else {
+      const currentMaxId =
+        stats.max_id && stats.max_id > 0 ? stats.max_id : (items[0]?.id ?? 0)
+      setDeleteSnapshot({
+        maxId: reclaimEmptyOnly ? 0 : currentMaxId,
+        estimatedCount: reclaimEmptyOnly ? 0 : totalCount,
+        fromExport: false,
+        reclaimEmptyOnly,
+      })
+    }
+    setDeleteFilteredOpen(true)
+  }
+
   const refreshAll = async () => {
     await queryClient.invalidateQueries({ queryKey: chatRecordsQueryKeys.all })
   }
@@ -379,21 +443,33 @@ export function ChatRecords() {
   }
 
   const handleConfirmDeleteFiltered = async () => {
+    if (!deleteSnapshot || !deleteSecondConfirmed) {
+      return
+    }
     setIsDeleting(true)
     setDeleteProgressCount(0)
     try {
       let totalDeleted = 0
-      if (!hasActiveFilters) {
+      let reclaimedByTruncate = false
+      const shouldForceFullTruncate =
+        !hasActiveFilters &&
+        (deleteSnapshot.reclaimEmptyOnly || deleteIncludeNewer)
+      const effectiveMaxId = shouldForceFullTruncate ? 0 : deleteSnapshot.maxId
+
+      if (shouldForceFullTruncate) {
         const res = await deleteChatRecords({ delete_all: true })
         if (!res.success) {
           throw createServerError(res, t('Failed to delete chat records'))
         }
         totalDeleted = res.data?.deleted ?? 0
+        reclaimedByTruncate = Boolean(res.data?.truncated)
       } else {
         let hasMore = true
         while (hasMore) {
           const res = await deleteChatRecords({
             ...filterPayload,
+            delete_all: !hasActiveFilters,
+            max_id: effectiveMaxId > 0 ? effectiveMaxId : undefined,
             batch_limit: 5000,
           })
           if (!res.success) {
@@ -401,17 +477,29 @@ export function ChatRecords() {
           }
           const batchDeleted = res.data?.deleted ?? 0
           totalDeleted += batchDeleted
+          if (res.data?.truncated) {
+            reclaimedByTruncate = true
+          }
           setDeleteProgressCount(totalDeleted)
           hasMore = Boolean(res.data?.has_more) && batchDeleted > 0
         }
       }
-      toast.success(
-        t('Deleted {{count}} chat record(s) from the server.', {
-          count: totalDeleted,
-        })
-      )
+
+      if (deleteSnapshot.reclaimEmptyOnly && reclaimedByTruncate) {
+        toast.success(t('Reclaimed chat records storage space successfully.'))
+      } else {
+        toast.success(
+          t('Deleted {{count}} chat record(s) from the server.', {
+            count: totalDeleted,
+          })
+        )
+      }
       setDetailRecordId(null)
       setDeleteFilteredOpen(false)
+      setDeleteSnapshot(null)
+      setDeleteSecondConfirmed(false)
+      setDeleteIncludeNewer(false)
+      setLastExportSnapshot(null)
       setRowSelection({})
       await refreshAll()
     } catch (error) {
@@ -686,6 +774,85 @@ export function ChatRecords() {
       />
     )
   }
+
+  const bulkDeleteTriggerLabel = (() => {
+    if (matchingExportSnapshot) {
+      return t('Delete Exported (≤ #{{maxId}})', {
+        maxId: formatNumber(matchingExportSnapshot.snapshotMaxId, locale),
+      })
+    }
+    if (hasActiveFilters) {
+      return t('Delete Filtered')
+    }
+    return t('Clear All')
+  })()
+
+  const bulkDeleteDialogTitle = (() => {
+    if (deleteSnapshot?.reclaimEmptyOnly) {
+      return t('Reclaim Chat Records Storage')
+    }
+    if (deleteSnapshot?.fromExport) {
+      return t('Delete Exported Chat Records')
+    }
+    if (hasActiveFilters) {
+      return t('Delete Filtered Chat Records')
+    }
+    return t('Clear All Chat Records')
+  })()
+
+  const bulkDeleteDialogDesc = (() => {
+    if (isDeleting && deleteProgressCount > 0) {
+      return t(
+        'Deleting matching chat records... ({{deleted}} / {{total}} removed)',
+        {
+          deleted: formatNumber(deleteProgressCount, locale),
+          total: formatNumber(
+            deleteSnapshot?.estimatedCount ?? totalCount,
+            locale
+          ),
+        }
+      )
+    }
+    if (deleteSnapshot?.reclaimEmptyOnly) {
+      return t(
+        'There are currently no live chat records, while the table still holds {{storage}} of historical bloat. Reclaiming storage will truncate the table immediately.',
+        { storage: formatStorageBytes(storedBytes) }
+      )
+    }
+    return t(
+      'Usage logs are not affected. Please review the deletion scope and confirm below.'
+    )
+  })()
+
+  const bulkDeleteConfirmText = (() => {
+    if (deleteSnapshot?.reclaimEmptyOnly) {
+      return t('Reclaim Space')
+    }
+    const forceFull =
+      !hasActiveFilters &&
+      Boolean(deleteSnapshot?.reclaimEmptyOnly || deleteIncludeNewer)
+    if (deleteSnapshot?.maxId && !forceFull) {
+      return t('Confirm Delete (≤ #{{maxId}})', {
+        maxId: formatNumber(deleteSnapshot.maxId, locale),
+      })
+    }
+    return t('Confirm Delete')
+  })()
+
+  const bulkDeleteSecondConfirmLabel = (() => {
+    if (deleteSnapshot?.reclaimEmptyOnly) {
+      return t('I confirm truncating the empty table now to reclaim disk space')
+    }
+    if (deleteSnapshot?.fromExport) {
+      return t(
+        'I confirm deleting the exported records up to ID #{{maxId}} from the server',
+        { maxId: formatNumber(deleteSnapshot.maxId, locale) }
+      )
+    }
+    return t(
+      'I understand these records have not been exported and confirm permanent deletion'
+    )
+  })()
 
   const activeExportIds = exportOverrideIds ?? selectedIds
   const activeExportCount =
@@ -1017,14 +1184,27 @@ export function ChatRecords() {
                           variant='outline'
                           size='sm'
                           className='text-destructive hover:text-destructive'
-                          onClick={() => setDeleteFilteredOpen(true)}
+                          onClick={() => openBulkDeleteDialog(false)}
                         >
                           <Trash2 className='size-3.5' />
-                          {hasActiveFilters
-                            ? t('Delete Filtered')
-                            : t('Clear All')}
+                          {bulkDeleteTriggerLabel}
                         </Button>
                       )}
+                      {selectedIds.length === 0 &&
+                        !hasActiveFilters &&
+                        totalCount === 0 &&
+                        storedBytes >= RECLAIMABLE_EMPTY_STORAGE_BYTES && (
+                          <Button
+                            type='button'
+                            variant='outline'
+                            size='sm'
+                            className='text-destructive hover:text-destructive'
+                            onClick={() => openBulkDeleteDialog(true)}
+                          >
+                            <Trash2 className='size-3.5' />
+                            {t('Reclaim Space')}
+                          </Button>
+                        )}
                       <Button
                         type='button'
                         variant='ghost'
@@ -1088,8 +1268,8 @@ export function ChatRecords() {
         filterPayload={filterPayload}
         totalFiltered={activeExportCount}
         onVaultLocked={resetLocalVaultState}
-        onCompleted={(deletedCount) => {
-          if (deletedCount > 0) {
+        onCompleted={(result) => {
+          if (result.deletedCount > 0) {
             if (
               detailRecordId &&
               (activeExportIds.length === 0 ||
@@ -1098,6 +1278,19 @@ export function ChatRecords() {
               setDetailRecordId(null)
             }
             setRowSelection({})
+            setLastExportSnapshot(null)
+          } else if (
+            !result.cancelled &&
+            !result.deleteAfterExport &&
+            activeExportIds.length === 0 &&
+            result.snapshotMaxId > 0 &&
+            result.exportedCount > 0
+          ) {
+            setLastExportSnapshot({
+              snapshotMaxId: result.snapshotMaxId,
+              exportedCount: result.exportedCount,
+              filterSignature: currentFilterSignature,
+            })
           }
           void refreshAll()
         }}
@@ -1125,34 +1318,149 @@ export function ChatRecords() {
         onOpenChange={(open) => {
           if (!isDeleting) {
             setDeleteFilteredOpen(open)
+            if (!open) {
+              setDeleteSnapshot(null)
+              setDeleteSecondConfirmed(false)
+              setDeleteIncludeNewer(false)
+            }
           }
         }}
-        title={
-          hasActiveFilters
-            ? t('Delete Filtered Chat Records')
-            : t('Clear All Chat Records')
-        }
-        desc={
-          isDeleting && deleteProgressCount > 0
-            ? t(
-                'Deleting matching chat records... ({{deleted}} / {{total}} removed)',
-                {
-                  deleted: formatNumber(deleteProgressCount, locale),
-                  total: formatNumber(totalCount, locale),
-                }
-              )
-            : t(
-                'Permanently delete {{count}} matching chat record(s) from the server? Usage logs are not affected.',
-                { count: formatNumber(totalCount, locale) }
-              )
-        }
-        confirmText={t('Delete')}
+        title={bulkDeleteDialogTitle}
+        desc={bulkDeleteDialogDesc}
+        confirmText={bulkDeleteConfirmText}
         destructive
+        disabled={!deleteSecondConfirmed}
         isLoading={isDeleting}
         handleConfirm={() => {
           void handleConfirmDeleteFiltered()
         }}
-      />
+      >
+        {deleteSnapshot && (
+          <div className='space-y-3 py-1'>
+            {deleteSnapshot.fromExport && (
+              <Alert>
+                <CheckCircle2 className='size-4 text-emerald-600 dark:text-emerald-400' />
+                <AlertDescription className='space-y-1 text-xs'>
+                  <p className='font-medium'>
+                    {t(
+                      'Locked to your latest completed export snapshot (ID ≤ #{{maxId}}, {{count}} record(s)).',
+                      {
+                        maxId: formatNumber(deleteSnapshot.maxId, locale),
+                        count: formatNumber(
+                          deleteSnapshot.estimatedCount,
+                          locale
+                        ),
+                      }
+                    )}
+                  </p>
+                  <p className='text-muted-foreground'>
+                    {t(
+                      'Records created after this export snapshot will stay safely on the server.'
+                    )}
+                  </p>
+                </AlertDescription>
+              </Alert>
+            )}
+            {!deleteSnapshot.fromExport && !deleteSnapshot.reclaimEmptyOnly && (
+              <Alert variant='destructive'>
+                <AlertTriangle className='size-4' />
+                <AlertDescription className='space-y-1.5 text-xs'>
+                  <p className='font-medium'>
+                    {t(
+                      'You have not exported these chat records yet. Deleting them permanently cannot be undone!'
+                    )}
+                  </p>
+                  <ul className='list-disc space-y-1 pl-4'>
+                    <li>
+                      {deleteSnapshot.maxId > 0
+                        ? t(
+                            'Snapshot scope: {{count}} matching record(s) up to ID #{{maxId}} (newer incoming records are preserved).',
+                            {
+                              count: formatNumber(
+                                deleteSnapshot.estimatedCount,
+                                locale
+                              ),
+                              maxId: formatNumber(deleteSnapshot.maxId, locale),
+                            }
+                          )
+                        : t('Snapshot scope: {{count}} matching record(s).', {
+                            count: formatNumber(
+                              deleteSnapshot.estimatedCount,
+                              locale
+                            ),
+                          })}
+                    </li>
+                    {stats.enabled_user_count > 0 && (
+                      <li>
+                        {t(
+                          '{{count}} user(s) currently have chat recording enabled and new conversations may still be arriving.',
+                          {
+                            count: formatNumber(
+                              stats.enabled_user_count,
+                              locale
+                            ),
+                          }
+                        )}
+                      </li>
+                    )}
+                    {storedBytes > 0 && (
+                      <li>
+                        {t('Current table storage usage: {{storage}}.', {
+                          storage: formatStorageBytes(storedBytes),
+                        })}
+                      </li>
+                    )}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {!hasActiveFilters &&
+              !deleteSnapshot.reclaimEmptyOnly &&
+              !deleteSnapshot.fromExport &&
+              deleteSnapshot.maxId > 0 && (
+                <div className='bg-muted/30 flex items-start gap-2.5 rounded-md border p-2.5'>
+                  <Checkbox
+                    id='chat-records-delete-include-newer'
+                    checked={deleteIncludeNewer}
+                    disabled={isDeleting}
+                    onCheckedChange={(checked) =>
+                      setDeleteIncludeNewer(Boolean(checked))
+                    }
+                    className='mt-0.5'
+                  />
+                  <Label
+                    htmlFor='chat-records-delete-include-newer'
+                    className='cursor-pointer text-xs leading-relaxed font-normal'
+                  >
+                    {t(
+                      'Also truncate the entire table (including newly arriving records) to immediately reclaim all {{storage}} of disk bloat',
+                      { storage: formatStorageBytes(storedBytes) }
+                    )}
+                  </Label>
+                </div>
+              )}
+
+            <div className='border-destructive/30 bg-destructive/5 flex items-start gap-2.5 rounded-md border p-2.5'>
+              <Checkbox
+                id='chat-records-delete-second-confirm'
+                checked={deleteSecondConfirmed}
+                disabled={isDeleting}
+                onCheckedChange={(checked) =>
+                  setDeleteSecondConfirmed(Boolean(checked))
+                }
+                className='mt-0.5'
+              />
+              <Label
+                htmlFor='chat-records-delete-second-confirm'
+                className='cursor-pointer text-xs leading-relaxed font-medium'
+              >
+                {bulkDeleteSecondConfirmLabel}
+              </Label>
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
     </>
   )
 }

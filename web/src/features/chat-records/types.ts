@@ -102,6 +102,7 @@ export interface ChatRecordDecryptedItem {
 export interface ChatRecordStats {
   stored_total: number
   enabled_user_count: number
+  max_id?: number
   stored_bytes?: number
   disk_total_bytes?: number
   disk_used_bytes?: number
@@ -309,6 +310,7 @@ export interface FinishChatRecordsExportResponse {
     format?: ChatRecordExportFormat
     exported_count: number
     deleted_count: number
+    snapshot_max_id?: number
   }
 }
 
@@ -322,6 +324,7 @@ export interface DeleteChatRecordsPayload {
   keyword?: string
   start_timestamp?: number
   end_timestamp?: number
+  max_id?: number
   delete_all?: boolean
   batch_limit?: number
 }

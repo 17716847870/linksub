@@ -1281,22 +1281,58 @@ func TestChatRecordChunkedExportJobLifecycle(t *testing.T) {
 	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
 	assert.EqualValues(t, 0, dbCount)
 
-	// 7. Chunked filtered delete (batch_limit) + fast ClearAllChatRecords (delete_all=true).
-	for i := 10; i <= 14; i++ {
-		seedEncryptedRecord(i)
-	}
+	// 7. Chunked filtered delete (batch_limit) + snapshot max_id protection + fast ClearAllChatRecords.
+	seeded10 := seedEncryptedRecord(10)
+	seeded11 := seedEncryptedRecord(11)
+	seeded12 := seedEncryptedRecord(12)
+	seeded13 := seedEncryptedRecord(13)
+	seeded14 := seedEncryptedRecord(14)
+
+	// Deleting with max_id = seeded12.Id must preserve newer records seeded13 and seeded14.
+	snapshotDelW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/delete",
+		fmt.Sprintf(`{"delete_all":true,"max_id":%d}`, seeded12.Id), adminSess, DeleteChatRecords, nil)
+	require.Equal(t, http.StatusOK, snapshotDelW.Code)
+	assert.Contains(t, snapshotDelW.Body.String(), `"deleted":3`)
+	assert.Contains(t, snapshotDelW.Body.String(), `"truncated":false`)
+	var surviving []model.ChatRecord
+	require.NoError(t, db.Order("id ASC").Find(&surviving).Error)
+	require.Len(t, surviving, 2)
+	assert.Equal(t, seeded13.Id, surviving[0].Id)
+	assert.Equal(t, seeded14.Id, surviving[1].Id)
+	_ = seeded10
+	_ = seeded11
+
+	// Filtered chunked delete with batch_limit=1 & max_id=seeded13.Id deletes ONLY seeded13 and leaves seeded14 untouched.
 	batchDelW1 := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/delete",
-		fmt.Sprintf(`{"user_id":%d,"batch_limit":2}`, alice.Id), adminSess, DeleteChatRecords, nil)
+		fmt.Sprintf(`{"user_id":%d,"max_id":%d,"batch_limit":1}`, alice.Id, seeded13.Id), adminSess, DeleteChatRecords, nil)
 	require.Equal(t, http.StatusOK, batchDelW1.Code)
-	assert.Contains(t, batchDelW1.Body.String(), `"deleted":2`)
-	assert.Contains(t, batchDelW1.Body.String(), `"has_more":true`)
+	assert.Contains(t, batchDelW1.Body.String(), `"deleted":1`)
+	assert.Contains(t, batchDelW1.Body.String(), `"has_more":false`)
+
+	// When max_id covers the latest row (no newer rows exist), delete_all with max_id deletes it
+	// (and atomically truncates on PostgreSQL without losing any newer row).
+	statsBeforeClear, statsErr := model.GetChatRecordStats()
+	require.NoError(t, statsErr)
+	assert.Equal(t, seeded14.Id, statsBeforeClear.MaxID)
 
 	clearAllW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/delete",
-		`{"delete_all":true}`, adminSess, DeleteChatRecords, nil)
+		fmt.Sprintf(`{"delete_all":true,"max_id":%d}`, seeded14.Id), adminSess, DeleteChatRecords, nil)
 	require.Equal(t, http.StatusOK, clearAllW.Code)
-	assert.Contains(t, clearAllW.Body.String(), `"deleted":3`)
-	assert.Contains(t, clearAllW.Body.String(), `"truncated":true`)
+	assert.Contains(t, clearAllW.Body.String(), `"deleted":1`)
 	assert.Contains(t, clearAllW.Body.String(), `"has_more":false`)
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		assert.Contains(t, clearAllW.Body.String(), `"truncated":true`)
+	}
+	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
+	assert.EqualValues(t, 0, dbCount)
+
+	// Explicit full ClearAll (no max_id) always uses fast TRUNCATE/global delete.
+	seedEncryptedRecord(15)
+	fullClearW := performChatRecordAdminReq(t, http.MethodPost, "/api/chat_records/delete",
+		`{"delete_all":true}`, adminSess, DeleteChatRecords, nil)
+	require.Equal(t, http.StatusOK, fullClearW.Code)
+	assert.Contains(t, fullClearW.Body.String(), `"deleted":1`)
+	assert.Contains(t, fullClearW.Body.String(), `"truncated":true`)
 	require.NoError(t, db.Model(&model.ChatRecord{}).Count(&dbCount).Error)
 	assert.EqualValues(t, 0, dbCount)
 
