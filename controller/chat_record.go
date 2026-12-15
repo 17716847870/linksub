@@ -265,8 +265,18 @@ func writeChatExportBinaryChunk(c *gin.Context, result *service.ChatVaultExportC
 	prefix[4] = chatExportBinaryVersion
 	binary.BigEndian.PutUint32(prefix[5:9], uint32(len(metaJSON)))
 
+	hasMoreFlag := "0"
+	if result.HasMore {
+		hasMoreFlag = "1"
+	}
 	c.Header("Content-Type", "application/octet-stream")
 	c.Header("X-Chat-Export-Format", "ncrb-v1")
+	c.Header("X-Chat-Export-Seq", strconv.Itoa(result.BatchSeq))
+	c.Header("X-Chat-Export-Has-More", hasMoreFlag)
+	c.Header("X-Chat-Export-Exported", strconv.FormatInt(result.ExportedCount, 10))
+	c.Header("X-Chat-Export-Deleted", strconv.FormatInt(result.DeletedCount, 10))
+	c.Header("X-Chat-Export-Total", strconv.FormatInt(result.TotalCount, 10))
+	c.Header("X-Chat-Export-Count", strconv.Itoa(len(items)))
 	c.Header("Content-Length", strconv.Itoa(len(prefix)+len(metaJSON)+len(rawBuf)))
 	c.Status(http.StatusOK)
 	if _, err := c.Writer.Write(prefix[:]); err != nil {

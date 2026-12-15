@@ -29,6 +29,7 @@ import { api } from '@/lib/api'
 
 import { decodeChatExportBinaryChunk } from '../api'
 import { ChatRecords } from '../index'
+import { processExportBinaryBuffer } from '../lib/export-chunk-processor'
 import {
   base64UrlToBytes,
   decryptChatRecordBinaryItem,
@@ -359,6 +360,36 @@ it('decodes NCRB v1 binary export frames and decrypts raw ciphertext without bas
   expect(decrypted.response_content).toContain(
     'Caching stores frequently accessed data in fast memory.'
   )
+
+  // Verify the worker chunk processor produces a valid pre-compressed ZIP part directly.
+  const processed = await processExportBinaryBuffer(
+    key.encryptPrivateKey,
+    frame,
+    'jsonl'
+  )
+  expect(processed.batchSeq).toBe(1)
+  expect(processed.part).not.toBeNull()
+  if (!processed.part) {
+    throw new Error('Expected precompressed part')
+  }
+  const chunks: Uint8Array[] = []
+  const sink: ZipWritableSink = {
+    async write(chunk) {
+      chunks.push(new Uint8Array(chunk))
+    },
+    async close() {},
+  }
+  const exporter = new ChatRecordArchiveExporter({
+    baseName: 'worker-test',
+    format: 'jsonl',
+    fingerprint: GO_VECTOR_KEY_FILE.fingerprint,
+    sink,
+    directDisk: true,
+  })
+  await exporter.appendPrecompressedPart(processed.part)
+  const stats = await exporter.finish()
+  expect(stats.totalRecords).toBe(1)
+  expect(stats.totalParts).toBe(1)
 })
 
 it('locks page behind local private key, decrypts in browser, requires fresh private key for export, and locks cleanly', async () => {

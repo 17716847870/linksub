@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { triggerBlobDownload } from '../api'
+import { triggerBlobDownload } from './blob-download'
 import type { ChatRecordDecryptedItem, ChatRecordExportFormat } from '../types'
 
 const ZIP_U16_MAX = 0xffff
@@ -55,7 +55,9 @@ export function computeCrc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0
 }
 
-async function deflateRaw(input: Uint8Array): Promise<Uint8Array | null> {
+export async function deflateRaw(
+  input: Uint8Array
+): Promise<Uint8Array | null> {
   if (typeof CompressionStream === 'undefined' || input.byteLength < 64) {
     return null
   }
@@ -119,6 +121,25 @@ function toSafeArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer
 }
 
+export interface PrecompressedZipFileEntry {
+  name: string
+  payload: Uint8Array
+  method: number
+  crc: number
+  uncompSize: number
+}
+
+export interface PrecompressedArchivePart {
+  fileName: string
+  payload: Uint8Array
+  method: number
+  crc: number
+  uncompSize: number
+  recordCount: number
+  firstId: number
+  lastId: number
+}
+
 export interface ZipWritableSink {
   write: (chunk: Uint8Array) => Promise<void>
   close: () => Promise<void>
@@ -172,10 +193,25 @@ export class StreamingZipWriter {
     const payload = deflated ?? rawBytes
     const method = deflated ? 8 : 0
 
-    const nameBytes = textEncoder.encode(name)
+    return this.addPrecompressedFile({
+      name,
+      payload,
+      method,
+      crc,
+      uncompSize: rawBytes.byteLength,
+    })
+  }
+
+  async addPrecompressedFile(
+    entry: PrecompressedZipFileEntry
+  ): Promise<number> {
+    if (this.finalized) {
+      throw new Error('ZIP archive is already finalized')
+    }
+    const nameBytes = textEncoder.encode(entry.name)
     const { dosTime, dosDate } = toDosDateTime(new Date())
-    const uncompSize = BigInt(rawBytes.byteLength)
-    const compSize = BigInt(payload.byteLength)
+    const uncompSize = BigInt(entry.uncompSize)
+    const compSize = BigInt(entry.payload.byteLength)
     const entryOffset = this.offset
 
     const needsZip64Size = uncompSize >= ZIP_U32_MAX || compSize >= ZIP_U32_MAX
@@ -195,10 +231,10 @@ export class StreamingZipWriter {
     lv.setUint32(0, 0x04034b50, true) // Local file header signature
     lv.setUint16(4, needsZip64Size ? 45 : 20, true) // Version needed
     lv.setUint16(6, UTF8_FLAG, true)
-    lv.setUint16(8, method, true)
+    lv.setUint16(8, entry.method, true)
     lv.setUint16(10, dosTime, true)
     lv.setUint16(12, dosDate, true)
-    lv.setUint32(14, crc, true)
+    lv.setUint32(14, entry.crc, true)
     lv.setUint32(18, needsZip64Size ? 0xffffffff : Number(compSize), true)
     lv.setUint32(22, needsZip64Size ? 0xffffffff : Number(uncompSize), true)
     lv.setUint16(26, nameBytes.byteLength, true)
@@ -209,13 +245,13 @@ export class StreamingZipWriter {
     }
 
     await this.sink.write(localHeader)
-    await this.sink.write(payload)
-    this.offset += BigInt(localHeader.byteLength + payload.byteLength)
+    await this.sink.write(entry.payload)
+    this.offset += BigInt(localHeader.byteLength + entry.payload.byteLength)
 
     this.entries.push({
       nameBytes,
-      method,
-      crc,
+      method: entry.method,
+      crc: entry.crc,
       compSize,
       uncompSize,
       offset: entryOffset,
@@ -223,7 +259,7 @@ export class StreamingZipWriter {
       dosDate,
     })
 
-    return payload.byteLength
+    return entry.payload.byteLength
   }
 
   async finalize(): Promise<void> {
@@ -602,6 +638,33 @@ export class ChatRecordArchiveExporter {
 
   get archiveCount(): number {
     return this.volumeIndex
+  }
+
+  async appendPrecompressedPart(part: PrecompressedArchivePart): Promise<void> {
+    if (this.pendingRecords.length > 0) {
+      await this.flushPart()
+    }
+    this.partIndex++
+    await this.writer.addPrecompressedFile({
+      name: part.fileName,
+      payload: part.payload,
+      method: part.method,
+      crc: part.crc,
+      uncompSize: part.uncompSize,
+    })
+    this.totalRecordsWritten += part.recordCount
+    this.volumeParts.push({
+      file: part.fileName,
+      record_count: part.recordCount,
+      first_id: part.firstId,
+      last_id: part.lastId,
+    })
+    if (
+      !this.directDisk &&
+      this.writer.bytesWritten >= MEMORY_FALLBACK_VOLUME_LIMIT_BYTES
+    ) {
+      await this.closeCurrentVolumeAndRotate()
+    }
   }
 
   async appendRecords(records: ChatRecordDecryptedItem[]): Promise<void> {

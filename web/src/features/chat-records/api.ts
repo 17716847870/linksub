@@ -19,12 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 import { createServerError } from '@/lib/server-error-message'
 
+import { decodeChatExportBinaryChunk } from './lib/binary-chunk'
+import { triggerBlobDownload } from './lib/blob-download'
 import type {
-  ChatExportBinaryItem,
-  ChatExportBinaryRecordMeta,
   ChatExportDecodedChunk,
   ChatRecordDetailResponse,
-  ChatRecordExportFormat,
   ChatRecordListParams,
   ChatRecordListResponse,
   ChatRecordTargetsResponse,
@@ -38,6 +37,8 @@ import type {
   FinishChatRecordsExportResponse,
   StartChatRecordsExportResponse,
 } from './types'
+
+export { decodeChatExportBinaryChunk, triggerBlobDownload }
 
 export const chatRecordsQueryKeys = {
   all: ['chat-records'] as const,
@@ -187,83 +188,32 @@ export async function fetchChatRecordsExportChunk(payload: {
 
 const exportChunkTextDecoder = new TextDecoder()
 
-interface BinaryChunkHeaderPayload {
-  format: ChatRecordExportFormat
-  batch_seq: number
-  has_more: boolean
-  exported_count: number
-  deleted_count: number
-  total_count: number
-  items: ChatExportBinaryRecordMeta[]
+export interface ChatExportRawChunkResponse {
+  kind: 'binary' | 'json'
+  buffer?: ArrayBuffer
+  decoded?: ChatExportDecodedChunk
+  byteLength: number
+  headerBatchSeq?: number
+  headerHasMore?: boolean
+  headerDeletedCount?: number
+  headerTotalCount?: number
+  headerItemCount?: number
 }
 
-export function decodeChatExportBinaryChunk(
-  buffer: ArrayBuffer
-): ChatExportDecodedChunk {
-  const bytes = new Uint8Array(buffer)
-  if (bytes.byteLength < 9) {
-    throw new Error('Invalid binary chat export chunk: truncated header')
+function parseOptionalHeaderInt(value: unknown): number | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    return undefined
   }
-  if (
-    bytes[0] !== 0x4e || // 'N'
-    bytes[1] !== 0x43 || // 'C'
-    bytes[2] !== 0x52 || // 'R'
-    bytes[3] !== 0x42 || // 'B'
-    bytes[4] !== 1
-  ) {
-    throw new Error('Invalid binary chat export chunk header')
-  }
-  const view = new DataView(buffer)
-  const metaLen = view.getUint32(5, false)
-  const metaEnd = 9 + metaLen
-  if (metaEnd > bytes.byteLength) {
-    throw new Error('Invalid binary chat export chunk: metadata out of range')
-  }
-  const header = JSON.parse(
-    exportChunkTextDecoder.decode(bytes.subarray(9, metaEnd))
-  ) as BinaryChunkHeaderPayload
-
-  let cursor = metaEnd
-  const items: ChatExportBinaryItem[] = header.items.map((meta) => {
-    const epkLen = meta.epk_len ?? 0
-    const saltLen = meta.salt_len ?? 0
-    const ivLen = meta.iv_len ?? 0
-    const ctLen = meta.ct_len ?? 0
-    if (ctLen <= 0) {
-      return { meta }
-    }
-    const needed = epkLen + saltLen + ivLen + ctLen
-    if (cursor + needed > bytes.byteLength) {
-      throw new Error('Invalid binary chat export chunk: payload truncated')
-    }
-    const epk = bytes.subarray(cursor, cursor + epkLen)
-    cursor += epkLen
-    const salt = bytes.subarray(cursor, cursor + saltLen)
-    cursor += saltLen
-    const iv = bytes.subarray(cursor, cursor + ivLen)
-    cursor += ivLen
-    const ct = bytes.subarray(cursor, cursor + ctLen)
-    cursor += ctLen
-    return { meta, epk, salt, iv, ct }
-  })
-
-  return {
-    format: header.format,
-    batch_seq: header.batch_seq,
-    items,
-    has_more: header.has_more,
-    exported_count: header.exported_count,
-    deleted_count: header.deleted_count,
-    total_count: header.total_count,
-  }
+  const n = Number(value)
+  return Number.isFinite(n) ? n : undefined
 }
 
-export async function fetchChatRecordsExportChunkBinary(payload: {
+export async function fetchChatRecordsExportChunkRaw(payload: {
   job_token: string
   ack_delete_last_batch: boolean
   ack_batch_seqs?: number[]
   batch_size?: number
-}): Promise<ChatExportDecodedChunk> {
+}): Promise<ChatExportRawChunkResponse> {
   let res
   try {
     res = await api.post<ArrayBuffer>(
@@ -295,6 +245,7 @@ export async function fetchChatRecordsExportChunkBinary(payload: {
     !(res.data instanceof ArrayBuffer) ||
     contentType.includes('application/json')
   ) {
+    const byteLength = res.data instanceof ArrayBuffer ? res.data.byteLength : 0
     const parsed = (
       res.data instanceof ArrayBuffer
         ? JSON.parse(exportChunkTextDecoder.decode(res.data))
@@ -307,17 +258,56 @@ export async function fetchChatRecordsExportChunkBinary(payload: {
     }
     const jsonRes = parsed as ChatRecordsExportChunkResponse
     return {
-      format: jsonRes.data.format,
-      batch_seq: jsonRes.data.batch_seq ?? 0,
-      items: jsonRes.data.items.map((wire) => ({ meta: wire })),
-      has_more: jsonRes.data.has_more,
-      exported_count: jsonRes.data.exported_count,
-      deleted_count: jsonRes.data.deleted_count,
-      total_count: jsonRes.data.total_count,
+      kind: 'json',
+      byteLength,
+      decoded: {
+        format: jsonRes.data.format,
+        batch_seq: jsonRes.data.batch_seq ?? 0,
+        items: jsonRes.data.items.map((wire) => ({ meta: wire })),
+        has_more: jsonRes.data.has_more,
+        exported_count: jsonRes.data.exported_count,
+        deleted_count: jsonRes.data.deleted_count,
+        total_count: jsonRes.data.total_count,
+      },
     }
   }
 
-  return decodeChatExportBinaryChunk(res.data)
+  const hasMoreHeader = res.headers?.['x-chat-export-has-more']
+  let headerHasMore: boolean | undefined
+  if (hasMoreHeader === '1') {
+    headerHasMore = true
+  } else if (hasMoreHeader === '0') {
+    headerHasMore = false
+  }
+  return {
+    kind: 'binary',
+    buffer: res.data,
+    byteLength: res.data.byteLength,
+    headerBatchSeq: parseOptionalHeaderInt(res.headers?.['x-chat-export-seq']),
+    headerHasMore,
+    headerDeletedCount: parseOptionalHeaderInt(
+      res.headers?.['x-chat-export-deleted']
+    ),
+    headerTotalCount: parseOptionalHeaderInt(
+      res.headers?.['x-chat-export-total']
+    ),
+    headerItemCount: parseOptionalHeaderInt(
+      res.headers?.['x-chat-export-count']
+    ),
+  }
+}
+
+export async function fetchChatRecordsExportChunkBinary(payload: {
+  job_token: string
+  ack_delete_last_batch: boolean
+  ack_batch_seqs?: number[]
+  batch_size?: number
+}): Promise<ChatExportDecodedChunk> {
+  const raw = await fetchChatRecordsExportChunkRaw(payload)
+  if (raw.kind === 'json' && raw.decoded) {
+    return raw.decoded
+  }
+  return decodeChatExportBinaryChunk(raw.buffer as ArrayBuffer)
 }
 
 export async function finishChatRecordsExport(payload: {
@@ -354,15 +344,4 @@ export async function deleteChatRecords(
     skipErrorHandler: true,
   })
   return res.data
-}
-
-export function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  URL.revokeObjectURL(url)
 }

@@ -1231,6 +1231,8 @@ func TestChatRecordChunkedExportJobLifecycle(t *testing.T) {
 		}
 		assert.Equal(t, "application/octet-stream", w.Header().Get("Content-Type"))
 		assert.Equal(t, "ncrb-v1", w.Header().Get("X-Chat-Export-Format"))
+		assert.NotEmpty(t, w.Header().Get("X-Chat-Export-Seq"))
+		assert.Contains(t, []string{"0", "1"}, w.Header().Get("X-Chat-Export-Has-More"))
 		raw := w.Body.Bytes()
 		require.GreaterOrEqual(t, len(raw), 9)
 		assert.Equal(t, "NCRB", string(raw[0:4]))

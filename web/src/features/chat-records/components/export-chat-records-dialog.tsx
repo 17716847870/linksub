@@ -50,12 +50,15 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import {
   cancelChatRecordsExport,
   createChatVaultChallenge,
-  fetchChatRecordsExportChunkBinary,
+  fetchChatRecordsExportChunkRaw,
   finishChatRecordsExport,
   startChatRecordsExport,
 } from '../api'
 import {
-  decryptChatRecordBinaryItem,
+  ChatExportWorkerPool,
+  resolveExportWorkerCount,
+} from '../lib/export-worker-pool'
+import {
   formatShortFingerprint,
   parseLocalVaultKeyFile,
   signVaultChallenge,
@@ -67,12 +70,9 @@ import {
   createMemoryBlobZipSink,
   openDirectDiskZipSink,
   supportsDirectDiskStreamExport,
+  type PrecompressedArchivePart,
 } from '../lib/zip-stream'
-import type {
-  ChatExportDecodedChunk,
-  ChatRecordExportFormat,
-  ChatVaultExportContext,
-} from '../types'
+import type { ChatRecordExportFormat, ChatVaultExportContext } from '../types'
 
 export interface ChatRecordsExportCompletedResult {
   exportedCount: number
@@ -102,11 +102,12 @@ interface ExportProgressState {
   deleted: number
   compressedBytes: number
   recordsPerSec: number
+  bytesPerSec: number
   stopping: boolean
 }
 
-const EXPORT_PREFETCH_CONCURRENCY = 3
-const EXPORT_MAX_BUFFERED_CHUNKS = 4
+const EXPORT_PREFETCH_CONCURRENCY = 6
+const EXPORT_MAX_PIPELINE_CHUNKS = 12
 const EXPORT_BATCH_SIZE = 1000
 
 const FORMAT_LABELS: Record<ChatRecordExportFormat, string> = {
@@ -262,6 +263,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
     let activeJobToken = ''
     let deletedTotal = 0
     let snapshotMaxId = 0
+    let workerPool: ChatExportWorkerPool | null = null
 
     try {
       const exportContext: ChatVaultExportContext = hasSelection
@@ -303,27 +305,40 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       snapshotMaxId = startRes.data.snapshot_max_id
       const totalToExport = startRes.data.total_count
       const exportStartedAt = performance.now()
+      workerPool = new ChatExportWorkerPool({
+        encryptPrivateKey: verifiedKey.encryptPrivateKey,
+        format,
+        workerCount: resolveExportWorkerCount(totalToExport),
+      })
+
       setProgress({
         exported: 0,
         total: totalToExport,
         deleted: 0,
         compressedBytes: 0,
         recordsPerSec: 0,
+        bytesPerSec: 0,
         stopping: false,
       })
 
-      // Pipelined binary prefetch: keep up to 3 chunks downloading in parallel over the
-      // network while the browser decrypts and compresses previously arrived chunks in
-      // strict batch_seq order. Server deletion is only acknowledged AFTER local write.
+      // Full multi-core pipelined architecture:
+      // 1. Up to 6 concurrent binary HTTP fetches saturate cross-ocean bandwidth.
+      // 2. Downloaded ArrayBuffers transfer zero-copy into a multi-core Web Worker pool
+      //    (up to 8 Workers) for parallel E2EE decryption, gunzip, formatting, CRC32 & DEFLATE.
+      // 3. Main thread streams pre-compressed ZIP entries straight to disk in strict batch_seq
+      //    order and only acknowledges server deletion AFTER local write completes.
       const readyToAckSeqs: number[] = []
-      const bufferedChunks = new Map<number, ChatExportDecodedChunk>()
-      const inFlight = new Set<Promise<void>>()
+      const readyParts = new Map<number, PrecompressedArchivePart>()
+      const activeTasks = new Set<Promise<void>>()
+      let fetchInFlightCount = 0
+      let processingInFlightCount = 0
       let nextExpectedSeq = 1
       let serverExhausted = false
       let seenMultiChunk = totalToExport > 20
       let cancelled = false
-      let fetchError: unknown = null
+      let pipelineError: unknown = null
       let writtenTotal = 0
+      let downloadedBytes = 0
       let serverTotalCount = totalToExport
 
       let notifyConsumer: (() => void) | null = null
@@ -340,47 +355,90 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
           notifyConsumer = resolve
         })
 
+      const pool = workerPool
       const launchPrefetches = () => {
         const concurrency = seenMultiChunk ? EXPORT_PREFETCH_CONCURRENCY : 1
         while (
           !serverExhausted &&
           !cancelRequestedRef.current &&
-          fetchError === null &&
-          inFlight.size < concurrency &&
-          inFlight.size + bufferedChunks.size < EXPORT_MAX_BUFFERED_CHUNKS
+          pipelineError === null &&
+          fetchInFlightCount < concurrency &&
+          fetchInFlightCount + processingInFlightCount + readyParts.size <
+            EXPORT_MAX_PIPELINE_CHUNKS
         ) {
           const ackSeqs = readyToAckSeqs.splice(0, readyToAckSeqs.length)
-          const requestPromise = fetchChatRecordsExportChunkBinary({
-            job_token: activeJobToken,
-            ack_delete_last_batch: false,
-            ack_batch_seqs: ackSeqs.length > 0 ? ackSeqs : undefined,
-            batch_size: EXPORT_BATCH_SIZE,
-          })
-            .then((chunk) => {
-              deletedTotal = Math.max(deletedTotal, chunk.deleted_count)
-              if (chunk.total_count > 0) {
-                serverTotalCount = chunk.total_count
+          fetchInFlightCount++
+          const taskPromise = (async () => {
+            let raw
+            try {
+              raw = await fetchChatRecordsExportChunkRaw({
+                job_token: activeJobToken,
+                ack_delete_last_batch: false,
+                ack_batch_seqs: ackSeqs.length > 0 ? ackSeqs : undefined,
+                batch_size: EXPORT_BATCH_SIZE,
+              })
+            } finally {
+              fetchInFlightCount--
+            }
+
+            downloadedBytes += raw.byteLength
+            if (raw.headerDeletedCount !== undefined) {
+              deletedTotal = Math.max(deletedTotal, raw.headerDeletedCount)
+            }
+            if (raw.headerTotalCount && raw.headerTotalCount > 0) {
+              serverTotalCount = raw.headerTotalCount
+            }
+            if (raw.headerHasMore === true) {
+              seenMultiChunk = true
+            } else if (raw.headerHasMore === false) {
+              serverExhausted = true
+            }
+
+            // Immediately kick off the next network fetch while this chunk runs on a Worker core.
+            launchPrefetches()
+
+            if (raw.headerItemCount === 0) {
+              return
+            }
+
+            processingInFlightCount++
+            try {
+              let processed = null
+              if (raw.kind === 'binary' && raw.buffer) {
+                processed = await pool.processBinaryBuffer(raw.buffer)
+              } else if (raw.decoded) {
+                processed = await pool.processDecodedChunk(raw.decoded)
               }
-              if (chunk.has_more) {
+              if (!processed) {
+                return
+              }
+              deletedTotal = Math.max(deletedTotal, processed.deletedCount)
+              if (processed.totalCount > 0) {
+                serverTotalCount = processed.totalCount
+              }
+              if (processed.hasMore) {
                 seenMultiChunk = true
               } else {
                 serverExhausted = true
               }
-              if (chunk.batch_seq > 0 && chunk.items.length > 0) {
-                bufferedChunks.set(chunk.batch_seq, chunk)
+              if (processed.batchSeq > 0 && processed.part) {
+                readyParts.set(processed.batchSeq, processed.part)
               }
-            })
+            } finally {
+              processingInFlightCount--
+            }
+          })()
             .catch((err) => {
-              if (fetchError === null) {
-                fetchError = err
+              if (pipelineError === null) {
+                pipelineError = err
               }
             })
             .finally(() => {
-              inFlight.delete(requestPromise)
+              activeTasks.delete(taskPromise)
               launchPrefetches()
               wakeConsumer()
             })
-          inFlight.add(requestPromise)
+          activeTasks.add(taskPromise)
         }
       }
 
@@ -391,25 +449,18 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
           cancelled = true
           break
         }
-        if (fetchError !== null) {
+        if (pipelineError !== null) {
           break
         }
 
-        const nextChunk = bufferedChunks.get(nextExpectedSeq)
-        if (nextChunk) {
-          bufferedChunks.delete(nextExpectedSeq)
+        const nextPart = readyParts.get(nextExpectedSeq)
+        if (nextPart) {
+          readyParts.delete(nextExpectedSeq)
           const currentSeq = nextExpectedSeq
           nextExpectedSeq++
-          // Immediately refill the download pipeline before spending CPU on decrypt/ZIP.
-          launchPrefetches()
 
-          const decryptedItems = await Promise.all(
-            nextChunk.items.map((item) =>
-              decryptChatRecordBinaryItem(verifiedKey.encryptPrivateKey, item)
-            )
-          )
-          await exporter.appendRecords(decryptedItems)
-          writtenTotal += decryptedItems.length
+          await exporter.appendPrecompressedPart(nextPart)
+          writtenTotal += nextPart.recordCount
           if (deleteAfterExport) {
             readyToAckSeqs.push(currentSeq)
           }
@@ -424,6 +475,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
             deleted: deletedTotal,
             compressedBytes: exporter.writtenCompressedBytes,
             recordsPerSec: Math.round(writtenTotal / elapsedSec),
+            bytesPerSec: Math.round(downloadedBytes / elapsedSec),
             stopping: cancelRequestedRef.current,
           })
 
@@ -431,7 +483,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
           continue
         }
 
-        if (inFlight.size === 0 && !bufferedChunks.has(nextExpectedSeq)) {
+        if (activeTasks.size === 0 && !readyParts.has(nextExpectedSeq)) {
           break
         }
 
@@ -440,12 +492,12 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
 
       wakeConsumerRef.current = null
 
-      if (inFlight.size > 0) {
-        await Promise.allSettled(inFlight)
+      if (activeTasks.size > 0) {
+        await Promise.allSettled(activeTasks)
       }
 
-      if (fetchError !== null && !cancelled) {
-        throw fetchError
+      if (pipelineError !== null && !cancelled) {
+        throw pipelineError
       }
 
       if (cancelled) {
@@ -541,6 +593,8 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
       }
       handleServerError(error, t('Failed to export chat records'))
     } finally {
+      workerPool?.dispose()
+      workerPool = null
       wakeConsumerRef.current = null
       setIsExporting(false)
       setProgress(null)
@@ -552,6 +606,25 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.exported / progress.total) * 100))
       : 0
+
+  const progressMetricsText = (() => {
+    if (!progress) {
+      return ''
+    }
+    const parts: string[] = []
+    if (progress.recordsPerSec > 0) {
+      parts.push(
+        t('{{rate}} records/s', {
+          rate: formatNumber(progress.recordsPerSec, locale),
+        })
+      )
+    }
+    if (progress.bytesPerSec > 0) {
+      parts.push(`${formatArchiveBytes(progress.bytesPerSec)}/s`)
+    }
+    parts.push(formatArchiveBytes(progress.compressedBytes))
+    return parts.join(' · ')
+  })()
 
   return (
     <Dialog
@@ -755,11 +828,7 @@ export function ExportChatRecordsDialog(props: ExportChatRecordsDialogProps) {
                 )}
               </span>
               <span className='text-muted-foreground tabular-nums'>
-                {progress.recordsPerSec > 0
-                  ? `${t('{{rate}} records/s', {
-                      rate: formatNumber(progress.recordsPerSec, locale),
-                    })} · ${formatArchiveBytes(progress.compressedBytes)}`
-                  : formatArchiveBytes(progress.compressedBytes)}
+                {progressMetricsText}
               </span>
             </div>
             <div

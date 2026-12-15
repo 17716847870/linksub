@@ -501,7 +501,21 @@ func FetchChatRecordsExportBatch(
 	hasMore := false
 
 	for len(collected) < maxRows && cursor < maxID {
-		need := min(subPageSize, maxRows-len(collected)+1)
+		remainingRows := maxRows - len(collected) + 1
+		need := min(subPageSize, remainingRows)
+		// Adaptive fetch size: once we know observed average row bytes from the first sub-page,
+		// request only enough rows to fill remaining maxBytes instead of over-fetching and
+		// discarding hundreds of detoasted TOAST payloads from PostgreSQL.
+		if len(collected) > 0 && totalBytes > 0 {
+			remainingBytes := maxBytes - totalBytes
+			if remainingBytes <= 0 {
+				hasMore = cursor < maxID
+				break
+			}
+			avgRowBytes := max(totalBytes/len(collected), 256)
+			estRows := remainingBytes/avgRowBytes + 8
+			need = min(need, max(estRows, 16))
+		}
 		tx := DB.Model(&ChatRecord{}).Where("id > ? AND id <= ?", cursor, maxID)
 		if len(ids) > 0 {
 			tx = tx.Where("id IN ?", ids)

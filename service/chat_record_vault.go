@@ -47,7 +47,7 @@ const (
 	chatVaultExportJobMaxWindow     = 6 * time.Hour
 	chatVaultExportSlotIdleTTL      = 2 * time.Minute
 	chatVaultExportDeleteBatch      = 500
-	chatVaultExportMaxInFlightBatch = 8
+	chatVaultExportMaxInFlightBatch = 24
 	chatVaultChallengeSize          = 32
 	chatVaultE2EEInfo               = "new-api-chat-record-e2ee-v1"
 )
