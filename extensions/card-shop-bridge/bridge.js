@@ -1,5 +1,6 @@
 (() => {
   const CHANNEL = 'new-api-card-shop-bridge';
+  const VERSION = '1.1.0';
   const SUPPORTED_HOSTS = ['https://wzyp.cn', 'https://catfk.com'];
 
   function postToPage(payload) {
@@ -13,9 +14,19 @@
     );
   }
 
+  if (window.__NEW_API_CARD_SHOP_BRIDGE_LOADED__) {
+    postToPage({
+      type: 'READY',
+      version: VERSION,
+      supportedHosts: SUPPORTED_HOSTS,
+    });
+    return;
+  }
+  window.__NEW_API_CARD_SHOP_BRIDGE_LOADED__ = true;
+
   try {
     if (document.documentElement) {
-      document.documentElement.dataset.newApiCardShopBridge = '1.0.0';
+      document.documentElement.dataset.newApiCardShopBridge = VERSION;
     }
   } catch {
     // Ignore early DOM errors before documentElement is ready.
@@ -23,7 +34,7 @@
 
   postToPage({
     type: 'READY',
-    version: '1.0.0',
+    version: VERSION,
     supportedHosts: SUPPORTED_HOSTS,
   });
 

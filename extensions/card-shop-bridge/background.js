@@ -1,5 +1,7 @@
-const EXTENSION_VERSION = '1.0.0';
+const EXTENSION_VERSION = '1.1.0';
 const FETCH_TIMEOUT_MS = 25000;
+const DYNAMIC_SCRIPT_ID = 'new-api-card-shop-bridge-sites';
+const STORAGE_KEY_ORIGINS = 'authorizedOrigins';
 
 const SUPPORTED_HOSTS = [
   'https://wzyp.cn',
@@ -8,7 +10,7 @@ const SUPPORTED_HOSTS = [
 
 const SUPPORTED_HOST_SET = new Set(SUPPORTED_HOSTS);
 
-function normalizeAllowedOrigin(rawUrl) {
+function normalizeHttpOrigin(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return '';
   }
@@ -17,11 +19,142 @@ function normalizeAllowedOrigin(rawUrl) {
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return '';
     }
-    const origin = parsed.origin.toLowerCase();
-    return SUPPORTED_HOST_SET.has(origin) ? origin : '';
+    return parsed.origin.toLowerCase();
   } catch {
     return '';
   }
+}
+
+function normalizeAllowedShopOrigin(rawUrl) {
+  const origin = normalizeHttpOrigin(rawUrl);
+  return SUPPORTED_HOST_SET.has(origin) ? origin : '';
+}
+
+function isLocalDefaultOrigin(origin) {
+  return (
+    origin === 'http://localhost' ||
+    origin.startsWith('http://localhost:') ||
+    origin === 'http://127.0.0.1' ||
+    origin.startsWith('http://127.0.0.1:')
+  );
+}
+
+async function loadAuthorizedOrigins() {
+  const stored = await chrome.storage.local.get(STORAGE_KEY_ORIGINS);
+  const rawList = Array.isArray(stored[STORAGE_KEY_ORIGINS])
+    ? stored[STORAGE_KEY_ORIGINS]
+    : [];
+  const valid = [];
+  for (const item of rawList) {
+    const origin = normalizeHttpOrigin(item);
+    if (!origin || SUPPORTED_HOST_SET.has(origin) || isLocalDefaultOrigin(origin)) {
+      continue;
+    }
+    const granted = await chrome.permissions.contains({
+      origins: [`${origin}/*`],
+    });
+    if (granted && !valid.includes(origin)) {
+      valid.push(origin);
+    }
+  }
+  if (valid.length !== rawList.length) {
+    await chrome.storage.local.set({ [STORAGE_KEY_ORIGINS]: valid });
+  }
+  return valid;
+}
+
+async function syncDynamicContentScripts() {
+  const origins = await loadAuthorizedOrigins();
+  const existing = await chrome.scripting.getRegisteredContentScripts({
+    ids: [DYNAMIC_SCRIPT_ID],
+  });
+
+  if (origins.length === 0) {
+    if (existing.length > 0) {
+      await chrome.scripting.unregisterContentScripts({
+        ids: [DYNAMIC_SCRIPT_ID],
+      });
+    }
+    return origins;
+  }
+
+  const matches = origins.map((origin) => `${origin}/*`);
+  if (existing.length > 0) {
+    await chrome.scripting.updateContentScripts([
+      {
+        id: DYNAMIC_SCRIPT_ID,
+        matches,
+        js: ['bridge.js'],
+        runAt: 'document_start',
+        persistAcrossSessions: true,
+      },
+    ]);
+  } else {
+    await chrome.scripting.registerContentScripts([
+      {
+        id: DYNAMIC_SCRIPT_ID,
+        matches,
+        js: ['bridge.js'],
+        runAt: 'document_start',
+        persistAcrossSessions: true,
+      },
+    ]);
+  }
+  return origins;
+}
+
+async function handleRegisterOrigin(payload) {
+  const origin = normalizeHttpOrigin(payload && payload.origin);
+  if (!origin || SUPPORTED_HOST_SET.has(origin)) {
+    return { ok: false, message: '不支持授权该地址' };
+  }
+  if (!isLocalDefaultOrigin(origin)) {
+    const granted = await chrome.permissions.contains({
+      origins: [`${origin}/*`],
+    });
+    if (!granted) {
+      return { ok: false, message: '浏览器未授予该站点权限' };
+    }
+    const existing = await loadAuthorizedOrigins();
+    if (!existing.includes(origin)) {
+      await chrome.storage.local.set({
+        [STORAGE_KEY_ORIGINS]: [...existing, origin],
+      });
+    }
+    await syncDynamicContentScripts();
+  }
+
+  const tabId = Number(payload && payload.tabId);
+  if (Number.isInteger(tabId) && tabId > 0) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['bridge.js'],
+      });
+    } catch {
+      // Tab may have navigated away; dynamic script will still load on next visit.
+    }
+  }
+
+  const origins = await loadAuthorizedOrigins();
+  return { ok: true, origins };
+}
+
+async function handleRemoveOrigin(payload) {
+  const origin = normalizeHttpOrigin(payload && payload.origin);
+  if (!origin) {
+    return { ok: false, message: '无效站点地址' };
+  }
+  const existing = await loadAuthorizedOrigins();
+  const next = existing.filter((item) => item !== origin);
+  await chrome.storage.local.set({ [STORAGE_KEY_ORIGINS]: next });
+  try {
+    await chrome.permissions.remove({ origins: [`${origin}/*`] });
+  } catch {
+    // Ignore if already removed.
+  }
+  await syncDynamicContentScripts();
+  return { ok: true, origins: next };
 }
 
 async function getMerchantToken(origin) {
@@ -120,7 +253,7 @@ async function postCardShopJson(origin, path, payload, token) {
 }
 
 async function handleListProducts(payload) {
-  const origin = normalizeAllowedOrigin(payload && payload.baseUrl);
+  const origin = normalizeAllowedShopOrigin(payload && payload.baseUrl);
   if (!origin) {
     return {
       ok: false,
@@ -225,7 +358,7 @@ async function handleListProducts(payload) {
 }
 
 async function handleAddCards(payload) {
-  const origin = normalizeAllowedOrigin(payload && payload.baseUrl);
+  const origin = normalizeAllowedShopOrigin(payload && payload.baseUrl);
   if (!origin) {
     return {
       ok: false,
@@ -340,13 +473,23 @@ async function handleCheckStatus() {
       loggedIn: Boolean(token),
     });
   }
+  const authorizedOrigins = await loadAuthorizedOrigins();
   return {
     ok: true,
     version: EXTENSION_VERSION,
     supportedHosts: SUPPORTED_HOSTS,
     shops,
+    authorizedOrigins,
   };
 }
+
+chrome.runtime.onInstalled.addListener(() => {
+  void syncDynamicContentScripts().catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void syncDynamicContentScripts().catch(() => {});
+});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) {
@@ -368,6 +511,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         case 'CHECK_STATUS':
           sendResponse(await handleCheckStatus());
+          return;
+        case 'REGISTER_ORIGIN':
+          sendResponse(await handleRegisterOrigin(message.payload));
+          return;
+        case 'REMOVE_ORIGIN':
+          sendResponse(await handleRemoveOrigin(message.payload));
           return;
         case 'LIST_PRODUCTS':
           sendResponse(await handleListProducts(message.payload));

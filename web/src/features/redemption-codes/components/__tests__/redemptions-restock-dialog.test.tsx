@@ -59,9 +59,9 @@ describe('card-shop helpers', () => {
 
   it('builds redemption code name and bookmarklet URL', () => {
     expect(buildRestockRedemptionName('云猫卡网', '10元')).toBe('云猫卡网10元')
-    const url = buildCardShopBookmarklet('https://linksub.fun/', 3, 'sec-abc')
+    const url = buildCardShopBookmarklet('https://example.com/', 3, 'sec-abc')
     expect(url.startsWith('javascript:')).toBe(true)
-    expect(url).toContain('https://linksub.fun/api/card_shop_sync/3')
+    expect(url).toContain('https://example.com/api/card_shop_sync/3')
     expect(url).toContain('sec-abc')
   })
 })

@@ -14,7 +14,7 @@
       body {
         margin: 0;
         padding: 14px;
-        width: 320px;
+        width: 340px;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 13px;
         line-height: 1.45;
@@ -41,8 +41,14 @@
         font-size: 11px;
         opacity: 0.65;
       }
+      .section-title {
+        margin: 12px 0 6px;
+        font-size: 11px;
+        font-weight: 600;
+        opacity: 0.7;
+      }
       .desc {
-        margin: 0 0 12px;
+        margin: 0 0 10px;
         font-size: 12px;
         opacity: 0.78;
       }
@@ -66,22 +72,31 @@
           background: rgba(30, 41, 59, 0.8);
         }
       }
-      .shop-info {
+      .info {
+        min-width: 0;
+        flex: 1;
         display: flex;
         flex-direction: column;
         gap: 2px;
       }
-      .shop-name {
+      .name {
         font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
-      .shop-host {
+      .sub {
         font-size: 11px;
         opacity: 0.65;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .actions {
         display: flex;
         align-items: center;
         gap: 6px;
+        flex-shrink: 0;
       }
       .badge {
         font-size: 11px;
@@ -117,27 +132,67 @@
       button:hover {
         background: rgba(148, 163, 184, 0.16);
       }
+      button.primary {
+        border-color: #2563eb;
+        background: #2563eb;
+        color: #ffffff;
+        font-weight: 500;
+      }
+      button.primary:hover {
+        background: #1d4ed8;
+      }
+      button.danger {
+        color: #dc2626;
+      }
+      @media (prefers-color-scheme: dark) {
+        button.danger {
+          color: #f87171;
+        }
+      }
+      .empty {
+        font-size: 11px;
+        opacity: 0.68;
+        padding: 6px 2px;
+      }
+      .status-msg {
+        margin-top: 6px;
+        font-size: 11px;
+        min-height: 16px;
+        color: #059669;
+      }
+      @media (prefers-color-scheme: dark) {
+        .status-msg {
+          color: #34d399;
+        }
+      }
       .footer {
-        margin-top: 12px;
+        margin-top: 10px;
         display: flex;
         align-items: center;
         justify-content: space-between;
         font-size: 11px;
-        opacity: 0.75;
+        opacity: 0.78;
       }
     </style>
   </head>
   <body>
     <div class="header">
       <div class="title">New API 卡网本地补货助手</div>
-      <div class="ver" id="version">v1.0.0</div>
+      <div class="ver" id="version">v1.1.0</div>
     </div>
     <p class="desc">
-      在当前浏览器登录对应卡网商家后台后，回到 New API「卡网补货」弹窗即可通过本机网络实时查库存并一键补货。
+      打开你的 New API 后台点击「授权当前站点」，并在当前浏览器登录卡网商家后台，即可通过本机网络查库存并一键补货。
     </p>
+
+    <div class="section-title">New API 站点授权</div>
+    <div class="list" id="site-auth"></div>
+    <div class="status-msg" id="status-msg"></div>
+
+    <div class="section-title">卡网登录状态</div>
     <div class="list" id="shop-list"></div>
+
     <div class="footer">
-      <span>已授权：linksub.fun / localhost</span>
+      <span>本地 localhost 默认可用</span>
       <button type="button" id="refresh-btn">刷新状态</button>
     </div>
     <script src="popup.js"></script>
