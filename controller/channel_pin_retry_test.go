@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -351,6 +352,317 @@ func TestChannelOpsReportsDynamicProtectionSwitch(t *testing.T) {
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 			require.True(t, response.Success)
 			assert.Equal(t, model.CurrentRequestPolicy().DynamicChannelProtectionEnabled && channelSwitch == "true", response.Data.RequestPolicy.Enabled)
+		})
+	}
+}
+
+func TestUserGroupChannelPinningDatabaseMatrix(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			dsn := ""
+			if dialect.env != "" {
+				dsn = os.Getenv(dialect.env)
+				if dsn == "" {
+					t.Skipf("%s not configured", dialect.env)
+				}
+			}
+			db := modelManagementDB(t, dialect.kind, dsn)
+			// Verify AutoMigrate idempotency on a second migration pass.
+			require.NoError(t, db.AutoMigrate(&model.UserGroupChannel{}, &model.CasbinRule{}, &model.AuthzRole{}))
+			require.NoError(t, authz.Init(db))
+
+			previousGroups := setting.UserUsableGroups2JSONString()
+			previousMaxGroups := setting.GetMaxTokenAutoGroups()
+			previousRatios, err := common.Marshal(ratio_setting.GetGroupRatioCopy())
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousGroups))
+				require.NoError(t, setting.UpdateMaxTokenAutoGroups(fmt.Sprint(previousMaxGroups)))
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(string(previousRatios)))
+				model.SyncUserGroupChannelCache()
+			})
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
+			require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+
+			// Seed channels:
+			// #100 (default, high priority 100): supports gpt-4o and gemini-2.5-pro
+			// #101 (default, low priority 1): supports gpt-4o only (will be pinned for user)
+			// #102 (vip, priority 50): supports claude-sonnet-4 only
+			ch100 := model.Channel{
+				Id: 100, Name: "default-primary", Type: constant.ChannelTypeOpenAI,
+				Key: "secret-key-100", Status: common.ChannelStatusEnabled,
+				Models: "gpt-4o,gemini-2.5-pro", Group: "default",
+				Priority: common.GetPointer(int64(100)), Weight: common.GetPointer(uint(1)),
+			}
+			ch101 := model.Channel{
+				Id: 101, Name: "default-pinned", Type: constant.ChannelTypeOpenAI,
+				Key: "secret-key-101", Status: common.ChannelStatusEnabled,
+				Models: "gpt-4o", Group: "default",
+				Priority: common.GetPointer(int64(1)), Weight: common.GetPointer(uint(1)),
+			}
+			ch102 := model.Channel{
+				Id: 102, Name: "vip-only", Type: constant.ChannelTypeOpenAI,
+				Key: "secret-key-102", Status: common.ChannelStatusEnabled,
+				Models: "claude-sonnet-4", Group: "vip",
+				Priority: common.GetPointer(int64(50)), Weight: common.GetPointer(uint(1)),
+			}
+			for _, ch := range []*model.Channel{&ch100, &ch101, &ch102} {
+				require.NoError(t, db.Create(ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+
+			// Seed bound user (#201) and unbound user (#202)
+			boundUser := model.User{
+				Id: 201, Username: "pinned_user", Password: "hashed-password",
+				DisplayName: "Pinned User", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+				Group: "default", AffCode: "PIN1",
+			}
+			unboundUser := model.User{
+				Id: 202, Username: "normal_user", Password: "hashed-password",
+				DisplayName: "Normal User", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+				Group: "default", AffCode: "NOR1",
+			}
+			require.NoError(t, db.Create(&boundUser).Error)
+			require.NoError(t, db.Create(&unboundUser).Error)
+
+			// 1) Admin API: GET /api/user/channel_options excludes secrets
+			optW := httptest.NewRecorder()
+			optC, _ := gin.CreateTestContext(optW)
+			optC.Request = httptest.NewRequest(http.MethodGet, "/api/user/channel_options", nil)
+			GetUserChannelOptions(optC)
+			require.Equal(t, http.StatusOK, optW.Code)
+			assert.NotContains(t, optW.Body.String(), "secret-key-100")
+			assert.NotContains(t, optW.Body.String(), "secret-key-101")
+			var optResp struct {
+				Success bool                         `json:"success"`
+				Data    []model.ChannelOptionSummary `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(optW.Body.Bytes(), &optResp))
+			require.True(t, optResp.Success)
+			require.Len(t, optResp.Data, 3)
+
+			// 2) Admin API: PUT /api/user/ rejects invalid bindings
+			for _, badBody := range []string{
+				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"auto":101}}`,
+				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":99999}}`,
+				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":102}}`,
+			} {
+				badW := httptest.NewRecorder()
+				badC, _ := gin.CreateTestContext(badW)
+				badC.Set("id", 1)
+				badC.Set("role", common.RoleRootUser)
+				badC.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(badBody))
+				badC.Request.Header.Set("Content-Type", "application/json")
+				UpdateUser(badC)
+				var badResp struct {
+					Success bool `json:"success"`
+				}
+				require.NoError(t, common.Unmarshal(badW.Body.Bytes(), &badResp))
+				assert.False(t, badResp.Success, "expected invalid payload rejected: %s", badBody)
+			}
+
+			// 3) Admin API: PUT /api/user/ saves valid default -> #101 binding
+			saveW := httptest.NewRecorder()
+			saveC, _ := gin.CreateTestContext(saveW)
+			saveC.Set("id", 1)
+			saveC.Set("role", common.RoleRootUser)
+			saveC.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":101}}`))
+			saveC.Request.Header.Set("Content-Type", "application/json")
+			UpdateUser(saveC)
+			var saveResp struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(saveW.Body.Bytes(), &saveResp))
+			require.True(t, saveResp.Success, saveResp.Message)
+
+			// Re-run AutoMigrate with existing rows to prove upgrade idempotency & data preservation.
+			require.NoError(t, db.AutoMigrate(&model.UserGroupChannel{}))
+
+			// 4) Admin GET /api/user/:id returns bindings; regular user buildSelfUserData NEVER exposes bindings
+			getW := httptest.NewRecorder()
+			getC, _ := gin.CreateTestContext(getW)
+			getC.Set("id", 1)
+			getC.Set("role", common.RoleRootUser)
+			getC.Params = gin.Params{{Key: "id", Value: "201"}}
+			getC.Request = httptest.NewRequest(http.MethodGet, "/api/user/201", nil)
+			GetUser(getC)
+			var getResp struct {
+				Success bool       `json:"success"`
+				Data    model.User `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(getW.Body.Bytes(), &getResp))
+			require.True(t, getResp.Success)
+			assert.Equal(t, map[string]int{"default": 101}, getResp.Data.GroupChannelBindings)
+
+			selfData := buildSelfUserData(&getResp.Data)
+			_, leaked := selfData["group_channel_bindings"]
+			assert.False(t, leaked, "GET /api/user/self must never expose group_channel_bindings")
+
+			// Target user's own /api/audit/self must never show admin channel binding edits.
+			selfAuditLogs, _, err := model.GetAuditLogs(model.AuditLogFilter{UserId: boundUser.Id, SelfView: true}, 0, 20, common.RoleCommonUser)
+			require.NoError(t, err)
+			assert.Empty(t, selfAuditLogs, "target user self audit log must not expose admin group channel pinning")
+
+			// 5) Routing behavior across both MemoryCacheEnabled = false and true
+			upstreamErr := types.NewOpenAIError(errors.New("upstream 500"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
+			for _, cached := range []bool{false, true} {
+				t.Run(fmt.Sprintf("cache=%t", cached), func(t *testing.T) {
+					common.MemoryCacheEnabled = cached
+					model.InitChannelCache()
+					model.SyncUserGroupChannelCache()
+
+					// 5a. Unbound user gets highest-priority channel #100
+					ctxNormal := newPinRetryContext()
+					ctxNormal.Set("id", unboundUser.Id)
+					common.SetContextKey(ctxNormal, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxNormal, constant.ContextKeyUsingGroup, "default")
+					selected, _, selectErr := service.SelectChannelForRequest(ctxNormal, "gpt-4o", &service.RetryParam{Ctx: ctxNormal, TokenGroup: "default", ModelName: "gpt-4o"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 100, selected.Id)
+
+					// 5b. Bound user requesting supported model (gpt-4o) strictly locks to #101 & suppresses retries
+					ctxPinned := newPinRetryContext()
+					ctxPinned.Set("id", boundUser.Id)
+					common.SetContextKey(ctxPinned, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxPinned, constant.ContextKeyUsingGroup, "default")
+					selected, _, selectErr = service.SelectChannelForRequest(ctxPinned, "gpt-4o", &service.RetryParam{Ctx: ctxPinned, TokenGroup: "default", ModelName: "gpt-4o"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 101, selected.Id)
+					assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}, service.DecideRelayRetry(ctxPinned, upstreamErr, 2))
+
+					// 5c. Bound user requesting UNSUPPORTED model (gemini-2.5-pro) falls back to sibling #100 & retries work
+					ctxFallback := newPinRetryContext()
+					ctxFallback.Set("id", boundUser.Id)
+					common.SetContextKey(ctxFallback, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxFallback, constant.ContextKeyUsingGroup, "default")
+					selected, _, selectErr = service.SelectChannelForRequest(ctxFallback, "gemini-2.5-pro", &service.RetryParam{Ctx: ctxFallback, TokenGroup: "default", ModelName: "gemini-2.5-pro"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 100, selected.Id)
+					assert.Equal(t, "retry", service.DecideRelayRetry(ctxFallback, upstreamErr, 2).Action)
+
+					// 5d. Multi-turn context reuse (Responses WebSocket): pinned turn then fallback turn on same context
+					selected, _, selectErr = service.SelectChannelForRequest(ctxPinned, "gemini-2.5-pro", &service.RetryParam{Ctx: ctxPinned, TokenGroup: "default", ModelName: "gemini-2.5-pro"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 100, selected.Id, "stale user-group pin must clear on subsequent model selection")
+
+					// 5e. Unbound group ("vip") routes normally
+					ctxVIP := newPinRetryContext()
+					ctxVIP.Set("id", boundUser.Id)
+					common.SetContextKey(ctxVIP, constant.ContextKeyUserGroup, "vip")
+					common.SetContextKey(ctxVIP, constant.ContextKeyUsingGroup, "vip")
+					selected, _, selectErr = service.SelectChannelForRequest(ctxVIP, "claude-sonnet-4", &service.RetryParam{Ctx: ctxVIP, TokenGroup: "vip", ModelName: "claude-sonnet-4"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 102, selected.Id)
+
+					// 5f. Auto group: [vip, default] -> gpt-4o skips vip (unsupported) and locks to default's #101
+					ctxAutoPin := newPinRetryContext()
+					ctxAutoPin.Set("id", boundUser.Id)
+					common.SetContextKey(ctxAutoPin, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxAutoPin, constant.ContextKeyUsingGroup, "auto")
+					common.SetContextKey(ctxAutoPin, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+					selected, selectGroup, selectErr := service.SelectChannelForRequest(ctxAutoPin, "gpt-4o", &service.RetryParam{Ctx: ctxAutoPin, TokenGroup: "auto", ModelName: "gpt-4o"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 101, selected.Id)
+					assert.Equal(t, "default", selectGroup)
+					assert.Equal(t, "default", common.GetContextKeyString(ctxAutoPin, constant.ContextKeyAutoGroup))
+
+					// 5g. Auto group: [vip, default] -> claude-sonnet-4 stays in higher-priority vip (#102)
+					ctxAutoVip := newPinRetryContext()
+					ctxAutoVip.Set("id", boundUser.Id)
+					common.SetContextKey(ctxAutoVip, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxAutoVip, constant.ContextKeyUsingGroup, "auto")
+					common.SetContextKey(ctxAutoVip, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+					selected, _, selectErr = service.SelectChannelForRequest(ctxAutoVip, "claude-sonnet-4", &service.RetryParam{Ctx: ctxAutoVip, TokenGroup: "auto", ModelName: "claude-sonnet-4"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 102, selected.Id)
+
+					// 5h. Explicit PinSourceToken (Rank 0) overrides user-group pin (Rank 20)
+					ctxTokenPin := newPinRetryContext()
+					ctxTokenPin.Set("id", boundUser.Id)
+					common.SetContextKey(ctxTokenPin, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxTokenPin, constant.ContextKeyUsingGroup, "default")
+					service.GetChannelConstraints(ctxTokenPin).AddPin(dto.ChannelPin{
+						ChannelId: 100,
+						Source:    dto.PinSourceToken,
+						Rank:      dto.PinRankToken,
+						RetryMode: dto.PinRetrySingleAttempt,
+					})
+					selected, _, selectErr = service.SelectChannelForRequest(ctxTokenPin, "gpt-4o", &service.RetryParam{Ctx: ctxTokenPin, TokenGroup: "default", ModelName: "gpt-4o"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 100, selected.Id)
+
+					// 5i. Strict lock when pinned channel is DISABLED: NEVER fall back to enabled sibling #100!
+					require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 101).Update("status", common.ChannelStatusManuallyDisabled).Error)
+					require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", 101).Update("enabled", false).Error)
+					model.InitChannelCache()
+
+					ctxDisabled := newPinRetryContext()
+					ctxDisabled.Set("id", boundUser.Id)
+					common.SetContextKey(ctxDisabled, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxDisabled, constant.ContextKeyUsingGroup, "default")
+					selected, _, selectErr = service.SelectChannelForRequest(ctxDisabled, "gpt-4o", &service.RetryParam{Ctx: ctxDisabled, TokenGroup: "default", ModelName: "gpt-4o"})
+					assert.Nil(t, selected)
+					require.NotNil(t, selectErr, "disabled pinned channel must fail directly instead of failing over to sibling #100")
+					assert.Equal(t, http.StatusServiceUnavailable, selectErr.StatusCode, "must return generic 503 instead of 403 channel-disabled")
+					assert.Equal(t, i18n.MsgDistributorNoAvailableChannel, selectErr.MessageID, "must not reveal that user was pinned to a disabled channel")
+					assert.True(t, selectErr.NoAvailableChannel)
+
+					// Unsupported model STILL falls back to sibling #100 even while pinned #101 is disabled!
+					ctxDisabledFallback := newPinRetryContext()
+					ctxDisabledFallback.Set("id", boundUser.Id)
+					common.SetContextKey(ctxDisabledFallback, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctxDisabledFallback, constant.ContextKeyUsingGroup, "default")
+					selected, _, selectErr = service.SelectChannelForRequest(ctxDisabledFallback, "gemini-2.5-pro", &service.RetryParam{Ctx: ctxDisabledFallback, TokenGroup: "default", ModelName: "gemini-2.5-pro"})
+					require.Nil(t, selectErr)
+					require.NotNil(t, selected)
+					assert.Equal(t, 100, selected.Id)
+
+					// Restore #101 enabled for next cache iteration
+					require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 101).Update("status", common.ChannelStatusEnabled).Error)
+					require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", 101).Update("enabled", true).Error)
+				})
+			}
+
+			// 6) Omitting group_channel_bindings on PUT /api/user/ preserves existing bindings; sending {} clears them
+			keepW := httptest.NewRecorder()
+			keepC, _ := gin.CreateTestContext(keepW)
+			keepC.Set("id", 1)
+			keepC.Set("role", common.RoleRootUser)
+			keepC.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(`{"id":201,"username":"pinned_user","display_name":"Pinned User Updated","group":"default"}`))
+			keepC.Request.Header.Set("Content-Type", "application/json")
+			UpdateUser(keepC)
+			preserved, err := model.GetUserGroupChannelsFromDB(201)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]int{"default": 101}, preserved)
+
+			clearW := httptest.NewRecorder()
+			clearC, _ := gin.CreateTestContext(clearW)
+			clearC.Set("id", 1)
+			clearC.Set("role", common.RoleRootUser)
+			clearC.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(`{"id":201,"username":"pinned_user","display_name":"Pinned User Updated","group":"default","group_channel_bindings":{}}`))
+			clearC.Request.Header.Set("Content-Type", "application/json")
+			UpdateUser(clearC)
+			cleared, err := model.GetUserGroupChannelsFromDB(201)
+			require.NoError(t, err)
+			assert.Empty(t, cleared)
+
+			// 7) Deleting a bound channel cleans up its user_group_channels rows
+			require.NoError(t, model.ReplaceUserGroupChannelsWithTx(db, 201, map[string]int{"default": 101}, 1))
+			require.NoError(t, ch101.Delete())
+			afterDelete, err := model.GetUserGroupChannelsFromDB(201)
+			require.NoError(t, err)
+			assert.Empty(t, afterDelete)
 		})
 	}
 }

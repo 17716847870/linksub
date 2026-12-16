@@ -398,6 +398,7 @@ func migrateDB() error {
 		&ChatRecord{},
 		&ChatRecordTarget{},
 		&ChatRecordVault{},
+		&UserGroupChannel{},
 	)
 	if err != nil {
 		return err

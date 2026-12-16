@@ -25,6 +25,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
   User,
+  UserChannelOption,
   GetUsersParams,
   GetUsersResponse,
   SearchUsersParams,
@@ -206,6 +207,16 @@ export async function resetUserTwoFA(
  */
 export async function getGroups(): Promise<ApiResponse<string[]>> {
   const res = await api.get('/api/group/')
+  return res.data
+}
+
+/**
+ * Get lightweight channel metadata for per-user group channel pinning
+ */
+export async function getUserChannelOptions(): Promise<
+  ApiResponse<UserChannelOption[]>
+> {
+  const res = await api.get('/api/user/channel_options')
   return res.data
 }
 

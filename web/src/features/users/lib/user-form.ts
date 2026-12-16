@@ -27,11 +27,20 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import { type UserFormData, type User } from '../types'
+import type { UserFormData, User } from '../types'
 
 // ============================================================================
 // Form Schema
 // ============================================================================
+
+export const groupChannelBindingRowSchema = z.object({
+  group: z.string(),
+  channel_id: z.number().int().nonnegative(),
+})
+
+export type GroupChannelBindingRow = z.infer<
+  typeof groupChannelBindingRowSchema
+>
 
 export const userFormSchema = z.object({
   username: z.string().min(1, 'Username is required'),
@@ -44,6 +53,7 @@ export const userFormSchema = z.object({
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
+  group_channel_bindings: z.array(groupChannelBindingRowSchema).optional(),
 })
 
 export type UserFormValues = z.infer<typeof userFormSchema>
@@ -62,6 +72,7 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
   remark: '',
   // Filled against the backend catalog at render time; see UsersMutateDrawer.
   admin_permissions: {},
+  group_channel_bindings: [],
 }
 
 // ============================================================================
@@ -102,6 +113,14 @@ export function transformFormDataToPayload(
     payload.group = data.group
     payload.remark = data.remark || undefined
     payload.id = userId
+    const bindings: Record<string, number> = {}
+    for (const row of data.group_channel_bindings ?? []) {
+      const normalizedGroup = row.group.trim()
+      if (normalizedGroup && row.channel_id > 0) {
+        bindings[normalizedGroup] = row.channel_id
+      }
+    }
+    payload.group_channel_bindings = bindings
   }
 
   return payload
@@ -113,6 +132,13 @@ export function transformFormDataToPayload(
  * the catalog at render time in UsersMutateDrawer.
  */
 export function transformUserToFormDefaults(user: User): UserFormValues {
+  const bindings: GroupChannelBindingRow[] = Object.entries(
+    user.group_channel_bindings ?? {}
+  )
+    .filter(([group, channelId]) => group.trim() !== '' && channelId > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([group, channel_id]) => ({ group, channel_id }))
+
   return {
     username: user.username,
     display_name: user.display_name,
@@ -122,5 +148,6 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     group: user.group || DEFAULT_GROUP,
     remark: user.remark || '',
     admin_permissions: user.admin_permissions ?? {},
+    group_channel_bindings: bindings,
   }
 }

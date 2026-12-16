@@ -515,6 +515,9 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if err := tx.Commit().Error; err != nil {
 		return 0, err
 	}
+	if DB.Migrator().HasTable(&UserGroupChannel{}) {
+		_ = DeleteUserGroupChannelsByChannelIDs(ids)
+	}
 	return deletedCount, nil
 }
 
@@ -690,6 +693,9 @@ func (channel *Channel) Delete() error {
 		return err
 	}
 	err = channel.DeleteAbilities()
+	if err == nil && DB.Migrator().HasTable(&UserGroupChannel{}) {
+		_ = DeleteUserGroupChannelsByChannelID(channel.Id)
+	}
 	return err
 }
 

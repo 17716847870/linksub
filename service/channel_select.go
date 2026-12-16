@@ -17,6 +17,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+var ErrUserGroupPinnedUnavailable = errors.New("user group pinned channel unavailable")
+
 func GetChannelConstraints(c *gin.Context) *dto.ChannelConstraints {
 	if c == nil {
 		return &dto.ChannelConstraints{}
@@ -132,6 +134,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		if PrepareChannelCircuit(param.Ctx, channel, param.ModelName) {
 			return channel, group, nil
 		}
+		if constraints.SuppressesRetry() {
+			return nil, group, ErrDynamicChannelsUnavailable
+		}
 		excluded = append(excluded, channel.Id)
 	}
 	return nil, param.TokenGroup, nil
@@ -162,8 +167,28 @@ func selectRandomChannelCandidate(param *RetryParam) (*model.Channel, string, er
 			}
 		}
 
+		userBindings := model.GetUserGroupChannels(param.Ctx.GetInt("id"))
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
+			if boundChannelID := userBindings[autoGroup]; boundChannelID > 0 {
+				if boundChannel, getErr := model.CacheGetChannel(boundChannelID); getErr == nil && model.ChannelDeclaresGroupModel(boundChannel, autoGroup, param.ModelName) {
+					GetChannelConstraints(param.Ctx).AddPin(dto.ChannelPin{
+						ChannelId: boundChannelID,
+						Source:    dto.PinSourceUserGroup,
+						Rank:      dto.PinRankUserGroup,
+						RetryMode: dto.PinRetrySingleAttempt,
+					})
+					if boundChannel.Status != common.ChannelStatusEnabled {
+						return nil, autoGroup, ErrUserGroupPinnedUnavailable
+					}
+					if ok, _ := model.ChannelSatisfiesFilters(boundChannel, param.ModelName, filters); !ok {
+						return nil, autoGroup, ErrUserGroupPinnedUnavailable
+					}
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+					return boundChannel, autoGroup, nil
+				}
+			}
 			// Calculate priorityRetry for current group
 			// 计算当前分组的 priorityRetry
 			groupRetry := param.GetRetry()
@@ -328,6 +353,11 @@ type ChannelSelectError struct {
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
+	constraints.RemovePinsBySource(dto.PinSourceUserGroup)
+	pinSelectGroup := ""
+	if _, found, _ := constraints.ResolvedPin(); !found && retry != nil {
+		pinSelectGroup = applyUserGroupChannelPin(c, modelName, retry.TokenGroup, constraints)
+	}
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
 			logger.LogWarn(c, common.LogText(
@@ -337,22 +367,31 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 		channel, err := model.CacheGetChannel(pin.ChannelId)
 		if err != nil {
-			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
+			if pin.Source == dto.PinSourceUserGroup {
+				return nil, pinSelectGroup, hiddenUserGroupPinUnavailable(c, pinSelectGroup, modelName)
+			}
+			return nil, pinSelectGroup, pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
 		if channel.Status != common.ChannelStatusEnabled {
-			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
+			if pin.Source == dto.PinSourceUserGroup {
+				return nil, pinSelectGroup, hiddenUserGroupPinUnavailable(c, pinSelectGroup, modelName)
+			}
+			return nil, pinSelectGroup, pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
-			return nil, "", &ChannelSelectError{
+			if pin.Source == dto.PinSourceUserGroup {
+				return nil, pinSelectGroup, hiddenUserGroupPinUnavailable(c, pinSelectGroup, modelName)
+			}
+			return nil, pinSelectGroup, &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
 				Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},
 				FilterKind: kind, Channel: channel,
 			}
 		}
 		if !PrepareChannelCircuit(c, channel, modelName) {
-			return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, MessageID: "channel.circuit.unavailable", Code: "channel_circuit_open"}
+			return nil, pinSelectGroup, &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, MessageID: "channel.circuit.unavailable", Code: "channel_circuit_open"}
 		}
-		return channel, "", nil
+		return channel, pinSelectGroup, nil
 	}
 
 	usingGroup := retry.TokenGroup
@@ -402,6 +441,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if errors.Is(err, ErrDynamicChannelsUnavailable) {
 				return nil, selectGroup, &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, MessageID: "channel.circuit.unavailable", Code: "channel_circuit_open"}
 			}
+			if errors.Is(err, ErrUserGroupPinnedUnavailable) {
+				return nil, selectGroup, hiddenUserGroupPinUnavailable(c, selectGroup, modelName)
+			}
 			showGroup := usingGroup
 			if usingGroup == "auto" {
 				showGroup = fmt.Sprintf("auto(%s)", selectGroup)
@@ -426,6 +468,84 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 	return channel, selectGroup, nil
+}
+
+// applyUserGroupChannelPin applies a strict per-user group->channel pin when
+// the user has configured a channel for usingGroup (or the first matching auto
+// sub-group) and that channel declares support for modelName in that group.
+// When the bound channel does not support modelName, no pin is added so normal
+// group routing takes over.
+func applyUserGroupChannelPin(c *gin.Context, modelName string, usingGroup string, constraints *dto.ChannelConstraints) string {
+	if c == nil || modelName == "" || usingGroup == "" || constraints == nil {
+		return ""
+	}
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		return ""
+	}
+	bindings := model.GetUserGroupChannels(userID)
+	if len(bindings) == 0 {
+		return ""
+	}
+
+	if usingGroup == "auto" {
+		userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+		autoGroups := GetRequestAutoGroups(c, userGroup)
+		for i, autoGroup := range autoGroups {
+			if boundChannelID := bindings[autoGroup]; boundChannelID > 0 {
+				if boundChannel, err := model.CacheGetChannel(boundChannelID); err == nil && model.ChannelDeclaresGroupModel(boundChannel, autoGroup, modelName) {
+					common.SetContextKey(c, constant.ContextKeyAutoGroup, autoGroup)
+					common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, i)
+					constraints.AddPin(dto.ChannelPin{
+						ChannelId: boundChannelID,
+						Source:    dto.PinSourceUserGroup,
+						Rank:      dto.PinRankUserGroup,
+						RetryMode: dto.PinRetrySingleAttempt,
+					})
+					return autoGroup
+				}
+			}
+			// If this higher-priority auto group already has normal eligible channels
+			// for modelName, do not skip ahead to a lower-priority group's pin.
+			if candidate, _ := model.GetRandomSatisfiedChannel(autoGroup, modelName, 0, constraints.Filters); candidate != nil {
+				return ""
+			}
+		}
+		return ""
+	}
+
+	boundChannelID := bindings[usingGroup]
+	if boundChannelID <= 0 {
+		return ""
+	}
+	boundChannel, err := model.CacheGetChannel(boundChannelID)
+	if err != nil || !model.ChannelDeclaresGroupModel(boundChannel, usingGroup, modelName) {
+		return ""
+	}
+	constraints.AddPin(dto.ChannelPin{
+		ChannelId: boundChannelID,
+		Source:    dto.PinSourceUserGroup,
+		Rank:      dto.PinRankUserGroup,
+		RetryMode: dto.PinRetrySingleAttempt,
+	})
+	return usingGroup
+}
+
+// hiddenUserGroupPinUnavailable returns the standard group-level 503
+// NoAvailableChannel error so end users cannot tell a request was bound to a
+// specific channel.
+func hiddenUserGroupPinUnavailable(c *gin.Context, fallbackGroup string, modelName string) *ChannelSelectError {
+	displayGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if displayGroup == "" {
+		displayGroup = fallbackGroup
+	}
+	return &ChannelSelectError{
+		StatusCode:         http.StatusServiceUnavailable,
+		Code:               types.ErrorCodeModelNotFound,
+		MessageID:          i18n.MsgDistributorNoAvailableChannel,
+		Params:             map[string]any{"Group": displayGroup, "Model": modelName},
+		NoAvailableChannel: true,
+	}
 }
 
 // Origin-task pins report a fixed code so task polling can tell a retired

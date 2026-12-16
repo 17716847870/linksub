@@ -25,6 +25,8 @@ export { getUserActionMessage } from './user-actions'
 // Form Utilities
 // ============================================================================
 export {
+  groupChannelBindingRowSchema,
+  type GroupChannelBindingRow,
   userFormSchema,
   type UserFormValues,
   USER_FORM_DEFAULT_VALUES,

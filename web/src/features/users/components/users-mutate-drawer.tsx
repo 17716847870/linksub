@@ -85,6 +85,7 @@ import {
   updateUser,
   getUser,
   getGroups,
+  getUserChannelOptions,
   getPermissionCatalog,
 } from '../api'
 import { BINDING_FIELDS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
@@ -96,6 +97,7 @@ import {
   transformUserToFormDefaults,
 } from '../lib'
 import type { User } from '../types'
+import { UserGroupChannelBindings } from './user-group-channel-bindings'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
 
@@ -128,6 +130,18 @@ export function UsersMutateDrawer({
   })
 
   const groups = groupsData?.data || []
+
+  const { data: channelOptionsData, isLoading: isLoadingChannelOptions } =
+    useQuery({
+      queryKey: ['user-channel-options'],
+      queryFn: async () => requireServerSuccess(await getUserChannelOptions()),
+      enabled: open && isUpdate,
+      staleTime: 60 * 1000,
+    })
+
+  const channelOptions = Array.isArray(channelOptionsData?.data)
+    ? channelOptionsData.data
+    : []
 
   // Permission catalog is owned by the backend; fetched once and reused.
   const { data: permissionCatalog = EMPTY_PERMISSION_CATALOG } = useQuery({
@@ -178,6 +192,30 @@ export function UsersMutateDrawer({
           message: t('Password must contain between 8 and 128 characters.'),
         })
         return
+      }
+    }
+
+    if (isUpdate && data.group_channel_bindings) {
+      const seenGroups = new Set<string>()
+      for (const row of data.group_channel_bindings) {
+        const normalizedGroup = row.group.trim()
+        if (!normalizedGroup || row.channel_id <= 0) {
+          form.setError('group_channel_bindings', {
+            type: 'manual',
+            message: t(
+              'Please select both a group and a channel for each rule.'
+            ),
+          })
+          return
+        }
+        if (seenGroups.has(normalizedGroup)) {
+          form.setError('group_channel_bindings', {
+            type: 'manual',
+            message: t('Duplicate group binding is not allowed.'),
+          })
+          return
+        }
+        seenGroups.add(normalizedGroup)
       }
     }
 
@@ -494,6 +532,31 @@ export function UsersMutateDrawer({
                         </FormControl>
                         <FormMessage />
                       </FormItem>
+                    )}
+                  />
+                </SideDrawerSection>
+              )}
+
+              {isUpdate && (
+                <SideDrawerSection>
+                  <FormField
+                    control={form.control}
+                    name='group_channel_bindings'
+                    render={({ field }) => (
+                      <UserGroupChannelBindings
+                        value={field.value ?? []}
+                        onChange={(next) => {
+                          field.onChange(next)
+                          form.clearErrors('group_channel_bindings')
+                        }}
+                        groups={groups}
+                        defaultGroup={form.watch('group')}
+                        channels={channelOptions}
+                        isLoadingChannels={isLoadingChannelOptions}
+                        errorMessage={
+                          form.formState.errors.group_channel_bindings?.message
+                        }
+                      />
                     )}
                   />
                 </SideDrawerSection>

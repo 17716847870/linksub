@@ -2,6 +2,7 @@ package model
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -65,4 +66,24 @@ func isChannelEnabledForGroupModelDB(group string, modelName string, channelID i
 
 func isChannelIDInList(list []int, channelID int) bool {
 	return slices.Contains(list, channelID)
+}
+
+// ChannelDeclaresGroupModel reports whether channel belongs to group and lists
+// modelName (exact or normalized routing name) in its configured models,
+// regardless of whether the channel is currently enabled or disabled.
+func ChannelDeclaresGroupModel(channel *Channel, group string, modelName string) bool {
+	if channel == nil || group == "" || modelName == "" {
+		return false
+	}
+	if !slices.Contains(channel.GetGroups(), group) {
+		return false
+	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	for _, modelItem := range channel.GetModels() {
+		trimmed := strings.TrimSpace(modelItem)
+		if trimmed == modelName || (normalized != "" && trimmed == normalized) {
+			return true
+		}
+	}
+	return false
 }

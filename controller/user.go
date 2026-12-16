@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -469,6 +470,64 @@ func populateUsersLoginLockout(ctx context.Context, users []*model.User) {
 	}
 }
 
+func populateUsersGroupChannelBindings(users []*model.User) {
+	if len(users) == 0 || model.DB == nil || !model.DB.Migrator().HasTable(&model.UserGroupChannel{}) {
+		return
+	}
+	userIDs := make([]int, 0, len(users))
+	for _, user := range users {
+		if user != nil && user.Id > 0 {
+			userIDs = append(userIDs, user.Id)
+		}
+	}
+	if len(userIDs) == 0 {
+		return
+	}
+	bindingsByUser, err := model.GetUserGroupChannelsMapByUserIDs(userIDs)
+	if err != nil {
+		return
+	}
+	for _, user := range users {
+		if user == nil || user.Id <= 0 {
+			continue
+		}
+		if bindings := bindingsByUser[user.Id]; len(bindings) > 0 {
+			user.GroupChannelBindings = bindings
+		}
+	}
+}
+
+func validateUserGroupChannelBindings(raw map[string]int) (map[string]int, error) {
+	clean := make(map[string]int, len(raw))
+	for group, channelID := range raw {
+		normalizedGroup := strings.TrimSpace(group)
+		if normalizedGroup == "" || normalizedGroup == "auto" || len(normalizedGroup) > 64 {
+			return nil, common.NewMessage("Invalid channel binding group")
+		}
+		if channelID <= 0 {
+			return nil, common.NewMessage("Invalid channel ID for group {{group}}", map[string]any{"group": normalizedGroup})
+		}
+		channel, err := model.GetChannelById(channelID, false)
+		if err != nil || channel == nil {
+			return nil, common.NewMessage("Channel #{{id}} does not exist", map[string]any{"id": channelID})
+		}
+		if !slices.Contains(channel.GetGroups(), normalizedGroup) {
+			return nil, common.NewMessage("Channel #{{id}} does not belong to group {{group}}", map[string]any{"id": channelID, "group": normalizedGroup})
+		}
+		clean[normalizedGroup] = channelID
+	}
+	return clean, nil
+}
+
+func GetUserChannelOptions(c *gin.Context) {
+	options, err := model.ListChannelOptionSummaries()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, options)
+}
+
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
@@ -478,6 +537,7 @@ func GetAllUsers(c *gin.Context) {
 		return
 	}
 	populateUsersLoginLockout(c.Request.Context(), users)
+	populateUsersGroupChannelBindings(users)
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -509,6 +569,7 @@ func SearchUsers(c *gin.Context) {
 		return
 	}
 	populateUsersLoginLockout(c.Request.Context(), users)
+	populateUsersGroupChannelBindings(users)
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -537,6 +598,7 @@ func GetUser(c *gin.Context) {
 		return
 	}
 	populateUsersLoginLockout(c.Request.Context(), []*model.User{user})
+	populateUsersGroupChannelBindings([]*model.User{user})
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -833,10 +895,26 @@ func UpdateUser(c *gin.Context) {
 		auditParams["password_reset"] = updatePassword
 		auditParams["admin_permissions_updated"] = updatedUser.AdminPermissions != nil
 	}
+	updateGroupChannelBindings := updatedUser.GroupChannelBindings != nil
+	var cleanChannelBindings map[string]int
+	if updateGroupChannelBindings {
+		var validateErr error
+		cleanChannelBindings, validateErr = validateUserGroupChannelBindings(updatedUser.GroupChannelBindings)
+		if validateErr != nil {
+			common.ApiError(c, validateErr)
+			return
+		}
+		auditParams["group_channel_bindings"] = cleanChannelBindings
+	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if updateGroupChannelBindings {
+			if err := model.ReplaceUserGroupChannelsWithTx(tx, updatedUser.Id, cleanChannelBindings, c.GetInt("id")); err != nil {
+				return err
+			}
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
@@ -844,6 +922,9 @@ func UpdateUser(c *gin.Context) {
 	}); err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if updateGroupChannelBindings {
+		model.RefreshUserGroupChannelCacheForUser(updatedUser.Id, cleanChannelBindings)
 	}
 	if authzTouched {
 		if err := authz.ReloadPolicy(); err != nil {
@@ -1093,6 +1174,10 @@ func DeleteUser(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if model.DB != nil && model.DB.Migrator().HasTable(&model.UserGroupChannel{}) {
+		_ = model.DB.Where("user_id = ?", id).Delete(&model.UserGroupChannel{}).Error
+		model.RefreshUserGroupChannelCacheForUser(id, nil)
 	}
 	recordManageAuditFor(c, originUser.Id, "user.delete", map[string]any{
 		"username":              originUser.Username,

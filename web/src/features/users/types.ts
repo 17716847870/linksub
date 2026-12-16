@@ -62,6 +62,7 @@ export const userSchema = z.object({
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
+  group_channel_bindings: z.record(z.string(), z.number()).optional(),
   login_locked: z.boolean().optional(),
   login_lockout_seconds: z.number().optional(),
 })
@@ -119,6 +120,15 @@ export interface SearchUsersParams {
   sort_order?: UserSortOrder
 }
 
+export interface UserChannelOption {
+  id: number
+  name: string
+  groups: string[]
+  status: number
+  type: number
+  tag?: string
+}
+
 export interface UserFormData {
   username: string
   display_name: string
@@ -128,6 +138,7 @@ export interface UserFormData {
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
+  group_channel_bindings?: Record<string, number>
 }
 
 export type ManageUserAction =

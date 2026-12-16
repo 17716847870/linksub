@@ -163,6 +163,7 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.GET("/referrals/inviters", controller.AdminGetReferralInviters)
 				adminRoute.GET("/referrals/records", controller.AdminGetReferralRecords)
 				adminRoute.GET("/search", controller.SearchUsers)
+				adminRoute.GET("/channel_options", controller.GetUserChannelOptions)
 				adminRoute.GET("/:id/oauth/bindings", controller.GetUserOAuthBindingsByAdmin)
 				adminRoute.DELETE("/:id/oauth/bindings/:provider_id", controller.UnbindCustomOAuthByAdmin)
 				adminRoute.DELETE("/:id/bindings/:binding_type", controller.AdminClearUserBinding)

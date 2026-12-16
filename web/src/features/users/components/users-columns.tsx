@@ -108,10 +108,13 @@ export function useUsersColumns(
           const username = row.getValue('username') as string
           const displayName = row.original.display_name
           const remark = row.original.remark
+          const channelBindingEntries = Object.entries(
+            row.original.group_channel_bindings ?? {}
+          )
 
           return (
             <div className='flex min-w-[160px] flex-col gap-1'>
-              <div className='flex items-center gap-2'>
+              <div className='flex flex-wrap items-center gap-2'>
                 <LongText className='max-w-[140px] text-sm font-normal'>
                   {username}
                 </LongText>
@@ -123,6 +126,35 @@ export function useUsersColumns(
                     copyable={false}
                     className='font-normal'
                   />
+                )}
+                {channelBindingEntries.length > 0 && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <StatusBadge
+                          variant='purple'
+                          size='sm'
+                          copyable={false}
+                          className='font-normal'
+                        />
+                      }
+                    >
+                      {t('Pinned Channels ({{count}})', {
+                        count: channelBindingEntries.length,
+                      })}
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      <div className='space-y-0.5 text-xs'>
+                        {channelBindingEntries
+                          .sort(([a], [b]) => a.localeCompare(b))
+                          .map(([groupName, channelId]) => (
+                            <p key={groupName}>
+                              {groupName} → #{channelId}
+                            </p>
+                          ))}
+                      </div>
+                    </TooltipContent>
+                  </Tooltip>
                 )}
                 {remark && (
                   <Tooltip>

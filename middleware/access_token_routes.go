@@ -116,6 +116,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/referrals/inviters":                 accessTokenScopeRule("billing:read"),
 	"GET /api/user/referrals/records":                  accessTokenScopeRule("billing:read"),
 	"GET /api/user/search":                             accessTokenScopeRule("user:read"),
+	"GET /api/user/channel_options":                    accessTokenScopeRule("user:read"),
 	"GET /api/user/:id/oauth/bindings":                 accessTokenScopeRule("user:read"),
 	"DELETE /api/user/:id/oauth/bindings/:provider_id": accessTokenScopeRule("user:write"),
 	"DELETE /api/user/:id/bindings/:binding_type":      accessTokenScopeRule("user:write"),

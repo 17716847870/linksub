@@ -204,6 +204,7 @@ func InitOptionMap() {
 	common.OptionMapRWMutex.Unlock()
 	loadOptionsFromDatabase()
 	SyncChatRecordTargetCache()
+	SyncUserGroupChannelCache()
 }
 
 func loadOptionsFromDatabase() {
@@ -237,6 +238,7 @@ func SyncOptions(frequency int) {
 		common.SysLog(common.LogText("syncing options from database"))
 		loadOptionsFromDatabase()
 		SyncChatRecordTargetCache()
+		SyncUserGroupChannelCache()
 	}
 }
 

@@ -5,11 +5,13 @@ type ChannelPinSource string
 const (
 	PinSourceToken      ChannelPinSource = "token"       // Rank 0, highest
 	PinSourceOriginTask ChannelPinSource = "origin_task" // Rank 10
+	PinSourceUserGroup  ChannelPinSource = "user_group"  // Rank 20
 )
 
 const (
 	PinRankToken      = 0
 	PinRankOriginTask = 10
+	PinRankUserGroup  = 20
 )
 
 type PinRetryMode int
@@ -65,6 +67,19 @@ func (cc *ChannelConstraints) AddPin(p ChannelPin) {
 		return
 	}
 	cc.Pins = append(cc.Pins, p)
+}
+
+func (cc *ChannelConstraints) RemovePinsBySource(source ChannelPinSource) {
+	if cc == nil || len(cc.Pins) == 0 {
+		return
+	}
+	kept := cc.Pins[:0]
+	for _, pin := range cc.Pins {
+		if pin.Source != source {
+			kept = append(kept, pin)
+		}
+	}
+	cc.Pins = kept
 }
 
 func (cc *ChannelConstraints) AddFilter(f ChannelFilter) {

@@ -111,6 +111,7 @@ type User struct {
 	LastLoginAt          int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion          int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
 	AdminPermissions     map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
+	GroupChannelBindings map[string]int             `json:"group_channel_bindings,omitempty" gorm:"-:all"`
 	LoginLocked          bool                       `json:"login_locked,omitempty" gorm:"-:all"`
 	LoginLockoutSeconds  int64                      `json:"login_lockout_seconds,omitempty" gorm:"-:all"`
 }
