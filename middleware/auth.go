@@ -452,24 +452,40 @@ func TokenOrUserAuth() func(c *gin.Context) {
 	}
 }
 
+func normalizeTokenAuthHeader(raw string) string {
+	key := strings.TrimSpace(raw)
+	if strings.EqualFold(key, "bearer") {
+		return ""
+	}
+	if len(key) >= 7 && strings.EqualFold(key[:7], "bearer ") {
+		key = strings.TrimSpace(key[7:])
+	}
+	if len(key) >= 2 && ((key[0] == '"' && key[len(key)-1] == '"') || (key[0] == '\'' && key[len(key)-1] == '\'')) {
+		key = strings.TrimSpace(key[1 : len(key)-1])
+	}
+	return key
+}
+
 // TokenAuthReadOnly 宽松版本的令牌认证中间件，用于只读查询接口。
 // 只验证令牌 key 是否存在，不检查过期时间和额度。
 // 即使令牌已过期或已耗尽，也允许访问；已禁用的令牌会被拒绝。
 // 仍然检查令牌 IP 白名单和用户是否被封禁。
 func TokenAuthReadOnly() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		key := c.Request.Header.Get("Authorization")
+		key := normalizeTokenAuthHeader(c.Request.Header.Get("Authorization"))
+		if key == "" {
+			key = normalizeTokenAuthHeader(c.Request.Header.Get("x-api-key"))
+		}
+		if key == "" {
+			key = normalizeTokenAuthHeader(c.Request.Header.Get("api-key"))
+		}
 		if key == "" {
 			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenNotProvided)))
 			c.Abort()
 			return
 		}
-		if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
-			key = strings.TrimSpace(key[7:])
-		}
 		key = strings.TrimPrefix(key, "sk-")
-		parts := strings.Split(key, "-")
-		key = parts[0]
+		key, _, _ = strings.Cut(key, "-")
 
 		token, err := model.GetTokenByKey(key, false)
 		if err != nil {
@@ -531,8 +547,7 @@ func TokenAuth() func(c *gin.Context) {
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
 		// 检查path包含/v1/messages 或 /v1/models
 		if strings.Contains(c.Request.URL.Path, "/v1/messages") || strings.Contains(c.Request.URL.Path, "/v1/models") {
-			anthropicKey := c.Request.Header.Get("x-api-key")
-			if anthropicKey != "" {
+			if anthropicKey := normalizeTokenAuthHeader(c.Request.Header.Get("x-api-key")); anthropicKey != "" {
 				c.Request.Header.Set("Authorization", "Bearer "+anthropicKey)
 			}
 		}
@@ -541,34 +556,29 @@ func TokenAuth() func(c *gin.Context) {
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/models") ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/models") ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
-			skKey := c.Query("key")
-			if skKey != "" {
+			if skKey := normalizeTokenAuthHeader(c.Query("key")); skKey != "" {
 				c.Request.Header.Set("Authorization", "Bearer "+skKey)
 			}
 			// 从x-goog-api-key header中获取key
-			xGoogKey := c.Request.Header.Get("x-goog-api-key")
-			if xGoogKey != "" {
+			if xGoogKey := normalizeTokenAuthHeader(c.Request.Header.Get("x-goog-api-key")); xGoogKey != "" {
 				c.Request.Header.Set("Authorization", "Bearer "+xGoogKey)
 			}
 		}
-		key := c.Request.Header.Get("Authorization")
-		parts := make([]string, 0)
-		if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
-			key = strings.TrimSpace(key[7:])
-		}
+		key := normalizeTokenAuthHeader(c.Request.Header.Get("Authorization"))
 		if key == "" || key == "midjourney-proxy" {
-			key = c.Request.Header.Get("mj-api-secret")
-			if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
-				key = strings.TrimSpace(key[7:])
+			for _, headerName := range []string{"x-api-key", "api-key", "x-goog-api-key", "mj-api-secret"} {
+				if candidate := normalizeTokenAuthHeader(c.Request.Header.Get(headerName)); candidate != "" {
+					key = candidate
+					break
+				}
 			}
-			key = strings.TrimPrefix(key, "sk-")
-			parts = strings.Split(key, "-")
-			key = parts[0]
-		} else {
-			key = strings.TrimPrefix(key, "sk-")
-			parts = strings.Split(key, "-")
-			key = parts[0]
+			if key == "midjourney-proxy" {
+				key = ""
+			}
 		}
+		key = strings.TrimPrefix(key, "sk-")
+		parts := strings.Split(key, "-")
+		key = parts[0]
 		token, err := model.ValidateUserToken(key)
 		if token != nil {
 			id := c.GetInt("id")
@@ -577,11 +587,24 @@ func TokenAuth() func(c *gin.Context) {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, model.ErrDatabase) {
+			switch {
+			case errors.Is(err, model.ErrDatabase):
 				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
 				abortWithOpenAiMessage(c, http.StatusInternalServerError,
 					common.TranslateMessage(c, i18n.MsgDatabaseError))
-			} else {
+			case errors.Is(err, model.ErrTokenNotProvided):
+				abortWithOpenAiMessage(c, http.StatusUnauthorized,
+					common.TranslateMessage(c, i18n.MsgTokenNotProvided))
+			case errors.Is(err, model.ErrTokenDisabled):
+				abortWithOpenAiMessage(c, http.StatusUnauthorized,
+					common.TranslateMessage(c, i18n.MsgTokenDisabled))
+			case errors.Is(err, model.ErrTokenExpired):
+				abortWithOpenAiMessage(c, http.StatusUnauthorized,
+					common.TranslateMessage(c, i18n.MsgTokenExpired))
+			case errors.Is(err, model.ErrTokenExhausted):
+				abortWithOpenAiMessage(c, http.StatusUnauthorized,
+					common.TranslateMessage(c, i18n.MsgTokenExhausted))
+			default:
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
 					common.TranslateMessage(c, i18n.MsgTokenInvalid))
 			}

@@ -570,3 +570,27 @@ it('keeps mobile quota readable and opens complete model and IP restrictions by 
   expect(within(details).getByText('192.0.2.1')).toBeVisible()
   expect(within(details).getByText('2001:db8::1')).toBeVisible()
 })
+
+it('does not expose the masked key in the full-key input when loading fails and allows retry', async () => {
+  const user = userEvent.setup()
+  const { post } = await renderKeysPage()
+  post
+    .mockRejectedValueOnce(new Error('Rate limit exceeded'))
+    .mockResolvedValueOnce({
+      data: { success: true, data: { key: 'real-unmasked-key-value' } },
+    })
+
+  await user.click(screen.getByRole('button', { name: `sk-${key.key}` }))
+  await waitFor(() => expect(post).toHaveBeenCalledWith('/api/token/7/key'))
+
+  const dialog = await screen.findByRole('dialog')
+  expect(
+    within(dialog).getByText('Failed to load full API key')
+  ).toBeVisible()
+  expect(within(dialog).queryByRole('textbox')).not.toBeInTheDocument()
+
+  await user.click(within(dialog).getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(2))
+  const input = await within(dialog).findByRole('textbox')
+  expect(input).toHaveValue('sk-real-unmasked-key-value')
+})

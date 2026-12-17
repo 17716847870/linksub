@@ -3058,6 +3058,7 @@
     "Failed to load card shops": "ショップ一覧の読み込みに失敗しました",
     "Failed to load channel": "チャネルの読み込みに失敗しました",
     "Failed to load enabled models": "有効なモデルの取得に失敗しました",
+    "Failed to load full API key": "完全なAPIキーの読み込みに失敗しました",
     "Failed to load home page content": "ホームページの内容の読み込みに失敗しました",
     "Failed to load image": "画像の読み込みに失敗しました",
     "Failed to load key status": "キー状態の読み込みに失敗しました",

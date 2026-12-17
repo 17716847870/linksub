@@ -11,6 +11,9 @@ const (
 	MsgTokenGetInfoFailed     = "token.get_info_failed"
 	MsgTokenInvalid           = "token.invalid"
 	MsgTokenNotProvided       = "token.not_provided"
+	MsgTokenDisabled          = "token.disabled"
+	MsgTokenExpired           = "token.expired"
+	MsgTokenExhausted         = "token.exhausted"
 	MsgTokenStatusUnavailable = "token.status_unavailable"
 
 	MsgAuthClientIPUnresolved     = "auth.client_ip_unresolved"

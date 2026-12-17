@@ -637,3 +637,319 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestTokenAuthHeaderNormalizationAndFallbacks(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+
+	user := createMiddlewarePATUser(t, "token-header-user", "unused-pat-for-token-header-user")
+	const rawKey = "validtokenkey00000000000000000000000000000000001"
+	token := &model.Token{
+		UserId:         user.Id,
+		Key:            rawKey,
+		Name:           "header-compat",
+		Status:         common.TokenStatusEnabled,
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+	}
+	require.NoError(t, model.DB.Create(token).Error)
+
+	router := gin.New()
+	okHandler := func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"token_id": c.GetInt("token_id"), "user_id": c.GetInt("id")})
+	}
+	for _, path := range []string{"/v1/files", "/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1beta/models"} {
+		router.POST(path, TokenAuth(), okHandler)
+	}
+	router.GET("/api/log/token", TokenAuthReadOnly(), okHandler)
+
+	fullKey := "sk-" + rawKey
+	tests := []struct {
+		name           string
+		method         string
+		target         string
+		headers        map[string]string
+		wantStatus     int
+		wantErrMessage string
+	}{
+		{
+			name:       "x-api-key on /v1/files",
+			method:     http.MethodPost,
+			target:     "/v1/files",
+			headers:    map[string]string{"x-api-key": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "x-api-key on /v1/responses",
+			method:     http.MethodPost,
+			target:     "/v1/responses",
+			headers:    map[string]string{"x-api-key": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "api-key on /v1/chat/completions",
+			method:     http.MethodPost,
+			target:     "/v1/chat/completions",
+			headers:    map[string]string{"api-key": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "x-goog-api-key fallback on /v1/chat/completions",
+			method:     http.MethodPost,
+			target:     "/v1/chat/completions",
+			headers:    map[string]string{"x-goog-api-key": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "mj-api-secret fallback when authorization is midjourney-proxy",
+			method:     http.MethodPost,
+			target:     "/v1/chat/completions",
+			headers:    map[string]string{"Authorization": "Bearer midjourney-proxy", "mj-api-secret": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "uppercase BEARER with whitespace and double quotes",
+			method:     http.MethodPost,
+			target:     "/v1/chat/completions",
+			headers:    map[string]string{"Authorization": `  BEARER   "` + fullKey + `"  `},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "single-quoted bearer token",
+			method:     http.MethodPost,
+			target:     "/v1/chat/completions",
+			headers:    map[string]string{"Authorization": `Bearer '` + fullKey + `'`},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "empty bearer falls back to x-api-key",
+			method:     http.MethodPost,
+			target:     "/v1/responses",
+			headers:    map[string]string{"Authorization": "Bearer ", "x-api-key": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "x-api-key with bearer and quotes on /v1/messages",
+			method:     http.MethodPost,
+			target:     "/v1/messages",
+			headers:    map[string]string{"x-api-key": `Bearer "` + fullKey + `"`},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "whitespace x-api-key on /v1/messages preserves Authorization",
+			method:     http.MethodPost,
+			target:     "/v1/messages",
+			headers:    map[string]string{"Authorization": "Bearer " + fullKey, "x-api-key": "   "},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:           "query key is rejected on non-gemini routes",
+			method:         http.MethodPost,
+			target:         "/v1/chat/completions?key=" + fullKey,
+			headers:        map[string]string{"Accept-Language": "en-US"},
+			wantStatus:     http.StatusUnauthorized,
+			wantErrMessage: "Token not provided",
+		},
+		{
+			name:       "TokenAuthReadOnly accepts x-api-key",
+			method:     http.MethodGet,
+			target:     "/api/log/token",
+			headers:    map[string]string{"x-api-key": fullKey},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "TokenAuthReadOnly accepts uppercase BEARER with quotes",
+			method:     http.MethodGet,
+			target:     "/api/log/token",
+			headers:    map[string]string{"Authorization": `BEARER "` + fullKey + `"`},
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			if tc.wantStatus == http.StatusOK {
+				var body struct {
+					TokenID int `json:"token_id"`
+					UserID  int `json:"user_id"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+				assert.Equal(t, token.Id, body.TokenID)
+				assert.Equal(t, user.Id, body.UserID)
+			} else {
+				var body struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+				assert.Contains(t, body.Error.Message, tc.wantErrMessage)
+			}
+		})
+	}
+}
+
+func TestTokenAuthDistinctUnauthorizedReasons(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+
+	user := createMiddlewarePATUser(t, "token-reason-user", "unused-pat-for-token-reason-user")
+	tokens := []*model.Token{
+		{
+			UserId:         user.Id,
+			Key:            "disabledtoken00000000000000000000000000000000001",
+			Name:           "disabled",
+			Status:         common.TokenStatusDisabled,
+			ExpiredTime:    -1,
+			UnlimitedQuota: true,
+		},
+		{
+			UserId:         user.Id,
+			Key:            "expiredstatus00000000000000000000000000000000001",
+			Name:           "expired-status",
+			Status:         common.TokenStatusExpired,
+			ExpiredTime:    -1,
+			UnlimitedQuota: true,
+		},
+		{
+			UserId:         user.Id,
+			Key:            "expiredtime0000000000000000000000000000000000001",
+			Name:           "expired-time",
+			Status:         common.TokenStatusEnabled,
+			ExpiredTime:    time.Now().Add(-time.Minute).Unix(),
+			UnlimitedQuota: true,
+		},
+		{
+			UserId:         user.Id,
+			Key:            "exhaustedstat00000000000000000000000000000000001",
+			Name:           "exhausted-status",
+			Status:         common.TokenStatusExhausted,
+			ExpiredTime:    -1,
+			UnlimitedQuota: false,
+		},
+		{
+			UserId:         user.Id,
+			Key:            "exhaustedzero00000000000000000000000000000000001",
+			Name:           "exhausted-zero",
+			Status:         common.TokenStatusEnabled,
+			ExpiredTime:    -1,
+			UnlimitedQuota: false,
+			RemainQuota:    0,
+		},
+	}
+	for _, tok := range tokens {
+		require.NoError(t, model.DB.Create(tok).Error)
+	}
+
+	router := gin.New()
+	router.POST("/v1/chat/completions", TokenAuth(), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	tests := []struct {
+		name   string
+		auth   string
+		wantZH string
+		wantEN string
+	}{
+		{
+			name:   "missing header",
+			auth:   "",
+			wantZH: "未提供令牌",
+			wantEN: "Token not provided",
+		},
+		{
+			name:   "bare bearer keyword",
+			auth:   "Bearer",
+			wantZH: "未提供令牌",
+			wantEN: "Token not provided",
+		},
+		{
+			name:   "empty quoted bearer",
+			auth:   `Bearer ""`,
+			wantZH: "未提供令牌",
+			wantEN: "Token not provided",
+		},
+		{
+			name:   "midjourney sentinel without mj-api-secret",
+			auth:   "Bearer midjourney-proxy",
+			wantZH: "未提供令牌",
+			wantEN: "Token not provided",
+		},
+		{
+			name:   "disabled token",
+			auth:   "Bearer sk-disabledtoken00000000000000000000000000000000001",
+			wantZH: "该令牌已被禁用",
+			wantEN: "This token has been disabled",
+		},
+		{
+			name:   "expired status token",
+			auth:   "Bearer sk-expiredstatus00000000000000000000000000000000001",
+			wantZH: "该令牌已过期",
+			wantEN: "This token has expired",
+		},
+		{
+			name:   "expired timestamp token",
+			auth:   "Bearer sk-expiredtime0000000000000000000000000000000000001",
+			wantZH: "该令牌已过期",
+			wantEN: "This token has expired",
+		},
+		{
+			name:   "exhausted status token",
+			auth:   "Bearer sk-exhaustedstat00000000000000000000000000000000001",
+			wantZH: "该令牌额度已用尽",
+			wantEN: "This token quota has been exhausted",
+		},
+		{
+			name:   "zero remaining quota token",
+			auth:   "Bearer sk-exhaustedzero00000000000000000000000000000000001",
+			wantZH: "该令牌额度已用尽",
+			wantEN: "This token quota has been exhausted",
+		},
+		{
+			name:   "unknown or masked token",
+			auth:   "Bearer sk-demo********1234",
+			wantZH: "无效的令牌",
+			wantEN: "Invalid token",
+		},
+	}
+
+	for _, tc := range tests {
+		for _, lang := range []struct {
+			header string
+			want   string
+		}{
+			{header: "zh-CN", want: tc.wantZH},
+			{header: "en-US", want: tc.wantEN},
+		} {
+			t.Run(tc.name+"/"+lang.header, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				if tc.auth != "" {
+					req.Header.Set("Authorization", tc.auth)
+				}
+				req.Header.Set("Accept-Language", lang.header)
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, req)
+				require.Equal(t, http.StatusUnauthorized, recorder.Code, recorder.Body.String())
+				var body struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+				assert.Contains(t, body.Error.Message, lang.want)
+			})
+		}
+	}
+}
