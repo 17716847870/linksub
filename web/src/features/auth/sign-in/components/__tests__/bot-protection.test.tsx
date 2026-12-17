@@ -174,3 +174,52 @@ it('shows the temporary brute-force lockout alert and toast instead of generic c
   })
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
+
+it('shows inline sign-up and recovery links on credential failure and hands off typed email via sessionStorage', async () => {
+  sessionStorage.clear()
+  const genericMessage =
+    'Invalid username or password. Please check your credentials or sign up first.'
+  client.setQueryData(['status'], {
+    turnstile_check: false,
+    password_login_enabled: true,
+    register_enabled: true,
+  })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: false,
+      message: genericMessage,
+      message_key: genericMessage,
+    },
+  })
+
+  await renderLogin()
+  fireEvent.change(screen.getByLabelText('Username or Email'), {
+    target: { value: 'new-user@example.com' },
+  })
+  fireEvent.change(screen.getByLabelText('Password'), {
+    target: { value: 'wrong-pass' },
+  })
+  const form = screen.getByRole('button', { name: 'Sign in' }).closest('form')
+  if (!form) throw new Error('Expected login form')
+  await act(async () => {
+    fireEvent.submit(form)
+    await Promise.resolve()
+  })
+
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent(genericMessage)
+  const signUpLink = screen.getByRole('link', { name: 'Sign up now' })
+  expect(signUpLink).toHaveAttribute('href', '/sign-up')
+  expect(alert).toHaveTextContent('Forgot password?')
+
+  fireEvent.click(signUpLink)
+  expect(sessionStorage.getItem('pending_signup_email')).toBe(
+    'new-user@example.com'
+  )
+
+  fireEvent.change(screen.getByLabelText('Password'), {
+    target: { value: 'another-pass' },
+  })
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  sessionStorage.clear()
+})

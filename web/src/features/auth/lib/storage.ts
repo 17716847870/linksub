@@ -27,6 +27,7 @@ For commercial licensing, please contact support@quantumnous.com
 const STORAGE_KEYS = {
   AFFILIATE: 'aff',
   STATUS: 'status',
+  PENDING_SIGNUP_EMAIL: 'pending_signup_email',
 } as const
 
 // ============================================================================
@@ -57,5 +58,42 @@ export function saveAffiliateCode(code: string): void {
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('Failed to save affiliate code:', error)
+  }
+}
+
+const SIMPLE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/**
+ * Temporarily store an email entered on the sign-in form so the sign-up form
+ * can prefill it without exposing PII in URL query parameters.
+ */
+export function savePendingSignUpEmail(candidate: string): void {
+  if (typeof window === 'undefined') return
+  const trimmed = candidate.trim()
+  try {
+    if (SIMPLE_EMAIL_PATTERN.test(trimmed)) {
+      window.sessionStorage.setItem(STORAGE_KEYS.PENDING_SIGNUP_EMAIL, trimmed)
+    } else {
+      window.sessionStorage.removeItem(STORAGE_KEYS.PENDING_SIGNUP_EMAIL)
+    }
+  } catch {
+    // Ignore storage quota or private-mode access errors.
+  }
+}
+
+/**
+ * Read and immediately clear any pending sign-up email handed off from sign-in.
+ */
+export function consumePendingSignUpEmail(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    const value =
+      window.sessionStorage.getItem(STORAGE_KEYS.PENDING_SIGNUP_EMAIL) ?? ''
+    if (value) {
+      window.sessionStorage.removeItem(STORAGE_KEYS.PENDING_SIGNUP_EMAIL)
+    }
+    return value.trim()
+  } catch {
+    return ''
   }
 }

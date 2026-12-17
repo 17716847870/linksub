@@ -198,8 +198,22 @@ func validateAnnouncements(announcementsStr string) error {
 				}
 			}
 		}
-		if exceedsMaxCharacters(content, 500) {
-			return common.NewMessage("Announcement #{{index}} content cannot exceed 500 characters", map[string]any{"index": i + 1})
+		if title, exists := ann["title"]; exists && title != nil {
+			titleStr, ok := title.(string)
+			if !ok {
+				return common.NewMessage("Announcement #{{index}} has an invalid title format", map[string]any{"index": i + 1})
+			}
+			if exceedsMaxCharacters(titleStr, 100) {
+				return common.NewMessage("Announcement #{{index}} title cannot exceed 100 characters", map[string]any{"index": i + 1})
+			}
+		}
+		if popup, exists := ann["popup"]; exists && popup != nil {
+			if _, ok := popup.(bool); !ok {
+				return common.NewMessage("Announcement #{{index}} has an invalid popup flag", map[string]any{"index": i + 1})
+			}
+		}
+		if exceedsMaxCharacters(content, 2000) {
+			return common.NewMessage("Announcement #{{index}} content cannot exceed 2000 characters", map[string]any{"index": i + 1})
 		}
 		if extra, exists := ann["extra"]; exists {
 			if extraStr, ok := extra.(string); ok && exceedsMaxCharacters(extraStr, 100) {

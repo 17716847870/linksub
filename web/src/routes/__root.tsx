@@ -27,6 +27,7 @@ import {
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
 import { useEffect } from 'react'
 
+import { AnnouncementAutoPopup } from '@/components/announcement-auto-popup'
 import { NavigationProgress } from '@/components/navigation-progress'
 import { Toaster } from '@/components/ui/sonner'
 import { saveAffiliateCode } from '@/features/auth/lib/storage'
@@ -95,6 +96,7 @@ function RootComponent() {
     <>
       <NavigationProgress />
       <Outlet />
+      <AnnouncementAutoPopup />
       <Toaster closeButton duration={5000} position='top-center' richColors />
       {import.meta.env.MODE === 'development' && (
         <>

@@ -53,11 +53,12 @@ export const useNotificationStore = create<NotificationState>()(
       },
 
       markAnnouncementsRead: (keys: string[]) => {
-        set((state) => ({
-          readAnnouncementKeys: [
-            ...new Set([...state.readAnnouncementKeys, ...keys]),
-          ],
-        }))
+        set((state) => {
+          const merged = [...new Set([...state.readAnnouncementKeys, ...keys])]
+          return {
+            readAnnouncementKeys: merged.slice(-200),
+          }
+        })
       },
 
       setClosedUntilDate: (date: string | null) => {

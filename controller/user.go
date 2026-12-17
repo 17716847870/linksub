@@ -54,7 +54,7 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 }
 
 const (
-	genericLoginErrorMessage = "Username or password is incorrect, or user has been banned"
+	genericLoginErrorMessage = "Invalid username or password. Please check your credentials or sign up first."
 	loginLockedErrorMessage  = "Login is temporarily locked for brute-force protection. Please try again in {{minutes}} minutes or contact an administrator."
 	loginLockedErrorCode     = "LOGIN_LOCKED"
 )

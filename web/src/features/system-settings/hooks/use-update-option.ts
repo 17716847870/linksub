@@ -39,6 +39,8 @@ const STATUS_RELATED_KEYS = new Set([
   'CustomNavigation',
   'WalletButtons',
   'Notice',
+  'console_setting.announcements',
+  'console_setting.announcements_enabled',
   'console_setting.api_info',
   'console_setting.api_info_enabled',
   'LogConsumeEnabled',
@@ -80,6 +82,9 @@ export function useUpdateOption() {
           } catch {
             /* empty */
           }
+        }
+        if (variables.key === 'Notice') {
+          queryClient.invalidateQueries({ queryKey: ['notice'] })
         }
 
         toast.success(i18next.t('Setting updated successfully'))

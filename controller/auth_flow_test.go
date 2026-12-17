@@ -1225,6 +1225,8 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 			assert.False(t, resp.Success)
 			if i < 4 {
 				assert.Equal(t, genericLoginErrorMessage, resp.Message)
+				assert.Equal(t, genericLoginErrorMessage, resp.MessageKey)
+				assert.Equal(t, "Invalid username or password. Please check your credentials or sign up first.", resp.Message)
 				assert.Empty(t, resp.Code)
 			} else {
 				assert.Equal(t, loginLockedErrorCode, resp.Code)
@@ -1302,6 +1304,8 @@ func TestPasswordLoginAccountLockoutAndFailureAudit(t *testing.T) {
 			assert.False(t, resp.Success)
 			if i < 4 {
 				assert.Equal(t, genericLoginErrorMessage, resp.Message)
+				assert.Equal(t, genericLoginErrorMessage, resp.MessageKey)
+				assert.Equal(t, "Invalid username or password. Please check your credentials or sign up first.", resp.Message)
 				assert.Empty(t, resp.Code)
 			} else {
 				assert.Equal(t, loginLockedErrorCode, resp.Code)

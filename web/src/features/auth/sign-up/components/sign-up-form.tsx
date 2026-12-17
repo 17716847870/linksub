@@ -46,6 +46,7 @@ import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useEmailVerification } from '@/features/auth/hooks/use-email-verification'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import {
+  consumePendingSignUpEmail,
   getAffiliateCode,
   saveAffiliateCode,
 } from '@/features/auth/lib/storage'
@@ -138,6 +139,14 @@ export function SignUpForm({
       saveAffiliateCode(aff)
     }
   }, [])
+
+  useEffect(() => {
+    if (!emailVerificationRequired) return
+    const pendingEmail = consumePendingSignUpEmail()
+    if (pendingEmail && !form.getValues('email')) {
+      form.setValue('email', pendingEmail)
+    }
+  }, [emailVerificationRequired, form])
 
   async function onSubmit(data: z.infer<typeof registerFormSchema>) {
     if (requiresLegalConsent && !agreedToLegal) {

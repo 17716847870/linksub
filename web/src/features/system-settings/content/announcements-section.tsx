@@ -59,22 +59,28 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { toIntlLocale } from '@/i18n/languages'
 import dayjs from '@/lib/dayjs'
 import { formatTimestampRelative } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
-import { SettingsSwitchField } from '../components/settings-form-layout'
+import {
+  SettingsSwitchField,
+  SettingsSwitchItem,
+} from '../components/settings-form-layout'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
 
 type Announcement = {
   id: number
+  title?: string
   content: string
   publishDate: string
   type: 'default' | 'ongoing' | 'success' | 'warning' | 'error'
   extra?: string
+  popup?: boolean
 }
 
 type AnnouncementsSectionProps = {
@@ -83,16 +89,21 @@ type AnnouncementsSectionProps = {
 }
 
 const announcementSchema = z.object({
+  title: z
+    .string()
+    .max(100, 'Title must be less than 100 characters')
+    .optional(),
   content: z
     .string()
     .min(1, 'Content is required')
-    .max(500, 'Content must be less than 500 characters'),
+    .max(2000, 'Content must be less than 2000 characters'),
   publishDate: z.string().min(1, 'Publish date is required'),
   type: z.enum(['default', 'ongoing', 'success', 'warning', 'error']),
   extra: z
     .string()
     .max(100, 'Extra must be less than 100 characters')
     .optional(),
+  popup: z.boolean(),
 })
 
 type AnnouncementFormValues = z.infer<typeof announcementSchema>
@@ -152,10 +163,12 @@ export function AnnouncementsSection({
   const form = useForm<AnnouncementFormValues>({
     resolver: zodResolver(announcementSchema),
     defaultValues: {
+      title: '',
       content: '',
       publishDate: new Date().toISOString(),
       type: 'default',
       extra: '',
+      popup: true,
     },
   })
 
@@ -195,10 +208,12 @@ export function AnnouncementsSection({
   const handleAdd = () => {
     setEditingAnnouncement(null)
     form.reset({
+      title: '',
       content: '',
       publishDate: new Date().toISOString(),
       type: 'default',
       extra: '',
+      popup: true,
     })
     setShowDialog(true)
   }
@@ -206,10 +221,12 @@ export function AnnouncementsSection({
   const handleEdit = (announcement: Announcement) => {
     setEditingAnnouncement(announcement)
     form.reset({
+      title: announcement.title || '',
       content: announcement.content,
       publishDate: announcement.publishDate,
       type: announcement.type,
       extra: announcement.extra || '',
+      popup: announcement.popup !== false,
     })
     setShowDialog(true)
   }
@@ -253,16 +270,24 @@ export function AnnouncementsSection({
   }
 
   const handleSubmitForm = (values: AnnouncementFormValues) => {
+    const normalized: Omit<Announcement, 'id'> = {
+      title: values.title?.trim() || undefined,
+      content: values.content,
+      publishDate: values.publishDate,
+      type: values.type,
+      extra: values.extra?.trim() || undefined,
+      popup: values.popup,
+    }
     if (editingAnnouncement) {
       setAnnouncements((prev) =>
         prev.map((item) =>
-          item.id === editingAnnouncement.id ? { ...item, ...values } : item
+          item.id === editingAnnouncement.id ? { ...item, ...normalized } : item
         )
       )
       toast.success(t('Announcement updated. Click "Save Settings" to apply.'))
     } else {
       const newId = Math.max(...announcements.map((item) => item.id), 0) + 1
-      setAnnouncements((prev) => [...prev, { id: newId, ...values }])
+      setAnnouncements((prev) => [...prev, { id: newId, ...normalized }])
       toast.success(t('Announcement added. Click "Save Settings" to apply.'))
     }
     setHasChanges(true)
@@ -368,8 +393,19 @@ export function AnnouncementsSection({
             {
               id: 'content',
               header: t('Content'),
-              cellClassName: 'max-w-xs truncate',
-              cell: (announcement) => announcement.content,
+              cellClassName: 'max-w-xs',
+              cell: (announcement) => (
+                <div className='flex min-w-0 flex-col gap-0.5'>
+                  {announcement.title ? (
+                    <span className='truncate font-medium'>
+                      {announcement.title}
+                    </span>
+                  ) : null}
+                  <span className='text-muted-foreground truncate text-xs'>
+                    {announcement.content}
+                  </span>
+                </div>
+              ),
             },
             {
               id: 'publish-date',
@@ -395,17 +431,26 @@ export function AnnouncementsSection({
               id: 'type',
               header: t('Type'),
               cell: (announcement) => (
-                <StatusBadge
-                  label={
-                    typeOptions.find((opt) => opt.value === announcement.type)
-                      ?.label
-                  }
-                  variant={
-                    typeOptions.find((opt) => opt.value === announcement.type)
-                      ?.badgeVariant ?? 'neutral'
-                  }
-                  copyable={false}
-                />
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <StatusBadge
+                    label={
+                      typeOptions.find((opt) => opt.value === announcement.type)
+                        ?.label
+                    }
+                    variant={
+                      typeOptions.find((opt) => opt.value === announcement.type)
+                        ?.badgeVariant ?? 'neutral'
+                    }
+                    copyable={false}
+                  />
+                  {announcement.popup !== false ? (
+                    <StatusBadge
+                      label={t('Popup')}
+                      variant='info'
+                      copyable={false}
+                    />
+                  ) : null}
+                </div>
               ),
             },
             {
@@ -466,6 +511,27 @@ export function AnnouncementsSection({
           >
             <FormField
               control={form.control}
+              name='title'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('Title (Optional)')}</FormLabel>
+                  <FormControl>
+                    <Input
+                      placeholder={t('Enter announcement title')}
+                      {...field}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    {t(
+                      'Displayed prominently at the top of the announcement popup (max 100 characters)'
+                    )}
+                  </FormDescription>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
               name='content'
               render={({ field }) => (
                 <FormItem>
@@ -480,7 +546,7 @@ export function AnnouncementsSection({
                     />
                   </FormControl>
                   <FormDescription>
-                    {t('Maximum 500 characters. Supports Markdown and HTML.')}
+                    {t('Maximum 2000 characters. Supports Markdown and HTML.')}
                   </FormDescription>
                   <FormMessage />
                 </FormItem>
@@ -576,6 +642,28 @@ export function AnnouncementsSection({
                   </FormDescription>
                   <FormMessage />
                 </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='popup'
+              render={({ field }) => (
+                <SettingsSwitchItem className='rounded-lg border px-3.5 py-3'>
+                  <div className='space-y-0.5'>
+                    <FormLabel>{t('Popup on page visit')}</FormLabel>
+                    <FormDescription>
+                      {t(
+                        'Automatically show a centered modal to users who have not read this announcement yet'
+                      )}
+                    </FormDescription>
+                  </div>
+                  <FormControl>
+                    <Switch
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                    />
+                  </FormControl>
+                </SettingsSwitchItem>
               )}
             />
           </form>

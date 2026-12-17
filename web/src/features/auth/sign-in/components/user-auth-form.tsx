@@ -18,7 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Link } from '@tanstack/react-router'
-import { Loader2, LogIn, KeyRound, ShieldAlert } from 'lucide-react'
+import {
+  AlertCircle,
+  Loader2,
+  LogIn,
+  KeyRound,
+  ShieldAlert,
+} from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -46,6 +52,7 @@ import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { loginFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
+import { savePendingSignUpEmail } from '@/features/auth/lib/storage'
 import { beginPasskeyLogin, finishPasskeyLogin } from '@/features/auth/passkey'
 import {
   requestPasskeyAssertion,
@@ -85,6 +92,9 @@ export function UserAuthForm({
   const [isWeChatSubmitting, setIsWeChatSubmitting] = useState(false)
   const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
   const [lockoutMessage, setLockoutMessage] = useState<string | null>(null)
+  const [loginErrorMessage, setLoginErrorMessage] = useState<string | null>(
+    null
+  )
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
   const loginFailedMessage = t('Login failed')
 
@@ -127,6 +137,8 @@ export function UserAuthForm({
   )
   const hasAlternativeLogin =
     passkeyLoginEnabled || hasWeChatLogin || hasOAuthLogin
+  const canRegister =
+    !status?.self_use_mode_enabled && status?.register_enabled !== false
 
   useEffect(() => {
     if (requiresLegalConsent) {
@@ -179,6 +191,7 @@ export function UserAuthForm({
     }
 
     setLockoutMessage(null)
+    setLoginErrorMessage(null)
     setIsLoading(true)
     try {
       const res = await login({
@@ -194,8 +207,11 @@ export function UserAuthForm({
           toast.success(t('Welcome back!'))
         }
       } else {
+        const errorMessage = getServerErrorMessage(res, loginFailedMessage)
         if (res.code === 'LOGIN_LOCKED') {
-          setLockoutMessage(getServerErrorMessage(res, loginFailedMessage))
+          setLockoutMessage(errorMessage)
+        } else {
+          setLoginErrorMessage(errorMessage)
         }
         handleServerError(createServerError(res, loginFailedMessage))
       }
@@ -375,6 +391,7 @@ export function UserAuthForm({
                       {...field}
                       onChange={(event) => {
                         if (lockoutMessage) setLockoutMessage(null)
+                        if (loginErrorMessage) setLoginErrorMessage(null)
                         field.onChange(event)
                       }}
                     />
@@ -395,6 +412,10 @@ export function UserAuthForm({
                     <PasswordInput
                       placeholder={t('Enter password')}
                       {...field}
+                      onChange={(event) => {
+                        if (loginErrorMessage) setLoginErrorMessage(null)
+                        field.onChange(event)
+                      }}
                     />
                   </FormControl>
                   <FormMessage />
@@ -425,6 +446,33 @@ export function UserAuthForm({
                 <ShieldAlert />
                 <AlertTitle>{t('Temporary Login Lockout')}</AlertTitle>
                 <AlertDescription>{lockoutMessage}</AlertDescription>
+              </Alert>
+            )}
+
+            {!lockoutMessage && loginErrorMessage && (
+              <Alert variant='destructive'>
+                <AlertCircle />
+                <AlertTitle>{loginErrorMessage}</AlertTitle>
+                <AlertDescription className='mt-1 flex flex-wrap items-center gap-x-2 gap-y-1'>
+                  {canRegister && (
+                    <>
+                      <span>{t("Don't have an account?")}</span>
+                      <Link
+                        to='/sign-up'
+                        onClick={() =>
+                          savePendingSignUpEmail(form.getValues('username'))
+                        }
+                        className='font-medium'
+                      >
+                        {t('Sign up now')}
+                      </Link>
+                      <span aria-hidden='true'>·</span>
+                    </>
+                  )}
+                  <Link to='/forgot-password' className='font-medium'>
+                    {t('Forgot password?')}
+                  </Link>
+                </AlertDescription>
               </Alert>
             )}
 
