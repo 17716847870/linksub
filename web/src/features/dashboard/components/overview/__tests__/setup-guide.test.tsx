@@ -116,6 +116,7 @@ describe('overview setup guide', () => {
       'console-theme:max-sm:line-clamp-2',
       'console-theme:max-sm:min-h-[2lh]'
     )
+    expect(screen.queryByText('Runway')).not.toBeInTheDocument()
   })
 
   it('shows usage first and only a header entry when setup is complete', async () => {
