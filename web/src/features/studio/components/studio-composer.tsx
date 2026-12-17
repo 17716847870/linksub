@@ -84,7 +84,6 @@ import type {
 type StudioComposerProps = {
   state: StudioComposerState
   models: StudioCatalogModel[]
-  seriesList: string[]
   selectedModel: StudioCatalogModel | null
   isCatalogLoading: boolean
   isSubmitting: boolean
@@ -93,7 +92,6 @@ type StudioComposerProps = {
   onKindChange: (kind: StudioKind) => void
   onVideoModeChange: (mode: StudioVideoMode) => void
   onImageModeChange: (mode: StudioImageMode) => void
-  onSeriesChange: (series: string) => void
   onModelChange: (model: string) => void
   onPromptChange: (prompt: string) => void
   onDurationChange: (duration: number) => void
@@ -244,17 +242,7 @@ export function StudioComposer(props: StudioComposerProps) {
   const state = props.state
   const selectedModel = props.selectedModel
 
-  const filteredModels = props.models.filter((item) => {
-    if (!state.series) return true
-    return item.series === state.series
-  })
-
-  const seriesItems = props.seriesList.map((series) => ({
-    value: series,
-    label: series,
-  }))
-
-  const modelItems = filteredModels.map((item) => ({
+  const modelItems = props.models.map((item) => ({
     value: item.model_name,
     label: item.model_name,
   }))
@@ -546,8 +534,9 @@ export function StudioComposer(props: StudioComposerProps) {
     submitLabel = t('Generating...')
   }
 
-  const engineBadgeText = state.series
-    ? `${state.series} ${state.kind === 'video' ? t('Video') : t('Image')}`
+  const selectedSeries = props.selectedModel?.series ?? ''
+  const engineBadgeText = selectedSeries
+    ? `${selectedSeries} ${state.kind === 'video' ? t('Video') : t('Image')}`
     : ''
 
   return (
@@ -1103,35 +1092,6 @@ export function StudioComposer(props: StudioComposerProps) {
           <div className='flex flex-wrap items-center justify-between gap-2 border-t pt-2.5'>
             <div className='flex flex-wrap items-center gap-1.5'>
               <Select
-                items={seriesItems}
-                value={state.series}
-                disabled={props.isCatalogLoading || seriesItems.length === 0}
-                onValueChange={(value) => {
-                  if (value) props.onSeriesChange(value)
-                }}
-              >
-                <SelectTrigger
-                  aria-label={t('Model series')}
-                  size='sm'
-                  className='max-w-44 min-w-28'
-                >
-                  <span className='text-muted-foreground text-xs'>
-                    {t('Series')}
-                  </span>
-                  <SelectValue placeholder={t('None')} />
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  <SelectGroup>
-                    {seriesItems.map((item) => (
-                      <SelectItem key={item.value} value={item.value}>
-                        {item.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-
-              <Select
                 items={modelItems}
                 value={state.model}
                 disabled={props.isCatalogLoading || modelItems.length === 0}
@@ -1142,7 +1102,7 @@ export function StudioComposer(props: StudioComposerProps) {
                 <SelectTrigger
                   aria-label={t('Model')}
                   size='sm'
-                  className='max-w-56 min-w-36'
+                  className='max-w-72 min-w-44'
                 >
                   <span className='text-muted-foreground text-xs'>
                     {t('Model')}
@@ -1155,7 +1115,10 @@ export function StudioComposer(props: StudioComposerProps) {
                     }
                   />
                 </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
+                <SelectContent
+                  alignItemWithTrigger={false}
+                  className='max-h-72'
+                >
                   <SelectGroup>
                     {modelItems.map((item) => (
                       <SelectItem key={item.value} value={item.value}>

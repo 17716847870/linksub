@@ -32,7 +32,8 @@ import type {
 } from '../types'
 
 const studioApiMocks = vi.hoisted(() => ({
-  getStudioCatalog: vi.fn<() => Promise<StudioCatalogResponse>>(),
+  getStudioCatalog:
+    vi.fn<(tokenId?: number | null) => Promise<StudioCatalogResponse>>(),
   getStudioGroups: vi.fn<() => Promise<StudioGroupsResponse>>(),
   createStudioGroup:
     vi.fn<
@@ -543,5 +544,67 @@ describe('Studio', () => {
     fireEvent.drop(refImageSlot, { dataTransfer })
     expect(await screen.findByText('gpt-image-1-88.png')).toBeInTheDocument()
     fetchSpy.mockRestore()
+  })
+
+  test('omits the model series selector and lists all models inside the selected API key directly', async () => {
+    const user = userEvent.setup()
+    studioApiMocks.getStudioCatalog.mockResolvedValue({
+      video_models: [],
+      image_models: [],
+      token_models: [
+        {
+          model_name: 'gpt-image-2.5-flare',
+          kind: 'image',
+          series: 'OpenAI',
+          vendor_name: 'OpenAI',
+          enable_groups: ['default'],
+          modes: ['text_to_image', 'image_to_image'],
+          sizes: ['1024x1024'],
+          qualities: ['auto'],
+          max_count: 4,
+        },
+        {
+          model_name: 'Nano-banana-Pro',
+          kind: '',
+          series: 'Other',
+          enable_groups: ['default'],
+          modes: ['text_to_image', 'image_to_image'],
+          sizes: ['1024x1024'],
+          qualities: ['auto'],
+          max_count: 4,
+        },
+        {
+          model_name: '无限制-NovelAI-V5',
+          kind: '',
+          series: 'Other',
+          enable_groups: ['default'],
+          modes: ['text_to_image', 'image_to_image'],
+          sizes: ['1024x1024'],
+          qualities: ['auto'],
+          max_count: 4,
+        },
+      ],
+    })
+
+    renderStudio()
+
+    await waitFor(() =>
+      expect(studioApiMocks.getStudioCatalog).toHaveBeenCalledWith(11)
+    )
+    expect(screen.queryByLabelText('Model series')).not.toBeInTheDocument()
+
+    const modelTrigger = screen.getByRole('combobox', { name: 'Model' })
+    await waitFor(() => expect(modelTrigger).toBeEnabled())
+    await user.click(modelTrigger)
+
+    expect(
+      await screen.findByRole('option', { name: 'gpt-image-2.5-flare' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('option', { name: 'Nano-banana-Pro' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('option', { name: '无限制-NovelAI-V5' })
+    ).toBeVisible()
   })
 })

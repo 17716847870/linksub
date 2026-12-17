@@ -179,7 +179,6 @@ export function Studio(props: StudioProps = {}) {
     kind: props.initialKind ?? 'video',
     videoMode: 'omni_reference',
     imageMode: 'text_to_image',
-    series: '',
     model: props.initialModel ?? '',
     prompt: props.initialPrompt ?? '',
     duration: DEFAULT_VIDEO_DURATIONS[0],
@@ -216,12 +215,6 @@ export function Studio(props: StudioProps = {}) {
       }
     }
   }, [])
-
-  const catalogQuery = useQuery({
-    queryKey: ['studio-catalog'],
-    queryFn: getStudioCatalog,
-    staleTime: 60_000,
-  })
 
   const groupsQuery = useQuery({
     queryKey: ['studio-groups'],
@@ -279,57 +272,58 @@ export function Studio(props: StudioProps = {}) {
     [enabledKeys, resolvedTokenId]
   )
 
-  const rawModels = useMemo(() => {
-    if (!catalogQuery.data) return []
-    return composer.kind === 'video'
-      ? catalogQuery.data.video_models
-      : catalogQuery.data.image_models
-  }, [catalogQuery.data, composer.kind])
+  const catalogQuery = useQuery({
+    queryKey: ['studio-catalog', resolvedTokenId],
+    queryFn: () => getStudioCatalog(resolvedTokenId),
+    enabled: !apiKeysQuery.isLoading,
+    staleTime: 60_000,
+  })
 
-  const activeModels = useMemo(
-    () => filterModelsForToken(rawModels, selectedToken),
-    [rawModels, selectedToken]
-  )
+  const activeModels = useMemo(() => {
+    const data = catalogQuery.data
+    if (!data) return []
 
-  const seriesList = useMemo(() => {
-    const seen = new Set<string>()
-    const list: string[] = []
-    for (const model of activeModels) {
-      if (!seen.has(model.series)) {
-        seen.add(model.series)
-        list.push(model.series)
+    const preferredKind = composer.kind
+    const sortByKind = (models: StudioCatalogModel[]): StudioCatalogModel[] => {
+      const preferred: StudioCatalogModel[] = []
+      const others: StudioCatalogModel[] = []
+      for (const item of models) {
+        if (item.kind === preferredKind) {
+          preferred.push(item)
+        } else {
+          others.push(item)
+        }
       }
+      return [...preferred, ...others]
     }
-    return list
-  }, [activeModels])
 
-  const effectiveSeries = useMemo(() => {
-    if (composer.series && seriesList.includes(composer.series)) {
-      return composer.series
+    if (data.token_models !== undefined) {
+      return sortByKind(data.token_models)
     }
-    if (composer.model) {
-      const matched = activeModels.find(
-        (item) => item.model_name === composer.model
-      )
-      if (matched) return matched.series
-    }
-    return seriesList[0] ?? ''
-  }, [activeModels, composer.model, composer.series, seriesList])
 
-  const modelsInSeries = useMemo(
-    () => activeModels.filter((item) => item.series === effectiveSeries),
-    [activeModels, effectiveSeries]
-  )
+    const combined =
+      preferredKind === 'video'
+        ? [...data.video_models, ...data.image_models]
+        : [...data.image_models, ...data.video_models]
+    const seen = new Set<string>()
+    const deduped: StudioCatalogModel[] = []
+    for (const item of combined) {
+      if (seen.has(item.model_name)) continue
+      seen.add(item.model_name)
+      deduped.push(item)
+    }
+    return sortByKind(filterModelsForToken(deduped, selectedToken))
+  }, [catalogQuery.data, composer.kind, selectedToken])
 
   const effectiveModelName = useMemo(() => {
     if (
       composer.model &&
-      modelsInSeries.some((item) => item.model_name === composer.model)
+      activeModels.some((item) => item.model_name === composer.model)
     ) {
       return composer.model
     }
-    return modelsInSeries[0]?.model_name ?? ''
-  }, [composer.model, modelsInSeries])
+    return activeModels[0]?.model_name ?? ''
+  }, [activeModels, composer.model])
 
   const selectedCatalogModel = useMemo(
     () =>
@@ -367,7 +361,6 @@ export function Studio(props: StudioProps = {}) {
     return {
       ...composer,
       videoMode: effectiveVideoMode,
-      series: effectiveSeries,
       model: effectiveModelName,
       duration: durations.includes(composer.duration)
         ? composer.duration
@@ -386,7 +379,7 @@ export function Studio(props: StudioProps = {}) {
         : qualities[0],
       imageCount: Math.min(composer.imageCount, maxCount),
     }
-  }, [composer, effectiveModelName, effectiveSeries, selectedCatalogModel])
+  }, [composer, effectiveModelName, selectedCatalogModel])
 
   const items = useMemo(
     () => itemsQuery.data?.items ?? [],
@@ -485,7 +478,9 @@ export function Studio(props: StudioProps = {}) {
 
     const targetGroupId = selectedGroup === 'all' ? 0 : selectedGroup
     const vendorLabel =
-      selectedCatalogModel?.vendor_name || state.series || state.model
+      selectedCatalogModel?.vendor_name ||
+      selectedCatalogModel?.series ||
+      state.model
 
     setIsSubmitting(true)
     try {
@@ -843,9 +838,10 @@ export function Studio(props: StudioProps = {}) {
       }
 
       const catalogList =
-        item.kind === 'video'
+        catalogQuery.data?.token_models ??
+        (item.kind === 'video'
           ? (catalogQuery.data?.video_models ?? [])
-          : (catalogQuery.data?.image_models ?? [])
+          : (catalogQuery.data?.image_models ?? []))
       const matchedModel = catalogList.find(
         (entry) => entry.model_name === item.model
       )
@@ -855,7 +851,6 @@ export function Studio(props: StudioProps = {}) {
         kind: item.kind,
         videoMode: nextVideoMode,
         imageMode: nextImageMode,
-        series: matchedModel?.series ?? prev.series,
         model: matchedModel?.model_name ?? prev.model,
         prompt: item.prompt,
       }
@@ -1000,9 +995,8 @@ export function Studio(props: StudioProps = {}) {
       <StudioComposer
         state={resolvedComposerState}
         models={activeModels}
-        seriesList={seriesList}
         selectedModel={selectedCatalogModel}
-        isCatalogLoading={catalogQuery.isLoading}
+        isCatalogLoading={apiKeysQuery.isLoading || catalogQuery.isLoading}
         isSubmitting={isSubmitting}
         hasApiKey={selectedToken !== null}
         promptInputRef={promptInputRef}
@@ -1010,7 +1004,6 @@ export function Studio(props: StudioProps = {}) {
           setComposer((prev) => ({
             ...prev,
             kind,
-            series: '',
             model: '',
             shareToPlaza: kind === 'video' ? prev.shareToPlaza : false,
           }))
@@ -1020,9 +1013,6 @@ export function Studio(props: StudioProps = {}) {
         }
         onImageModeChange={(imageMode) =>
           setComposer((prev) => ({ ...prev, imageMode }))
-        }
-        onSeriesChange={(series) =>
-          setComposer((prev) => ({ ...prev, series, model: '' }))
         }
         onModelChange={(model) => setComposer((prev) => ({ ...prev, model }))}
         onPromptChange={(prompt) =>

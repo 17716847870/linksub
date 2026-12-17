@@ -116,7 +116,7 @@ export type StudioItemsResponse = {
 
 export type StudioCatalogModel = {
   model_name: string
-  kind: StudioKind
+  kind: StudioKind | ''
   series: string
   vendor_name?: string
   vendor_icon?: string
@@ -140,6 +140,7 @@ export type StudioCatalogModel = {
 export type StudioCatalogResponse = {
   video_models: StudioCatalogModel[]
   image_models: StudioCatalogModel[]
+  token_models?: StudioCatalogModel[]
   retention_days?: number
 }
 
@@ -165,7 +166,6 @@ export type StudioComposerState = {
   kind: StudioKind
   videoMode: StudioVideoMode
   imageMode: StudioImageMode
-  series: string
   model: string
   prompt: string
   duration: number

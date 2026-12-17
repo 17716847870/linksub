@@ -25,7 +25,10 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -665,6 +668,138 @@ func isLikelyImageModel(modelName string, endpoints []constant.EndpointType, plu
 	return false
 }
 
+func resolveStudioTokenModels(
+	c *gin.Context,
+	tokenID int,
+	pricingByName map[string]model.Pricing,
+	vendorByID map[int]model.PricingVendor,
+	videoByName map[string]StudioCatalogModel,
+	imageByName map[string]StudioCatalogModel,
+) []StudioCatalogModel {
+	userID := c.GetInt("id")
+	if userID <= 0 || tokenID <= 0 {
+		return []StudioCatalogModel{}
+	}
+	token, err := model.GetTokenByIds(tokenID, userID)
+	if err != nil || token == nil {
+		return []StudioCatalogModel{}
+	}
+
+	tokenGroup := strings.TrimSpace(token.Group)
+	userGroup := ""
+	if tokenGroup == "" || tokenGroup == "auto" {
+		userGroup, _ = model.GetUserGroup(userID, false)
+	}
+
+	var ownerGroups []string
+	if tokenGroup == "auto" {
+		if autoGroups, autoErr := token.GetAutoGroups(); autoErr == nil && len(autoGroups) > 0 {
+			ownerGroups = autoGroups
+		} else {
+			ownerGroups = service.GetUserAutoGroup(userGroup)
+		}
+	} else if tokenGroup != "" {
+		ownerGroups = []string{tokenGroup}
+	} else if userGroup != "" {
+		ownerGroups = []string{userGroup}
+	}
+
+	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+	if !acceptUnsetRatioModel {
+		userSettings, _ := model.GetUserSetting(userID, false)
+		if userSettings.AcceptUnsetRatioModel {
+			acceptUnsetRatioModel = true
+		}
+	}
+
+	limitMap := token.GetModelLimitsMap()
+	enabledModels := service.GetGroupsEnabledModels(ownerGroups)
+	allowedNames := make([]string, 0, len(enabledModels))
+	for _, modelName := range enabledModels {
+		if token.ModelLimitsEnabled {
+			matchingName := ratio_setting.RoutingMatchModelName(modelName)
+			if !limitMap[modelName] && !limitMap[matchingName] {
+				continue
+			}
+		}
+		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+			continue
+		}
+		allowedNames = append(allowedNames, modelName)
+	}
+	slices.Sort(allowedNames)
+
+	result := make([]StudioCatalogModel, 0, len(allowedNames))
+	for _, modelName := range allowedNames {
+		videoEntry, hasVideo := videoByName[modelName]
+		imageEntry, hasImage := imageByName[modelName]
+		switch {
+		case hasVideo && hasImage:
+			merged := videoEntry
+			merged.Modes = append(append([]string(nil), videoEntry.Modes...), imageEntry.Modes...)
+			merged.Sizes = imageEntry.Sizes
+			merged.Qualities = imageEntry.Qualities
+			merged.MaxCount = imageEntry.MaxCount
+			result = append(result, merged)
+		case hasImage:
+			result = append(result, imageEntry)
+		case hasVideo:
+			result = append(result, videoEntry)
+		default:
+			pricingItem, hasPricing := pricingByName[modelName]
+			vendor := model.PricingVendor{}
+			groups := ownerGroups
+			var usageSchema map[string]jsplugin.UsageFieldSchema
+			var icon, desc string
+			if hasPricing {
+				vendor = vendorByID[pricingItem.VendorID]
+				if len(pricingItem.EnableGroup) > 0 {
+					groups = pricingItem.EnableGroup
+				}
+				usageSchema = pricingItem.BillingUsageSchema
+				icon = pricingItem.Icon
+				desc = pricingItem.Description
+			}
+			if groups == nil {
+				groups = []string{}
+			}
+			ratios := []string{"16:9", "9:16", "1:1", "4:3", "3:4", "21:9"}
+			resolutions := []string{"480p", "720p", "1080p"}
+			sizes := []string{"1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792"}
+			if schema, ok := usageSchema["aspect_ratio"]; ok && len(schema.Enum) > 0 {
+				ratios = schema.Enum
+			}
+			if schema, ok := usageSchema["resolution"]; ok && len(schema.Enum) > 0 {
+				resolutions = schema.Enum
+			}
+			if schema, ok := usageSchema["size"]; ok && len(schema.Enum) > 0 {
+				sizes = schema.Enum
+			}
+			result = append(result, StudioCatalogModel{
+				ModelName:              modelName,
+				Kind:                   "",
+				Series:                 inferStudioSeries(modelName, vendor.Name),
+				VendorName:             vendor.Name,
+				VendorIcon:             vendor.Icon,
+				Icon:                   icon,
+				Description:            desc,
+				EnableGroups:           groups,
+				Modes:                  []string{"text_to_image", "image_to_image", "omni_reference", "text_to_video"},
+				Durations:              []int{4, 5, 6, 8, 10},
+				AspectRatios:           ratios,
+				Resolutions:            resolutions,
+				Sizes:                  sizes,
+				Qualities:              []string{"auto", "standard", "hd"},
+				MaxCount:               4,
+				SupportsReferenceImage: true,
+				MaxReferenceImages:     9,
+				UsageSchema:            usageSchema,
+			})
+		}
+	}
+	return result
+}
+
 func GetStudioCatalog(c *gin.Context) {
 	pricingList := model.GetPricing()
 	vendors := model.GetVendors()
@@ -676,8 +811,12 @@ func GetStudioCatalog(c *gin.Context) {
 
 	videoModels := make([]StudioCatalogModel, 0)
 	imageModels := make([]StudioCatalogModel, 0)
+	pricingByName := make(map[string]model.Pricing, len(pricingList))
+	videoByName := make(map[string]StudioCatalogModel)
+	imageByName := make(map[string]StudioCatalogModel)
 
 	for _, item := range pricingList {
+		pricingByName[item.ModelName] = item
 		plugins := model.TaskPluginsForModel(generation, item.ModelName)
 		vendor := vendorByID[item.VendorID]
 		series := inferStudioSeries(item.ModelName, vendor.Name)
@@ -721,7 +860,7 @@ func GetStudioCatalog(c *gin.Context) {
 				modes = []string{"omni_reference", "first_last_frame", "text_to_video"}
 			}
 
-			videoModels = append(videoModels, StudioCatalogModel{
+			videoEntry := StudioCatalogModel{
 				ModelName:              item.ModelName,
 				Kind:                   model.StudioKindVideo,
 				Series:                 series,
@@ -739,7 +878,9 @@ func GetStudioCatalog(c *gin.Context) {
 				SupportsReferenceAudio: supportsRefAudio,
 				MaxReferenceImages:     maxRefImages,
 				UsageSchema:            item.BillingUsageSchema,
-			})
+			}
+			videoModels = append(videoModels, videoEntry)
+			videoByName[item.ModelName] = videoEntry
 		}
 
 		if isLikelyImageModel(item.ModelName, item.SupportedEndpointTypes, plugins) {
@@ -747,7 +888,7 @@ func GetStudioCatalog(c *gin.Context) {
 			if schema, ok := item.BillingUsageSchema["size"]; ok && len(schema.Enum) > 0 {
 				sizes = schema.Enum
 			}
-			imageModels = append(imageModels, StudioCatalogModel{
+			imageEntry := StudioCatalogModel{
 				ModelName:              item.ModelName,
 				Kind:                   model.StudioKindImage,
 				Series:                 series,
@@ -763,18 +904,29 @@ func GetStudioCatalog(c *gin.Context) {
 				SupportsReferenceImage: true,
 				MaxReferenceImages:     9,
 				UsageSchema:            item.BillingUsageSchema,
-			})
+			}
+			imageModels = append(imageModels, imageEntry)
+			imageByName[item.ModelName] = imageEntry
+		}
+	}
+
+	data := gin.H{
+		"video_models":   videoModels,
+		"image_models":   imageModels,
+		"retention_days": model.StudioRetentionDays,
+	}
+	if rawTokenID := strings.TrimSpace(c.Query("token_id")); rawTokenID != "" {
+		if tokenID, err := strconv.Atoi(rawTokenID); err == nil && tokenID > 0 {
+			data["token_models"] = resolveStudioTokenModels(c, tokenID, pricingByName, vendorByID, videoByName, imageByName)
+		} else {
+			data["token_models"] = []StudioCatalogModel{}
 		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data": gin.H{
-			"video_models":   videoModels,
-			"image_models":   imageModels,
-			"retention_days": model.StudioRetentionDays,
-		},
+		"data":    data,
 	})
 }
 

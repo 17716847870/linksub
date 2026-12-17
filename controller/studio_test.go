@@ -21,6 +21,8 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	_ "github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -709,4 +711,104 @@ func TestStudioVideoCacheSingleflightAndCleanup(t *testing.T) {
 	require.NoError(t, cleanupErr)
 	_, statErr = os.Stat(staleVideoPath)
 	assert.True(t, os.IsNotExist(statErr))
+}
+
+func TestStudioCatalogListsAllModelsForSelectedToken(t *testing.T) {
+	router := setupStudioControllerTest(t)
+	router.GET("/api/studio/catalog", GetStudioCatalog)
+
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Token{}, &model.Model{}, &model.Vendor{}, &model.Option{}))
+	prevSelfUse := operation_setting.SelfUseModeEnabled
+	prevMemoryCache := common.MemoryCacheEnabled
+	prevRedisEnabled := common.RedisEnabled
+	prevModelPrice := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		operation_setting.SelfUseModeEnabled = prevSelfUse
+		common.MemoryCacheEnabled = prevMemoryCache
+		common.RedisEnabled = prevRedisEnabled
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prevModelPrice))
+		model.InvalidatePricingCache()
+	})
+	common.MemoryCacheEnabled = false
+	common.RedisEnabled = false
+	operation_setting.SelfUseModeEnabled = false
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-image-2.5-flare":0.01,"Nano-banana-Pro":0.12,"无限制-NovelAI-V5":0.2,"other-group-model":0.1}`))
+
+	chDraw := model.Channel{
+		Id: 10, Name: "draw-ch", Type: constant.ChannelTypeOpenAI, Key: "k1",
+		Status: common.ChannelStatusEnabled, Group: "draw",
+		Models: "gpt-image-2.5-flare,Nano-banana-Pro,无限制-NovelAI-V5",
+	}
+	chOther := model.Channel{
+		Id: 11, Name: "other-ch", Type: constant.ChannelTypeOpenAI, Key: "k2",
+		Status: common.ChannelStatusEnabled, Group: "other",
+		Models: "other-group-model",
+	}
+	for _, ch := range []*model.Channel{&chDraw, &chOther} {
+		require.NoError(t, model.DB.Create(ch).Error)
+		require.NoError(t, ch.AddAbilities(model.DB))
+	}
+	model.InvalidatePricingCache()
+
+	tokenAll := model.Token{
+		Id: 501, UserId: 101, Key: "tok-draw-all", Name: "draw-all",
+		Status: common.TokenStatusEnabled, Group: "draw",
+	}
+	tokenLimited := model.Token{
+		Id: 502, UserId: 101, Key: "tok-draw-lim", Name: "draw-lim",
+		Status: common.TokenStatusEnabled, Group: "draw",
+		ModelLimitsEnabled: true, ModelLimits: "Nano-banana-Pro,无限制-NovelAI-V5",
+	}
+	tokenOtherUser := model.Token{
+		Id: 503, UserId: 202, Key: "tok-bob", Name: "bob-key",
+		Status: common.TokenStatusEnabled, Group: "other",
+	}
+	for _, tok := range []*model.Token{&tokenAll, &tokenLimited, &tokenOtherUser} {
+		require.NoError(t, model.DB.Create(tok).Error)
+	}
+
+	// 1) Token in group "draw" returns ALL 3 models (including custom names that don't match image heuristics).
+	recAll := doStudioJSON(t, router, 101, http.MethodGet, "/api/studio/catalog?token_id=501", nil)
+	require.Equal(t, http.StatusOK, recAll.Code)
+	var respAll struct {
+		Success bool `json:"success"`
+		Data    struct {
+			TokenModels []StudioCatalogModel `json:"token_models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recAll.Body.Bytes(), &respAll))
+	require.True(t, respAll.Success)
+	gotAll := make([]string, 0, len(respAll.Data.TokenModels))
+	for _, m := range respAll.Data.TokenModels {
+		gotAll = append(gotAll, m.ModelName)
+	}
+	assert.Equal(t, []string{"Nano-banana-Pro", "gpt-image-2.5-flare", "无限制-NovelAI-V5"}, gotAll)
+
+	// 2) Token with ModelLimitsEnabled only lists its allowed models.
+	recLim := doStudioJSON(t, router, 101, http.MethodGet, "/api/studio/catalog?token_id=502", nil)
+	require.Equal(t, http.StatusOK, recLim.Code)
+	var respLim struct {
+		Success bool `json:"success"`
+		Data    struct {
+			TokenModels []StudioCatalogModel `json:"token_models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recLim.Body.Bytes(), &respLim))
+	gotLim := make([]string, 0, len(respLim.Data.TokenModels))
+	for _, m := range respLim.Data.TokenModels {
+		gotLim = append(gotLim, m.ModelName)
+	}
+	assert.Equal(t, []string{"Nano-banana-Pro", "无限制-NovelAI-V5"}, gotLim)
+
+	// 3) Requesting another user's token_id returns an empty token_models list.
+	recOther := doStudioJSON(t, router, 101, http.MethodGet, "/api/studio/catalog?token_id=503", nil)
+	require.Equal(t, http.StatusOK, recOther.Code)
+	var respOther struct {
+		Success bool `json:"success"`
+		Data    struct {
+			TokenModels []StudioCatalogModel `json:"token_models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recOther.Body.Bytes(), &respOther))
+	assert.Empty(t, respOther.Data.TokenModels)
 }

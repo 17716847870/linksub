@@ -37,9 +37,13 @@ type ServerResponse<T> = {
   data: T
 }
 
-export async function getStudioCatalog(): Promise<StudioCatalogResponse> {
+export async function getStudioCatalog(
+  tokenId?: number | null
+): Promise<StudioCatalogResponse> {
+  const suffix =
+    typeof tokenId === 'number' && tokenId > 0 ? `?token_id=${tokenId}` : ''
   const res = await api.get<ServerResponse<StudioCatalogResponse>>(
-    '/api/studio/catalog'
+    `/api/studio/catalog${suffix}`
   )
   return requireServerSuccess(res.data).data
 }
