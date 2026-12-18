@@ -128,6 +128,7 @@ export function CommonLogsFilterBar<TData>(
   const { isAdminView: isAdmin } = useLogsViewScope()
   const { sensitiveVisible, setSensitiveVisible } = useUsageLogsContext()
   const fetchingLogs = useIsFetching({ queryKey: ['logs'] })
+  const fetchingStats = useIsFetching({ queryKey: ['usage-logs-stats'] })
   const { data: adminGroups } = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
@@ -254,6 +255,26 @@ export function CommonLogsFilterBar<TData>(
     })
     queryClient.invalidateQueries({ queryKey: ['logs'] })
     queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+  }, [navigate, queryClient])
+
+  const handleRefresh = useCallback(async () => {
+    const { start, end } = getDefaultTimeRange()
+    setDraft({
+      sourceKey: buildSearchSourceKey({}),
+      filters: { startTime: start, endTime: end },
+      logType: LOG_TYPE_ALL_VALUE,
+    })
+
+    await navigate({
+      to: '/usage-logs/$section',
+      params: { section: 'common' },
+      search: {},
+      replace: true,
+    })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['logs'] }),
+      queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] }),
+    ])
   }, [navigate, queryClient])
 
   const handleKeyDown = useCallback(
@@ -524,7 +545,9 @@ export function CommonLogsFilterBar<TData>(
       hasActiveFilters={hasAdditionalFilters}
       onSearch={() => handleApply()}
       searchLoading={fetchingLogs > 0}
+      refreshLoading={fetchingLogs > 0 || fetchingStats > 0}
       onReset={handleReset}
+      onRefresh={() => void handleRefresh()}
     />
   )
 }

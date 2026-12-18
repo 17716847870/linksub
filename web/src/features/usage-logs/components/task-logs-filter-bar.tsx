@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
-import { type Table } from '@tanstack/react-table'
+import type { Table } from '@tanstack/react-table'
 import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -145,6 +145,19 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
     queryClient.invalidateQueries({ queryKey: ['logs'] })
   }, [navigate, props.logCategory, queryClient])
 
+  const handleRefresh = useCallback(async () => {
+    const { start, end } = getDefaultTimeRange()
+    setFilters({ startTime: start, endTime: end })
+
+    await navigate({
+      to: '/usage-logs/$section',
+      params: { section: props.logCategory },
+      search: {},
+      replace: true,
+    })
+    await queryClient.invalidateQueries({ queryKey: ['logs'] })
+  }, [navigate, props.logCategory, queryClient])
+
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       if (e.key === 'Enter') handleApply()
@@ -220,7 +233,9 @@ export function TaskLogsFilterBar<TData>(props: TaskLogsFilterBarProps<TData>) {
       hasActiveFilters={hasAdditionalFilters}
       onSearch={handleApply}
       searchLoading={fetchingLogs > 0}
+      refreshLoading={fetchingLogs > 0}
       onReset={handleReset}
+      onRefresh={() => void handleRefresh()}
     />
   )
 }

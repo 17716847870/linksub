@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { Table } from '@tanstack/react-table'
-import { ChevronDown, Loader2 } from 'lucide-react'
+import { ChevronDown, Loader2, RefreshCw } from 'lucide-react'
 import { useState, type ComponentProps, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -55,8 +55,10 @@ interface LogsFilterToolbarProps<TData> {
   hasAdvancedActiveFilters?: boolean
   advancedFilterCount?: number
   searchLoading?: boolean
+  refreshLoading?: boolean
   onReset: () => void
   onSearch: () => void
+  onRefresh?: () => void
   className?: string
 }
 
@@ -182,6 +184,23 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
                 {props.searchLoading && <Loader2 className='animate-spin' />}
                 {t('Search')}
               </Button>
+              {props.onRefresh && (
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='icon'
+                  onClick={props.onRefresh}
+                  disabled={props.refreshLoading}
+                  aria-label={t('Refresh')}
+                  aria-busy={props.refreshLoading}
+                  className={cn(props.compactMobile && 'size-9')}
+                >
+                  <RefreshCw
+                    className={cn(props.refreshLoading && 'animate-spin')}
+                    aria-hidden='true'
+                  />
+                </Button>
+              )}
               {props.actionEnd}
               <DataTableViewOptions table={props.table} />
             </>
@@ -286,6 +305,22 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
             {props.searchLoading && <Loader2 className='animate-spin' />}
             {t('Search')}
           </Button>
+          {props.onRefresh && (
+            <Button
+              type='button'
+              variant='outline'
+              onClick={props.onRefresh}
+              disabled={props.refreshLoading}
+              aria-busy={props.refreshLoading}
+            >
+              <RefreshCw
+                data-icon='inline-start'
+                className={cn(props.refreshLoading && 'animate-spin')}
+                aria-hidden='true'
+              />
+              {t('Refresh')}
+            </Button>
+          )}
           {props.actionEnd}
           <DataTableViewOptions table={props.table} />
         </div>
