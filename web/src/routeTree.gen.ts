@@ -42,6 +42,7 @@ import { Route as AuthenticatedCustomNavigationIdRouteImport } from './routes/_a
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
+import { Route as AuthenticatedIqCheckIndexRouteImport } from './routes/_authenticated/iq-check/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
@@ -251,6 +252,12 @@ const AuthenticatedErrorsErrorRoute =
   AuthenticatedErrorsErrorRouteImport.update({
     id: '/errors/$error',
     path: '/errors/$error',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedIqCheckIndexRoute =
+  AuthenticatedIqCheckIndexRouteImport.update({
+    id: '/iq-check/',
+    path: '/iq-check/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
@@ -520,6 +527,7 @@ export interface FileRoutesByFullPath {
   '/channels/': typeof AuthenticatedChannelsIndexRoute
   '/chat-records/': typeof AuthenticatedChatRecordsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/iq-check/': typeof AuthenticatedIqCheckIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -591,6 +599,7 @@ export interface FileRoutesByTo {
   '/channels': typeof AuthenticatedChannelsIndexRoute
   '/chat-records': typeof AuthenticatedChatRecordsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
+  '/iq-check': typeof AuthenticatedIqCheckIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
@@ -666,6 +675,7 @@ export interface FileRoutesById {
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
   '/_authenticated/chat-records/': typeof AuthenticatedChatRecordsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/_authenticated/iq-check/': typeof AuthenticatedIqCheckIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
@@ -740,6 +750,7 @@ export interface FileRouteTypes {
     | '/channels/'
     | '/chat-records/'
     | '/dashboard/'
+    | '/iq-check/'
     | '/keys/'
     | '/models/'
     | '/playground/'
@@ -811,6 +822,7 @@ export interface FileRouteTypes {
     | '/channels'
     | '/chat-records'
     | '/dashboard'
+    | '/iq-check'
     | '/keys'
     | '/models'
     | '/playground'
@@ -885,6 +897,7 @@ export interface FileRouteTypes {
     | '/_authenticated/channels/'
     | '/_authenticated/chat-records/'
     | '/_authenticated/dashboard/'
+    | '/_authenticated/iq-check/'
     | '/_authenticated/keys/'
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
@@ -1173,6 +1186,13 @@ declare module '@tanstack/react-router' {
       path: '/errors/$error'
       fullPath: '/errors/$error'
       preLoaderRoute: typeof AuthenticatedErrorsErrorRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/iq-check/': {
+      id: '/_authenticated/iq-check/'
+      path: '/iq-check'
+      fullPath: '/iq-check/'
+      preLoaderRoute: typeof AuthenticatedIqCheckIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/keys/': {
@@ -1554,6 +1574,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
   AuthenticatedChatRecordsIndexRoute: typeof AuthenticatedChatRecordsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
+  AuthenticatedIqCheckIndexRoute: typeof AuthenticatedIqCheckIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
@@ -1589,6 +1610,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
   AuthenticatedChatRecordsIndexRoute: AuthenticatedChatRecordsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
+  AuthenticatedIqCheckIndexRoute: AuthenticatedIqCheckIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,

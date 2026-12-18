@@ -399,6 +399,8 @@ func migrateDB() error {
 		&ChatRecordTarget{},
 		&ChatRecordVault{},
 		&UserGroupChannel{},
+		&IQCheckConfigRecord{},
+		&IQCheckResult{},
 	)
 	if err != nil {
 		return err

@@ -454,6 +454,16 @@ func SetApiRouter(router *gin.Engine) {
 			studioRoute.POST("/plaza/:id/unshare", middleware.DisableCache(), controller.UnshareStudioPlazaVideo)
 		}
 
+		iqCheckRoute := apiRouter.Group("/iq_check")
+		iqCheckRoute.Use(middleware.DisableCache())
+		{
+			iqCheckRoute.GET("/results", middleware.UserAuth(), controller.GetIQCheckResults)
+			iqCheckRoute.GET("/config", middleware.AdminAuth(), controller.GetIQCheckConfig)
+			iqCheckRoute.PUT("/config", middleware.AdminAuth(), controller.UpdateIQCheckConfig)
+			iqCheckRoute.POST("/run", middleware.AdminAuth(), controller.TriggerIQCheckRun)
+			iqCheckRoute.DELETE("/results/:id", middleware.AdminAuth(), controller.DeleteIQCheckResult)
+		}
+
 		vendorRoute := apiRouter.Group("/vendors")
 		vendorRoute.Use(middleware.AdminAuth())
 		{

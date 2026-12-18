@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -21,6 +22,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
+	service.RegisterSystemTaskHandler(iqCheckHandler{})
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and
@@ -148,6 +150,43 @@ func (asyncTaskPollHandler) NewPayload() any { return nil }
 
 func (asyncTaskPollHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary := service.RunTaskPollingOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
+// iqCheckHandler runs scheduled and manually triggered channel IQ checks.
+type iqCheckHandler struct{}
+
+func (iqCheckHandler) Type() string { return model.SystemTaskTypeIQCheck }
+
+func (iqCheckHandler) Enabled() bool {
+	cfg, err := getCachedIQCheckConfig()
+	if err != nil || cfg == nil {
+		return false
+	}
+	return cfg.Enabled && len(cfg.Targets) > 0 && strings.TrimSpace(cfg.Prompt) != ""
+}
+
+func (iqCheckHandler) Interval() time.Duration {
+	cfg, err := getCachedIQCheckConfig()
+	if err != nil || cfg == nil || cfg.IntervalMinutes < model.IQCheckMinIntervalMinutes {
+		return time.Duration(model.IQCheckDefaultIntervalMinutes) * time.Minute
+	}
+	return time.Duration(cfg.IntervalMinutes) * time.Minute
+}
+
+func (iqCheckHandler) NewPayload() any { return iqCheckTaskPayload{Manual: false} }
+
+func (iqCheckHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	payload := iqCheckTaskPayload{}
+	if err := task.DecodePayload(&payload); err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	summary, err := runIQCheckTask(ctx, payload, service.NewSystemTaskProgressReporter(task, runnerID))
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
 }
 

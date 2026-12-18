@@ -138,6 +138,9 @@ func main() {
 	// Auto-delete Studio image/video records and stored media older than 7 days
 	controller.StartStudioCleanupTask()
 
+	// Auto-delete IQ check HTML records older than 2 days
+	controller.StartIQCheckCleanupTask()
+
 	// Report this process as a system instance so the System Info page can show
 	// all currently alive nodes in multi-instance deployments.
 	service.StartSystemInstanceReporter()

@@ -352,6 +352,13 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"HEAD /api/studio/plaza/:id/content": accessTokenSessionRule,
 	"POST /api/studio/plaza/:id/unshare": accessTokenSessionRule,
 
+	// router/api-router.go: /api/iq_check
+	"GET /api/iq_check/results":        accessTokenSessionRule,
+	"GET /api/iq_check/config":         accessTokenSessionRule,
+	"PUT /api/iq_check/config":         accessTokenSessionRule,
+	"POST /api/iq_check/run":           accessTokenSessionRule,
+	"DELETE /api/iq_check/results/:id": accessTokenSessionRule,
+
 	// router/api-router.go: /api/chat_records (admin session only)
 	"GET /api/chat_records/vault/status":     accessTokenSessionRule,
 	"POST /api/chat_records/vault/challenge": accessTokenSessionRule,

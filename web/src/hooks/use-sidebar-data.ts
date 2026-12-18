@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   BarChart3,
+  BrainCircuit,
   Globe,
   Box,
   Clapperboard,
@@ -110,6 +111,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Video Plaza'),
             url: '/video-plaza',
             icon: Compass,
+          },
+          {
+            title: t('IQ Check'),
+            url: '/iq-check',
+            icon: BrainCircuit,
           },
           {
             title: t('Chat'),
