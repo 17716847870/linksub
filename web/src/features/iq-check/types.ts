@@ -18,9 +18,20 @@ For commercial licensing, please contact support@quantumnous.com
 */
 export type IQCheckResultStatus = 'succeeded' | 'failed'
 
+export type IQCheckReasoningEffort =
+  | ''
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+
 export type IQCheckTarget = {
-  channel_id: number
+  group: string
   model?: string
+  reasoning_effort?: IQCheckReasoningEffort
 }
 
 export type IQCheckConfig = {
@@ -44,9 +55,10 @@ export type IQCheckActiveTask = {
 export type IQCheckResultItem = {
   id: number
   run_id: string
-  channel_id: number
-  channel_name: string
+  group_name: string
+  group_description?: string
   model: string
+  reasoning_effort?: IQCheckReasoningEffort
   prompt: string
   status: IQCheckResultStatus
   html_content: string
@@ -56,9 +68,9 @@ export type IQCheckResultItem = {
   expires_at: number
 }
 
-export type IQCheckChannelSummary = {
-  channel_id: number
-  channel_name: string
+export type IQCheckGroupSummary = {
+  group: string
+  description?: string
 }
 
 export type IQCheckSummary = {
@@ -77,24 +89,22 @@ export type IQCheckResultsResponse = {
   page_size: number
   window_hours: number
   retention_days: number
-  channels: IQCheckChannelSummary[]
+  groups: IQCheckGroupSummary[]
   summary: IQCheckSummary
 }
 
-export type IQCheckChannelOption = {
-  id: number
-  name: string
-  type: number
-  status: number
-  test_model: string
-  models: string[]
+export type IQCheckGroupOption = {
   group: string
+  description?: string
+  channel_count: number
+  default_model: string
+  models: string[]
 }
 
 export type IQCheckConfigResponse = {
   config: IQCheckConfig
   active_task: IQCheckActiveTask | null
-  available_channels: IQCheckChannelOption[]
+  available_groups: IQCheckGroupOption[]
   retention_days: number
 }
 

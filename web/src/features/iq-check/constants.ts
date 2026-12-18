@@ -23,7 +23,7 @@ export const IQ_CHECK_MAX_WINDOW_HOURS = 48
 export const IQ_CHECK_MIN_INTERVAL_MINUTES = 10
 export const IQ_CHECK_MAX_INTERVAL_MINUTES = 10080
 export const IQ_CHECK_DEFAULT_INTERVAL_MINUTES = 360
-export const IQ_CHECK_PAGE_SIZE = 24
+export const IQ_CHECK_PAGE_SIZE = 60
 
 export const IQ_CHECK_INTERVAL_PRESETS = [
   { minutes: 60, labelKey: 'Every 1 hour' },
@@ -31,6 +31,17 @@ export const IQ_CHECK_INTERVAL_PRESETS = [
   { minutes: 360, labelKey: 'Every 6 hours' },
   { minutes: 720, labelKey: 'Every 12 hours' },
   { minutes: 1440, labelKey: 'Every 24 hours' },
+] as const
+
+export const IQ_CHECK_REASONING_EFFORT_OPTIONS = [
+  { value: '__default__', effort: '', labelKey: 'Reasoning: Default' },
+  { value: 'none', effort: 'none', labelKey: 'Reasoning: None' },
+  { value: 'minimal', effort: 'minimal', labelKey: 'Reasoning: Minimal' },
+  { value: 'low', effort: 'low', labelKey: 'Reasoning: Low' },
+  { value: 'medium', effort: 'medium', labelKey: 'Reasoning: Medium' },
+  { value: 'high', effort: 'high', labelKey: 'Reasoning: High' },
+  { value: 'xhigh', effort: 'xhigh', labelKey: 'Reasoning: XHigh' },
+  { value: 'max', effort: 'max', labelKey: 'Reasoning: Max' },
 ] as const
 
 export const IQ_CHECK_EXAMPLE_PROMPT =

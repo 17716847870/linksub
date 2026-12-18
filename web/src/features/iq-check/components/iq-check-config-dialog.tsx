@@ -27,6 +27,7 @@ import { z } from 'zod'
 
 import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
+import { GroupBadge } from '@/components/group-badge'
 import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -56,11 +57,22 @@ import {
   IQ_CHECK_INTERVAL_PRESETS,
   IQ_CHECK_MAX_INTERVAL_MINUTES,
   IQ_CHECK_MIN_INTERVAL_MINUTES,
+  IQ_CHECK_REASONING_EFFORT_OPTIONS,
   IQ_CHECK_RETENTION_DAYS,
 } from '../constants'
-import type { IQCheckChannelOption, IQCheckTarget } from '../types'
+import type {
+  IQCheckGroupOption,
+  IQCheckReasoningEffort,
+  IQCheckTarget,
+} from '../types'
 
 const DEFAULT_MODEL_VALUE = '__default__'
+const DEFAULT_EFFORT_VALUE = '__default__'
+
+type SelectedGroupTargetState = {
+  model: string
+  reasoning_effort: IQCheckReasoningEffort
+}
 
 const iqCheckConfigSchema = z.object({
   enabled: z.boolean(),
@@ -84,9 +96,9 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
 
-  const [channelSearch, setChannelSearch] = useState('')
+  const [groupSearch, setGroupSearch] = useState('')
   const [selectedTargets, setSelectedTargets] = useState<
-    Record<number, string>
+    Record<string, SelectedGroupTargetState>
   >({})
 
   const configQuery = useQuery({
@@ -105,9 +117,9 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
     },
   })
 
-  const availableChannels = useMemo(
-    () => configQuery.data?.available_channels ?? [],
-    [configQuery.data?.available_channels]
+  const availableGroups = useMemo(
+    () => configQuery.data?.available_groups ?? [],
+    [configQuery.data?.available_groups]
   )
   const retentionDays =
     configQuery.data?.retention_days ?? IQ_CHECK_RETENTION_DAYS
@@ -123,52 +135,55 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
         cfg.interval_minutes || IQ_CHECK_DEFAULT_INTERVAL_MINUTES,
       prompt: cfg.prompt ?? '',
     })
-    const nextTargets: Record<number, string> = {}
+    const nextTargets: Record<string, SelectedGroupTargetState> = {}
     for (const target of cfg.targets ?? []) {
-      nextTargets[target.channel_id] = target.model ?? ''
+      if (!target.group) continue
+      nextTargets[target.group] = {
+        model: target.model ?? '',
+        reasoning_effort: target.reasoning_effort ?? '',
+      }
     }
     setSelectedTargets(nextTargets)
   }, [props.open, configQuery.data, form])
 
-  const channelById = useMemo(() => {
-    const map = new Map<number, IQCheckChannelOption>()
-    for (const channel of availableChannels) {
-      map.set(channel.id, channel)
+  const groupByName = useMemo(() => {
+    const map = new Map<string, IQCheckGroupOption>()
+    for (const option of availableGroups) {
+      map.set(option.group, option)
     }
     return map
-  }, [availableChannels])
+  }, [availableGroups])
 
-  const missingSelectedIds = useMemo(
+  const unavailableSelectedGroups = useMemo(
     () =>
-      Object.keys(selectedTargets)
-        .map(Number)
-        .filter((id) => !channelById.has(id)),
-    [selectedTargets, channelById]
+      Object.keys(selectedTargets).filter((groupName) => {
+        const option = groupByName.get(groupName)
+        return !option || option.channel_count === 0
+      }),
+    [selectedTargets, groupByName]
   )
 
-  const filteredChannels = useMemo(() => {
-    const query = channelSearch.trim().toLowerCase()
+  const filteredGroups = useMemo(() => {
+    const query = groupSearch.trim().toLowerCase()
     if (!query) {
-      return availableChannels
+      return availableGroups
     }
-    return availableChannels.filter((channel) => {
-      return (
-        channel.name.toLowerCase().includes(query) ||
-        String(channel.id).includes(query) ||
-        channel.group.toLowerCase().includes(query)
-      )
+    return availableGroups.filter((option) => {
+      const desc = option.description ? t(option.description).toLowerCase() : ''
+      return option.group.toLowerCase().includes(query) || desc.includes(query)
     })
-  }, [availableChannels, channelSearch])
+  }, [availableGroups, groupSearch, t])
 
   const selectedCount = Object.keys(selectedTargets).length
 
   const buildTargetList = (): IQCheckTarget[] =>
     Object.entries(selectedTargets)
-      .map(([id, model]) => ({
-        channel_id: Number(id),
-        model: model.trim(),
+      .map(([group, target]) => ({
+        group,
+        model: target.model.trim(),
+        reasoning_effort: target.reasoning_effort,
       }))
-      .sort((a, b) => a.channel_id - b.channel_id)
+      .sort((a, b) => a.group.localeCompare(b.group))
 
   const saveMutation = useMutation({
     mutationFn: async (input: {
@@ -182,12 +197,12 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
           throw new Error(t('Please enter a prompt asking the AI to draw HTML'))
         }
         if (targets.length === 0) {
-          throw new Error(t('Please select at least one channel'))
+          throw new Error(t('Please select at least one group'))
         }
       }
-      if (missingSelectedIds.length > 0) {
+      if (unavailableSelectedGroups.length > 0) {
         throw new Error(
-          t('Please remove deleted channels from the selection before saving')
+          t('Please remove groups with no available channels before saving')
         )
       }
 
@@ -221,26 +236,51 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
     },
   })
 
-  const toggleChannel = (channelId: number, checked: boolean) => {
+  const toggleGroup = (groupName: string, checked: boolean) => {
     setSelectedTargets((prev) => {
       const next = { ...prev }
       if (checked) {
-        if (!(channelId in next)) {
-          next[channelId] = ''
+        if (!(groupName in next)) {
+          next[groupName] = { model: '', reasoning_effort: '' }
         }
       } else {
-        delete next[channelId]
+        delete next[groupName]
       }
       return next
     })
   }
 
-  const updateChannelModel = (channelId: number, model: string) => {
+  const updateGroupModel = (groupName: string, model: string) => {
     setSelectedTargets((prev) => ({
       ...prev,
-      [channelId]: model,
+      [groupName]: {
+        model,
+        reasoning_effort: prev[groupName]?.reasoning_effort ?? '',
+      },
     }))
   }
+
+  const updateGroupReasoningEffort = (
+    groupName: string,
+    reasoningEffort: IQCheckReasoningEffort
+  ) => {
+    setSelectedTargets((prev) => ({
+      ...prev,
+      [groupName]: {
+        model: prev[groupName]?.model ?? '',
+        reasoning_effort: reasoningEffort,
+      },
+    }))
+  }
+
+  const reasoningEffortItems = useMemo(
+    () =>
+      IQ_CHECK_REASONING_EFFORT_OPTIONS.map((option) => ({
+        value: option.value,
+        label: t(option.labelKey),
+      })),
+    [t]
+  )
 
   const enabledValue = form.watch('enabled')
   const intervalValue = form.watch('interval_minutes')
@@ -278,7 +318,7 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
             </Label>
             <p className='text-muted-foreground text-xs'>
               {t(
-                'Automatically ask selected channels to generate HTML on the configured schedule.'
+                'Automatically route checks by group channel priority on the configured schedule.'
               )}
             </p>
           </div>
@@ -380,7 +420,7 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
         <div className='space-y-2.5'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div className='flex items-center gap-2'>
-              <Label>{t('Target channels')}</Label>
+              <Label>{t('Target groups')}</Label>
               <Badge variant='secondary' className='tabular-nums'>
                 {t('{{count}} selected', { count: selectedCount })}
               </Badge>
@@ -393,32 +433,40 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
               />
               <Input
                 type='search'
-                value={channelSearch}
-                onChange={(event) => setChannelSearch(event.target.value)}
-                placeholder={t('Search channels...')}
+                value={groupSearch}
+                onChange={(event) => setGroupSearch(event.target.value)}
+                placeholder={t('Search groups...')}
                 className='h-8 pl-8 text-xs'
               />
             </div>
           </div>
 
-          {missingSelectedIds.length > 0 ? (
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'Each check automatically routes to enabled channels in the group according to channel priority.'
+            )}
+          </p>
+
+          {unavailableSelectedGroups.length > 0 ? (
             <div className='border-destructive/40 bg-destructive/5 flex flex-col gap-1.5 rounded-lg border p-2.5 text-xs'>
               <div className='text-destructive flex items-center gap-1.5 font-medium'>
                 <AlertTriangle className='size-3.5' aria-hidden='true' />
                 <span>
-                  {t('Some previously configured channels no longer exist')}
+                  {t(
+                    'Some selected groups no longer exist or have no enabled channels'
+                  )}
                 </span>
               </div>
               <div className='flex flex-wrap gap-1.5'>
-                {missingSelectedIds.map((id) => (
+                {unavailableSelectedGroups.map((groupName) => (
                   <Button
-                    key={id}
+                    key={groupName}
                     type='button'
                     size='xs'
                     variant='outline'
-                    onClick={() => toggleChannel(id, false)}
+                    onClick={() => toggleGroup(groupName, false)}
                   >
-                    <span>#{id}</span>
+                    <span>{groupName}</span>
                     <Trash2 className='size-3' aria-hidden='true' />
                   </Button>
                 ))}
@@ -427,28 +475,37 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
           ) : null}
 
           <div className='max-h-64 divide-y overflow-y-auto rounded-lg border'>
-            {filteredChannels.length === 0 ? (
+            {filteredGroups.length === 0 ? (
               <p className='text-muted-foreground py-8 text-center text-xs'>
-                {t('No matching channels')}
+                {t('No matching groups')}
               </p>
             ) : (
-              filteredChannels.map((channel) => {
-                const isChecked = channel.id in selectedTargets
-                const selectedModel = selectedTargets[channel.id] ?? ''
-                const defaultModelLabel = channel.test_model
+              filteredGroups.map((groupOption) => {
+                const isChecked = groupOption.group in selectedTargets
+                const isDisabled = groupOption.channel_count === 0 && !isChecked
+                const targetState = selectedTargets[groupOption.group]
+                const selectedModel = targetState?.model ?? ''
+                const selectedEffort = targetState?.reasoning_effort ?? ''
+                const groupDesc = groupOption.description
+                  ? t(groupOption.description)
+                  : ''
+                const defaultModelLabel = groupOption.default_model
                   ? t('Default test model ({{model}})', {
-                      model: channel.test_model,
+                      model: groupOption.default_model,
                     })
                   : t('Default test model')
 
                 const modelOptions = [
                   { value: DEFAULT_MODEL_VALUE, label: defaultModelLabel },
-                  ...channel.models.map((modelName) => ({
+                  ...groupOption.models.map((modelName) => ({
                     value: modelName,
                     label: modelName,
                   })),
                 ]
-                if (selectedModel && !channel.models.includes(selectedModel)) {
+                if (
+                  selectedModel &&
+                  !groupOption.models.includes(selectedModel)
+                ) {
                   modelOptions.push({
                     value: selectedModel,
                     label: selectedModel,
@@ -457,61 +514,121 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
 
                 return (
                   <div
-                    key={channel.id}
+                    key={groupOption.group}
                     className='flex flex-wrap items-center justify-between gap-2 px-3 py-2'
                   >
-                    <label className='flex min-w-0 flex-1 cursor-pointer items-center gap-2.5'>
+                    <label
+                      className={
+                        isDisabled
+                          ? 'flex min-w-0 flex-1 cursor-not-allowed items-center gap-2.5 opacity-60'
+                          : 'flex min-w-0 flex-1 cursor-pointer items-center gap-2.5'
+                      }
+                    >
                       <Checkbox
                         checked={isChecked}
+                        disabled={isDisabled}
                         onCheckedChange={(checked) =>
-                          toggleChannel(channel.id, checked === true)
+                          toggleGroup(groupOption.group, checked === true)
                         }
                       />
                       <div className='min-w-0 flex-1'>
-                        <div className='flex items-center gap-1.5'>
-                          <span className='truncate text-sm font-medium'>
-                            {channel.name}
-                          </span>
-                          <Badge
-                            variant='outline'
-                            className='shrink-0 font-mono text-[11px] font-normal'
-                          >
-                            #{channel.id}
-                          </Badge>
-                          {channel.status !== 1 ? (
-                            <Badge
-                              variant='secondary'
-                              className='shrink-0 text-[10px]'
-                            >
-                              {t('Disabled')}
-                            </Badge>
+                        <div className='flex flex-wrap items-center gap-1.5'>
+                          <GroupBadge group={groupOption.group} />
+                          {groupDesc ? (
+                            <span className='text-muted-foreground truncate text-xs'>
+                              {groupDesc}
+                            </span>
                           ) : null}
+                          <Badge
+                            variant={
+                              groupOption.channel_count > 0
+                                ? 'secondary'
+                                : 'outline'
+                            }
+                            className='shrink-0 text-[10px] font-normal tabular-nums'
+                          >
+                            {groupOption.channel_count > 0
+                              ? t('{{count}} channels', {
+                                  count: groupOption.channel_count,
+                                })
+                              : t('No enabled channels')}
+                          </Badge>
                         </div>
-                        {channel.test_model ? (
-                          <p className='text-muted-foreground truncate font-mono text-[11px]'>
-                            {channel.test_model}
-                          </p>
-                        ) : null}
                       </div>
                     </label>
 
                     {isChecked ? (
-                      <div className='w-56 shrink-0'>
-                        {channel.models.length > 0 ? (
+                      <div className='flex flex-wrap items-center gap-2'>
+                        <div className='w-48 shrink-0'>
+                          {groupOption.models.length > 0 ? (
+                            <Select
+                              items={modelOptions}
+                              value={selectedModel || DEFAULT_MODEL_VALUE}
+                              onValueChange={(value) => {
+                                if (!value) return
+                                updateGroupModel(
+                                  groupOption.group,
+                                  value === DEFAULT_MODEL_VALUE ? '' : value
+                                )
+                              }}
+                            >
+                              <SelectTrigger
+                                aria-label={t('Model for {{group}}', {
+                                  group: groupOption.group,
+                                })}
+                                size='sm'
+                                className='h-7 w-full text-xs'
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent alignItemWithTrigger={false}>
+                                <SelectGroup>
+                                  {modelOptions.map((option) => (
+                                    <SelectItem
+                                      key={option.value}
+                                      value={option.value}
+                                    >
+                                      {option.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectGroup>
+                              </SelectContent>
+                            </Select>
+                          ) : (
+                            <Input
+                              value={selectedModel}
+                              onChange={(event) =>
+                                updateGroupModel(
+                                  groupOption.group,
+                                  event.target.value
+                                )
+                              }
+                              placeholder={defaultModelLabel}
+                              className='h-7 text-xs'
+                            />
+                          )}
+                        </div>
+
+                        <div className='w-36 shrink-0'>
                           <Select
-                            items={modelOptions}
-                            value={selectedModel || DEFAULT_MODEL_VALUE}
+                            items={reasoningEffortItems}
+                            value={selectedEffort || DEFAULT_EFFORT_VALUE}
                             onValueChange={(value) => {
                               if (!value) return
-                              updateChannelModel(
-                                channel.id,
-                                value === DEFAULT_MODEL_VALUE ? '' : value
+                              const matched =
+                                IQ_CHECK_REASONING_EFFORT_OPTIONS.find(
+                                  (item) => item.value === value
+                                )
+                              updateGroupReasoningEffort(
+                                groupOption.group,
+                                (matched?.effort ??
+                                  '') as IQCheckReasoningEffort
                               )
                             }}
                           >
                             <SelectTrigger
-                              aria-label={t('Model for {{channel}}', {
-                                channel: channel.name,
+                              aria-label={t('Reasoning effort for {{group}}', {
+                                group: groupOption.group,
                               })}
                               size='sm'
                               className='h-7 w-full text-xs'
@@ -520,7 +637,7 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
                             </SelectTrigger>
                             <SelectContent alignItemWithTrigger={false}>
                               <SelectGroup>
-                                {modelOptions.map((option) => (
+                                {reasoningEffortItems.map((option) => (
                                   <SelectItem
                                     key={option.value}
                                     value={option.value}
@@ -531,16 +648,7 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
                               </SelectGroup>
                             </SelectContent>
                           </Select>
-                        ) : (
-                          <Input
-                            value={selectedModel}
-                            onChange={(event) =>
-                              updateChannelModel(channel.id, event.target.value)
-                            }
-                            placeholder={defaultModelLabel}
-                            className='h-7 text-xs'
-                          />
-                        )}
+                        </div>
                       </div>
                     ) : null}
                   </div>
@@ -559,10 +667,10 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
       onOpenChange={props.onOpenChange}
       title={t('IQ Check Settings')}
       description={t(
-        'Configure scheduled HTML drawing checks for selected channels. Generated HTML is kept for {{days}} days and deleted automatically afterward.',
+        'Configure scheduled HTML drawing checks for selected groups. Generated HTML is kept for {{days}} days and deleted automatically afterward.',
         { days: retentionDays }
       )}
-      contentClassName='sm:max-w-3xl max-h-[90vh]'
+      contentClassName='sm:max-w-4xl max-h-[90vh]'
       footer={
         <div className='flex w-full flex-wrap items-center justify-end gap-2'>
           <Button

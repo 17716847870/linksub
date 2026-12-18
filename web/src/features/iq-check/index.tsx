@@ -26,7 +26,7 @@ import {
   Search,
   Settings2,
 } from 'lucide-react'
-import { type ReactNode, useDeferredValue, useState } from 'react'
+import { type ReactNode, useDeferredValue, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -56,8 +56,8 @@ import {
   getIQCheckResults,
   triggerIQCheckRun,
 } from './api'
-import { IQCheckCard } from './components/iq-check-card'
 import { IQCheckConfigDialog } from './components/iq-check-config-dialog'
+import { IQCheckGroupRow } from './components/iq-check-group-row'
 import { IQCheckPreviewDialog } from './components/iq-check-preview-dialog'
 import {
   IQ_CHECK_DEFAULT_WINDOW_HOURS,
@@ -77,7 +77,7 @@ export function IQCheck() {
   const [windowHours, setWindowHours] = useState<number>(
     IQ_CHECK_DEFAULT_WINDOW_HOURS
   )
-  const [selectedChannel, setSelectedChannel] = useState<string>('all')
+  const [selectedGroup, setSelectedGroup] = useState<string>('all')
   const [keyword, setKeyword] = useState('')
   const deferredKeyword = useDeferredValue(keyword)
   const [includeFailed, setIncludeFailed] = useState(false)
@@ -89,14 +89,11 @@ export function IQCheck() {
     null
   )
 
-  const selectedChannelId =
-    selectedChannel === 'all' ? 'all' : Number(selectedChannel)
-
   const resultsQuery = useQuery({
     queryKey: [
       'iq-check-results',
       windowHours,
-      selectedChannel,
+      selectedGroup,
       deferredKeyword,
       isAdmin && includeFailed,
       page,
@@ -112,7 +109,7 @@ export function IQCheck() {
     queryFn: () =>
       getIQCheckResults({
         hours: windowHours,
-        channelId: selectedChannelId,
+        group: selectedGroup,
         keyword: deferredKeyword,
         includeFailed: isAdmin && includeFailed,
         page,
@@ -147,7 +144,7 @@ export function IQCheck() {
   })
 
   const data = resultsQuery.data
-  const items = data?.items ?? []
+  const items = useMemo(() => data?.items ?? [], [data?.items])
   const total = data?.total ?? 0
   const retentionDays = data?.retention_days ?? IQ_CHECK_RETENTION_DAYS
   const summary = data?.summary
@@ -156,21 +153,51 @@ export function IQCheck() {
     activeTask?.status === 'pending' || activeTask?.status === 'running'
   const totalPages = Math.max(1, Math.ceil(total / IQ_CHECK_PAGE_SIZE))
 
-  const channelOptions = [
-    { value: 'all', label: t('All channels') },
-    ...(data?.channels ?? []).map((ch) => ({
-      value: String(ch.channel_id),
-      label: `${ch.channel_name} (#${ch.channel_id})`,
+  const groupedRows = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        groupName: string
+        groupDescription?: string
+        items: IQCheckResultItem[]
+      }
+    >()
+    for (const item of items) {
+      const key = item.group_name || 'default'
+      const existing = map.get(key)
+      if (existing) {
+        existing.items.push(item)
+        if (!existing.groupDescription && item.group_description) {
+          existing.groupDescription = item.group_description
+        }
+      } else {
+        map.set(key, {
+          groupName: key,
+          groupDescription: item.group_description,
+          items: [item],
+        })
+      }
+    }
+    return [...map.values()]
+  }, [items])
+
+  const groupOptions = [
+    { value: 'all', label: t('All groups') },
+    ...(data?.groups ?? []).map((entry) => ({
+      value: entry.group,
+      label: entry.description
+        ? `${entry.group} · ${t(entry.description)}`
+        : entry.group,
     })),
   ]
 
   const hasFilters =
-    selectedChannel !== 'all' ||
+    selectedGroup !== 'all' ||
     keyword.trim().length > 0 ||
     windowHours !== IQ_CHECK_DEFAULT_WINDOW_HOURS
 
   const resetFilters = () => {
-    setSelectedChannel('all')
+    setSelectedGroup('all')
     setKeyword('')
     setWindowHours(IQ_CHECK_DEFAULT_WINDOW_HOURS)
     setPage(1)
@@ -207,7 +234,7 @@ export function IQCheck() {
       )
     } else if (isAdmin) {
       emptyDescription = t(
-        'Configure a drawing prompt and select channels to start generating HTML previews.'
+        'Configure a drawing prompt and select groups to start generating HTML previews.'
       )
       emptyAction = (
         <Button type='button' size='sm' onClick={() => setConfigOpen(true)}>
@@ -231,20 +258,20 @@ export function IQCheck() {
     )
   } else {
     body = (
-      <div className='flex flex-col gap-4'>
-        <div className='grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3'>
-          {items.map((item) => (
-            <IQCheckCard
-              key={item.id}
-              item={item}
-              isAdmin={isAdmin}
-              onPreview={(selected) => setPreviewItem(selected)}
-              onDelete={
-                isAdmin ? (selected) => setDeletingItem(selected) : undefined
-              }
-            />
-          ))}
-        </div>
+      <div className='flex flex-col gap-6'>
+        {groupedRows.map((groupRow) => (
+          <IQCheckGroupRow
+            key={groupRow.groupName}
+            groupName={groupRow.groupName}
+            groupDescription={groupRow.groupDescription}
+            items={groupRow.items}
+            isAdmin={isAdmin}
+            onPreview={(selected) => setPreviewItem(selected)}
+            onDelete={
+              isAdmin ? (selected) => setDeletingItem(selected) : undefined
+            }
+          />
+        ))}
 
         {totalPages > 1 ? (
           <div className='flex items-center justify-center gap-2 pt-2'>
@@ -415,18 +442,18 @@ export function IQCheck() {
             {t('Last 48 hours')}
           </Button>
 
-          {channelOptions.length > 1 ? (
+          {groupOptions.length > 1 ? (
             <Select
-              items={channelOptions}
-              value={selectedChannel}
+              items={groupOptions}
+              value={selectedGroup}
               onValueChange={(value) => {
                 if (!value) return
-                setSelectedChannel(value)
+                setSelectedGroup(value)
                 setPage(1)
               }}
             >
               <SelectTrigger
-                aria-label={t('Filter by channel')}
+                aria-label={t('Filter by group')}
                 size='sm'
                 className='h-7 max-w-56 min-w-36 text-xs'
               >
@@ -434,7 +461,7 @@ export function IQCheck() {
               </SelectTrigger>
               <SelectContent alignItemWithTrigger={false}>
                 <SelectGroup>
-                  {channelOptions.map((option) => (
+                  {groupOptions.map((option) => (
                     <SelectItem key={option.value} value={option.value}>
                       {option.label}
                     </SelectItem>
@@ -494,7 +521,7 @@ export function IQCheck() {
                 setKeyword(event.target.value)
                 setPage(1)
               }}
-              placeholder={t('Search channel or model...')}
+              placeholder={t('Search group or model...')}
               className='h-7 pl-8 text-xs'
             />
           </div>

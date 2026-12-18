@@ -20,6 +20,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -30,6 +31,8 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -38,13 +41,15 @@ import (
 )
 
 const (
-	iqCheckPerChannelTimeout = 180 * time.Second
+	iqCheckPerChannelTimeout = 300 * time.Second
 	iqCheckMaxConcurrency    = 3
 	iqCheckMaxResponseBytes  = 2 << 20
 	iqCheckCleanupInterval   = 30 * time.Minute
 	iqCheckCleanupBatchSize  = 200
 	iqCheckConfigCacheTTL    = 15 * time.Second
 	iqCheckMaxErrorRunes     = 500
+	iqCheckMaxRetryRounds    = 3
+	iqCheckMaxTotalAttempts  = 10
 )
 
 var iqCheckUnsupportedChannelTypes = []int{
@@ -66,7 +71,8 @@ var (
 	iqCheckConfigCache   *model.IQCheckConfig
 	iqCheckConfigCacheAt time.Time
 
-	iqCheckInvokeChannel = invokeChannelForIQCheck
+	iqCheckInvokeChannel   = invokeChannelForIQCheck
+	iqCheckRetryRoundDelay = time.Second
 )
 
 var (
@@ -78,8 +84,8 @@ var (
 )
 
 type iqCheckTaskPayload struct {
-	Manual     bool  `json:"manual,omitempty"`
-	ChannelIDs []int `json:"channel_ids,omitempty"`
+	Manual bool     `json:"manual,omitempty"`
+	Groups []string `json:"groups,omitempty"`
 }
 
 type iqCheckTaskSummary struct {
@@ -100,29 +106,33 @@ type iqCheckActiveTaskView struct {
 	UpdatedAt int64                  `json:"updated_at"`
 }
 
-type iqCheckResultItemView struct {
-	ID           int64  `json:"id"`
-	RunID        string `json:"run_id"`
-	ChannelID    int    `json:"channel_id"`
-	ChannelName  string `json:"channel_name"`
-	Model        string `json:"model"`
-	Prompt       string `json:"prompt"`
-	Status       string `json:"status"`
-	HTMLContent  string `json:"html_content"`
-	ErrorMessage string `json:"error_message,omitempty"`
-	DurationMs   int64  `json:"duration_ms"`
-	CreatedAt    int64  `json:"created_at"`
-	ExpiresAt    int64  `json:"expires_at"`
+type iqCheckGroupSummaryView struct {
+	Group       string `json:"group"`
+	Description string `json:"description,omitempty"`
 }
 
-type iqCheckChannelOptionView struct {
-	ID        int      `json:"id"`
-	Name      string   `json:"name"`
-	Type      int      `json:"type"`
-	Status    int      `json:"status"`
-	TestModel string   `json:"test_model"`
-	Models    []string `json:"models"`
-	Group     string   `json:"group"`
+type iqCheckResultItemView struct {
+	ID               int64  `json:"id"`
+	RunID            string `json:"run_id"`
+	GroupName        string `json:"group_name"`
+	GroupDescription string `json:"group_description,omitempty"`
+	Model            string `json:"model"`
+	ReasoningEffort  string `json:"reasoning_effort,omitempty"`
+	Prompt           string `json:"prompt"`
+	Status           string `json:"status"`
+	HTMLContent      string `json:"html_content"`
+	ErrorMessage     string `json:"error_message,omitempty"`
+	DurationMs       int64  `json:"duration_ms"`
+	CreatedAt        int64  `json:"created_at"`
+	ExpiresAt        int64  `json:"expires_at"`
+}
+
+type iqCheckGroupOptionView struct {
+	Group        string   `json:"group"`
+	Description  string   `json:"description,omitempty"`
+	ChannelCount int      `json:"channel_count"`
+	DefaultModel string   `json:"default_model"`
+	Models       []string `json:"models"`
 }
 
 type updateIQCheckConfigRequest struct {
@@ -133,11 +143,23 @@ type updateIQCheckConfigRequest struct {
 }
 
 type triggerIQCheckRequest struct {
-	ChannelIDs []int `json:"channel_ids"`
+	Groups []string `json:"groups"`
 }
 
 func isIQCheckChannelSupported(channel *model.Channel) bool {
 	return channel != nil && !slices.Contains(iqCheckUnsupportedChannelTypes, channel.Type)
+}
+
+func resolveIQCheckGroupDescription(groupName string) string {
+	group := strings.TrimSpace(groupName)
+	if group == "" {
+		return ""
+	}
+	desc := strings.TrimSpace(setting.GetUsableGroupDescription(group))
+	if desc == "" || desc == group {
+		return ""
+	}
+	return desc
 }
 
 func invalidateIQCheckConfigCache() {
@@ -223,24 +245,188 @@ func CleanupExpiredIQCheckResults() (int64, error) {
 	return totalDeleted, nil
 }
 
-func resolveIQCheckModel(channel *model.Channel, overrideModel string) string {
+func buildIQCheckGroupOptions() ([]iqCheckGroupOptionView, error) {
+	channels, err := model.ListChannelsForIQCheck()
+	if err != nil {
+		return nil, err
+	}
+
+	type groupBucket struct {
+		channelCount int
+		defaultModel string
+		modelSet     map[string]struct{}
+	}
+	buckets := make(map[string]*groupBucket)
+	ensureBucket := func(group string) *groupBucket {
+		b, ok := buckets[group]
+		if !ok {
+			b = &groupBucket{modelSet: make(map[string]struct{})}
+			buckets[group] = b
+		}
+		return b
+	}
+
+	// Include configured groups from ratio & usable group settings.
+	for groupName := range ratio_setting.GetGroupRatioCopy() {
+		if trimmed := strings.TrimSpace(groupName); trimmed != "" && trimmed != "auto" {
+			ensureBucket(trimmed)
+		}
+	}
+	for groupName := range setting.GetUserUsableGroupsCopy() {
+		if trimmed := strings.TrimSpace(groupName); trimmed != "" && trimmed != "auto" {
+			ensureBucket(trimmed)
+		}
+	}
+
+	// Aggregate enabled supported channels (already ordered by priority DESC, id ASC).
+	for _, ch := range channels {
+		if !isIQCheckChannelSupported(ch) {
+			continue
+		}
+		chModels := ch.GetModels()
+		testModel := ""
+		if ch.TestModel != nil {
+			testModel = strings.TrimSpace(*ch.TestModel)
+		}
+		for rawGroup := range strings.SplitSeq(ch.Group, ",") {
+			groupName := strings.TrimSpace(rawGroup)
+			if groupName == "" || groupName == "auto" {
+				continue
+			}
+			b := ensureBucket(groupName)
+			if ch.Status != common.ChannelStatusEnabled {
+				continue
+			}
+			b.channelCount++
+			for _, m := range chModels {
+				if trimmed := strings.TrimSpace(m); trimmed != "" {
+					b.modelSet[trimmed] = struct{}{}
+				}
+			}
+			if b.defaultModel == "" {
+				if testModel != "" {
+					b.defaultModel = testModel
+				} else if len(chModels) > 0 {
+					b.defaultModel = strings.TrimSpace(chModels[0])
+				}
+			}
+		}
+	}
+
+	groupNames := make([]string, 0, len(buckets))
+	for groupName := range buckets {
+		groupNames = append(groupNames, groupName)
+	}
+	slices.SortFunc(groupNames, func(a, b string) int {
+		if a == "default" && b != "default" {
+			return -1
+		}
+		if b == "default" && a != "default" {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+
+	options := make([]iqCheckGroupOptionView, 0, len(groupNames))
+	for _, groupName := range groupNames {
+		b := buckets[groupName]
+		models := make([]string, 0, len(b.modelSet))
+		for m := range b.modelSet {
+			models = append(models, m)
+		}
+		slices.Sort(models)
+		defaultModel := b.defaultModel
+		if defaultModel == "" && len(models) > 0 {
+			defaultModel = models[0]
+		}
+		options = append(options, iqCheckGroupOptionView{
+			Group:        groupName,
+			Description:  resolveIQCheckGroupDescription(groupName),
+			ChannelCount: b.channelCount,
+			DefaultModel: defaultModel,
+			Models:       models,
+		})
+	}
+	return options, nil
+}
+
+func resolveIQCheckGroupModel(groupName, overrideModel string) string {
 	if trimmed := strings.TrimSpace(overrideModel); trimmed != "" {
 		return trimmed
 	}
-	if channel != nil {
-		if channel.TestModel != nil && strings.TrimSpace(*channel.TestModel) != "" {
-			return strings.TrimSpace(*channel.TestModel)
-		}
-		for _, m := range channel.GetModels() {
-			if trimmed := strings.TrimSpace(m); trimmed != "" {
-				return trimmed
+	channels, err := model.ListChannelsForIQCheck()
+	if err == nil {
+		for _, ch := range channels {
+			if ch.Status != common.ChannelStatusEnabled || !isIQCheckChannelSupported(ch) {
+				continue
 			}
+			if !channelBelongsToGroup(ch, groupName) {
+				continue
+			}
+			if ch.TestModel != nil && strings.TrimSpace(*ch.TestModel) != "" {
+				return strings.TrimSpace(*ch.TestModel)
+			}
+			for _, m := range ch.GetModels() {
+				if trimmed := strings.TrimSpace(m); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	if models := model.GetGroupEnabledModels(groupName); len(models) > 0 {
+		slices.Sort(models)
+		if trimmed := strings.TrimSpace(models[0]); trimmed != "" {
+			return trimmed
 		}
 	}
 	return "gpt-4o-mini"
 }
 
-func buildIQCheckRequest(modelName, prompt string, channel *model.Channel) (string, types.RelayFormat, bool, dto.Request, error) {
+func channelBelongsToGroup(ch *model.Channel, groupName string) bool {
+	if ch == nil || groupName == "" {
+		return false
+	}
+	for raw := range strings.SplitSeq(ch.Group, ",") {
+		if strings.TrimSpace(raw) == groupName {
+			return true
+		}
+	}
+	return false
+}
+
+// selectIQCheckChannelForGroup picks the highest-priority enabled supported
+// channel for (group, model) using the same priority routing as live API
+// traffic, skipping already-tried or unsupported channel IDs.
+func selectIQCheckChannelForGroup(groupName, modelName string, excludedIDs []int) (*model.Channel, []int, error) {
+	tried := slices.Clone(excludedIDs)
+	for range 100 {
+		var filters []hostdto.ChannelFilter
+		if len(tried) > 0 {
+			filters = []hostdto.ChannelFilter{
+				{
+					Kind:               hostdto.FilterDynamicProtection,
+					ExcludedChannelIDs: tried,
+				},
+			}
+		}
+		channel, err := model.GetRandomSatisfiedChannel(groupName, modelName, 0, filters)
+		if err != nil {
+			return nil, tried, err
+		}
+		if channel == nil {
+			return nil, tried, nil
+		}
+		if !isIQCheckChannelSupported(channel) {
+			tried = append(tried, channel.Id)
+			continue
+		}
+		return channel, tried, nil
+	}
+	return nil, tried, nil
+}
+
+func buildIQCheckRequest(modelName, prompt, reasoningEffort string, channel *model.Channel) (string, types.RelayFormat, bool, dto.Request, error) {
+	effort := model.NormalizeIQCheckReasoningEffort(reasoningEffort)
 	useResponses := (channel != nil && channel.Type == constant.ChannelTypeCodex) ||
 		strings.Contains(strings.ToLower(modelName), "codex")
 	if useResponses {
@@ -254,26 +440,32 @@ func buildIQCheckRequest(modelName, prompt string, channel *model.Channel) (stri
 		if err != nil {
 			return "", "", false, nil, err
 		}
-		return "/v1/responses", types.RelayFormatOpenAIResponses, isStream, &dto.OpenAIResponsesRequest{
+		req := &dto.OpenAIResponsesRequest{
 			Model:  modelName,
 			Input:  json.RawMessage(inputBytes),
 			Stream: lo.ToPtr(isStream),
-		}, nil
+		}
+		if effort != "" {
+			req.Reasoning = &dto.Reasoning{Effort: effort}
+		}
+		return "/v1/responses", types.RelayFormatOpenAIResponses, isStream, req, nil
 	}
 
-	return "/v1/chat/completions", types.RelayFormatOpenAI, false, &dto.GeneralOpenAIRequest{
-		Model:  modelName,
-		Stream: lo.ToPtr(false),
+	req := &dto.GeneralOpenAIRequest{
+		Model:           modelName,
+		Stream:          lo.ToPtr(false),
+		ReasoningEffort: effort,
 		Messages: []dto.Message{
 			{
 				Role:    "user",
 				Content: prompt,
 			},
 		},
-	}, nil
+	}
+	return "/v1/chat/completions", types.RelayFormatOpenAI, false, req, nil
 }
 
-func invokeChannelForIQCheck(ctx context.Context, channel *model.Channel, testUserID int, modelName string, prompt string) (string, error) {
+func invokeChannelForIQCheck(ctx context.Context, channel *model.Channel, testUserID int, groupName string, modelName string, reasoningEffort string, prompt string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -288,7 +480,7 @@ func invokeChannelForIQCheck(ctx context.Context, channel *model.Channel, testUs
 	reqCtx, cancel := context.WithTimeout(ctx, iqCheckPerChannelTimeout)
 	defer cancel()
 
-	requestPath, relayFormat, isStream, request, err := buildIQCheckRequest(modelName, prompt, channel)
+	requestPath, relayFormat, isStream, request, err := buildIQCheckRequest(modelName, prompt, reasoningEffort, channel)
 	if err != nil {
 		return "", err
 	}
@@ -306,8 +498,12 @@ func invokeChannelForIQCheck(ctx context.Context, channel *model.Channel, testUs
 	c.Set("id", testUserID)
 	c.Set("channel", channel.Type)
 	c.Set("base_url", channel.GetBaseURL())
-	group, _ := model.GetUserGroup(testUserID, false)
-	c.Set("group", group)
+	if trimmedGroup := strings.TrimSpace(groupName); trimmedGroup != "" {
+		c.Set("group", trimmedGroup)
+	} else {
+		group, _ := model.GetUserGroup(testUserID, false)
+		c.Set("group", group)
+	}
 
 	if setupErr := middleware.SetupContextForSelectedChannel(c, channel, modelName); setupErr != nil {
 		return "", setupErr
@@ -487,7 +683,6 @@ func extractTextFromJSONBody(body []byte) string {
 		return ""
 	}
 
-	// OpenAI Chat Completions
 	if content := ojson.GetBytes(body, "choices.0.message.content"); content.Exists() {
 		if content.Type == ojson.String {
 			if text := strings.TrimSpace(content.String()); text != "" {
@@ -509,7 +704,6 @@ func extractTextFromJSONBody(body []byte) string {
 		}
 	}
 
-	// OpenAI Responses API
 	if outputText := ojson.GetBytes(body, "output_text"); outputText.Exists() && outputText.Type == ojson.String {
 		if text := strings.TrimSpace(outputText.String()); text != "" {
 			return text
@@ -536,7 +730,6 @@ func extractTextFromJSONBody(body []byte) string {
 		}
 	}
 
-	// Anthropic Messages API
 	if content := ojson.GetBytes(body, "content"); content.Exists() && content.IsArray() {
 		var sb strings.Builder
 		content.ForEach(func(_, part ojson.Result) bool {
@@ -550,7 +743,6 @@ func extractTextFromJSONBody(body []byte) string {
 		}
 	}
 
-	// Gemini GenerateContent API
 	if parts := ojson.GetBytes(body, "candidates.0.content.parts"); parts.Exists() && parts.IsArray() {
 		var sb strings.Builder
 		parts.ForEach(func(_, part ojson.Result) bool {
@@ -574,7 +766,6 @@ func extractIQCheckHTML(raw string) (string, bool) {
 		return "", false
 	}
 
-	// 1. Prefer fenced code blocks (```html / ```htm > ```svg > untagged/xml with HTML markup).
 	bestPriority := 0
 	bestBlock := ""
 	for _, match := range iqCheckCodeFencePattern.FindAllStringSubmatch(trimmed, -1) {
@@ -612,7 +803,6 @@ func extractIQCheckHTML(raw string) (string, bool) {
 		return wrapIQCheckHTMLDocument(bestBlock), true
 	}
 
-	// 2. Fallback to raw HTML / SVG document inside the response.
 	if found := iqCheckDoctypePattern.FindString(trimmed); found != "" {
 		return strings.TrimSpace(found), true
 	}
@@ -623,7 +813,6 @@ func extractIQCheckHTML(raw string) (string, bool) {
 		return wrapIQCheckHTMLDocument(strings.TrimSpace(found)), true
 	}
 
-	// 3. Partial HTML fragment (e.g., <style>...<div>...<script>...) without outer <html>.
 	if iqCheckMarkupHintRe.MatchString(trimmed) {
 		start := strings.IndexByte(trimmed, '<')
 		end := strings.LastIndexByte(trimmed, '>')
@@ -672,9 +861,9 @@ func runIQCheckTask(ctx context.Context, payload iqCheckTaskPayload, report func
 		return iqCheckTaskSummary{}, errors.New("IQ check prompt is not configured")
 	}
 
-	targets := selectIQCheckTargets(cfg.Targets, payload.ChannelIDs)
+	targets := selectIQCheckTargets(cfg.Targets, payload.Groups)
 	if len(targets) == 0 {
-		return iqCheckTaskSummary{}, errors.New("no channels selected for IQ check")
+		return iqCheckTaskSummary{}, errors.New("no groups selected for IQ check")
 	}
 
 	testUserID, err := resolveChannelTestUserID(nil)
@@ -762,28 +951,29 @@ func runIQCheckTask(ctx context.Context, payload iqCheckTaskPayload, report func
 	return summary, nil
 }
 
-func selectIQCheckTargets(configured []model.IQCheckTarget, filterChannelIDs []int) []model.IQCheckTarget {
-	if len(filterChannelIDs) == 0 {
+func selectIQCheckTargets(configured []model.IQCheckTarget, filterGroups []string) []model.IQCheckTarget {
+	if len(filterGroups) == 0 {
 		return configured
 	}
-	byID := make(map[int]model.IQCheckTarget, len(configured))
+	byGroup := make(map[string]model.IQCheckTarget, len(configured))
 	for _, target := range configured {
-		byID[target.ChannelID] = target
+		byGroup[target.Group] = target
 	}
-	seen := make(map[int]struct{}, len(filterChannelIDs))
-	selected := make([]model.IQCheckTarget, 0, len(filterChannelIDs))
-	for _, channelID := range filterChannelIDs {
-		if channelID <= 0 {
+	seen := make(map[string]struct{}, len(filterGroups))
+	selected := make([]model.IQCheckTarget, 0, len(filterGroups))
+	for _, rawGroup := range filterGroups {
+		group := strings.TrimSpace(rawGroup)
+		if group == "" || group == "auto" {
 			continue
 		}
-		if _, dup := seen[channelID]; dup {
+		if _, dup := seen[group]; dup {
 			continue
 		}
-		seen[channelID] = struct{}{}
-		if target, ok := byID[channelID]; ok {
+		seen[group] = struct{}{}
+		if target, ok := byGroup[group]; ok {
 			selected = append(selected, target)
 		} else {
-			selected = append(selected, model.IQCheckTarget{ChannelID: channelID})
+			selected = append(selected, model.IQCheckTarget{Group: group})
 		}
 	}
 	return selected
@@ -791,57 +981,117 @@ func selectIQCheckTargets(configured []model.IQCheckTarget, filterChannelIDs []i
 
 func executeSingleIQCheckTarget(ctx context.Context, runID string, testUserID int, prompt string, target model.IQCheckTarget) bool {
 	start := time.Now()
-	channel, err := model.GetChannelById(target.ChannelID, true)
-	if err != nil || channel == nil {
-		record := &model.IQCheckResult{
-			RunID:        runID,
-			ChannelID:    target.ChannelID,
-			ChannelName:  fmt.Sprintf("#%d", target.ChannelID),
-			Model:        strings.TrimSpace(target.Model),
-			Prompt:       model.LongText(prompt),
-			Status:       model.IQCheckStatusFailed,
-			HTMLContent:  "",
-			ErrorMessage: "Channel not found",
-			DurationMs:   time.Since(start).Milliseconds(),
-			CreatedAt:    common.GetTimestamp(),
-		}
-		if createErr := model.CreateIQCheckResult(record); createErr != nil {
-			logger.LogWarn(ctx, common.LogText("failed to record missing channel iq check result: channel_id=%d err=%v", target.ChannelID, createErr))
-		}
-		return false
-	}
+	groupName := strings.TrimSpace(target.Group)
+	effort := model.NormalizeIQCheckReasoningEffort(target.ReasoningEffort)
+	modelName := resolveIQCheckGroupModel(groupName, target.Model)
 
-	modelName := resolveIQCheckModel(channel, target.Model)
-	htmlDoc, invokeErr := iqCheckInvokeChannel(ctx, channel, testUserID, modelName, prompt)
-	durationMs := time.Since(start).Milliseconds()
+	var lastChannel *model.Channel
+	var lastErr error
+	var htmlDoc string
+	var successDurationMs int64
+	totalAttempts := 0
+	succeeded := false
+
+	for round := 1; round <= iqCheckMaxRetryRounds && totalAttempts < iqCheckMaxTotalAttempts && !succeeded; round++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		if round > 1 && iqCheckRetryRoundDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(iqCheckRetryRoundDelay):
+			}
+		}
+
+		var excludedIDs []int
+		triedAnyInRound := false
+
+		for totalAttempts < iqCheckMaxTotalAttempts {
+			if ctx.Err() != nil {
+				return false
+			}
+			channel, nextExcluded, selectErr := selectIQCheckChannelForGroup(groupName, modelName, excludedIDs)
+			excludedIDs = nextExcluded
+			if selectErr != nil {
+				lastErr = selectErr
+				break
+			}
+			if channel == nil {
+				if !triedAnyInRound && lastErr == nil {
+					lastErr = fmt.Errorf("no available channel in group %q for model %q", groupName, modelName)
+				}
+				break
+			}
+
+			triedAnyInRound = true
+			totalAttempts++
+			lastChannel = channel
+
+			attemptStart := time.Now()
+			doc, invokeErr := iqCheckInvokeChannel(ctx, channel, testUserID, groupName, modelName, effort, prompt)
+			if invokeErr == nil {
+				htmlDoc = doc
+				lastErr = nil
+				successDurationMs = time.Since(attemptStart).Milliseconds()
+				succeeded = true
+				break
+			}
+
+			lastErr = invokeErr
+			logger.LogWarn(ctx, common.LogText(
+				"iq check attempt failed, retrying immediately: group=%s round=%d attempt=%d channel_id=%d name=%s model=%s err=%v",
+				groupName, round, totalAttempts, channel.Id, channel.Name, modelName, invokeErr,
+			))
+			excludedIDs = append(excludedIDs, channel.Id)
+		}
+
+		if !triedAnyInRound {
+			// Group has no enabled supported channel for this model; further rounds cannot succeed.
+			break
+		}
+	}
 
 	if ctx.Err() != nil {
 		return false
 	}
 
-	record := &model.IQCheckResult{
-		RunID:       runID,
-		ChannelID:   channel.Id,
-		ChannelName: channel.Name,
-		Model:       modelName,
-		Prompt:      model.LongText(prompt),
-		DurationMs:  durationMs,
-		CreatedAt:   common.GetTimestamp(),
+	durationMs := time.Since(start).Milliseconds()
+	if succeeded {
+		durationMs = successDurationMs
 	}
-	if invokeErr != nil {
+
+	record := &model.IQCheckResult{
+		RunID:           runID,
+		GroupName:       groupName,
+		Model:           modelName,
+		ReasoningEffort: effort,
+		Prompt:          model.LongText(prompt),
+		DurationMs:      durationMs,
+		CreatedAt:       common.GetTimestamp(),
+	}
+	if lastChannel != nil {
+		record.ChannelID = lastChannel.Id
+		record.ChannelName = lastChannel.Name
+	}
+
+	if !succeeded {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no available channel in group %q for model %q", groupName, modelName)
+		}
 		record.Status = model.IQCheckStatusFailed
-		record.ErrorMessage = truncateErrorMessage(invokeErr.Error())
-		logger.LogWarn(ctx, common.LogText("iq check failed: channel_id=%d name=%s model=%s err=%v", channel.Id, channel.Name, modelName, invokeErr))
+		record.ErrorMessage = truncateErrorMessage(lastErr.Error())
+		logger.LogWarn(ctx, common.LogText("iq check failed after %d attempts: group=%s model=%s err=%v", totalAttempts, groupName, modelName, lastErr))
 	} else {
 		record.Status = model.IQCheckStatusSucceeded
 		record.HTMLContent = model.LongText(htmlDoc)
 	}
 
 	if createErr := model.CreateIQCheckResult(record); createErr != nil {
-		logger.LogWarn(ctx, common.LogText("failed to persist iq check result: channel_id=%d err=%v", channel.Id, createErr))
+		logger.LogWarn(ctx, common.LogText("failed to persist iq check result: group=%s err=%v", groupName, createErr))
 		return false
 	}
-	return invokeErr == nil
+	return succeeded
 }
 
 func buildActiveIQCheckTaskView() *iqCheckActiveTaskView {
@@ -869,7 +1119,7 @@ func buildActiveIQCheckTaskView() *iqCheckActiveTaskView {
 func GetIQCheckResults(c *gin.Context) {
 	isAdmin := c.GetInt("role") >= common.RoleAdminUser
 	hours, _ := strconv.Atoi(c.Query("hours"))
-	channelID, _ := strconv.Atoi(c.Query("channel_id"))
+	group := strings.TrimSpace(c.Query("group"))
 	page, _ := strconv.Atoi(c.Query("p"))
 	pageSize, _ := strconv.Atoi(c.Query("page_size"))
 	keyword := strings.TrimSpace(c.Query("keyword"))
@@ -880,7 +1130,7 @@ func GetIQCheckResults(c *gin.Context) {
 
 	list, err := model.ListIQCheckResults(model.IQCheckResultQuery{
 		Hours:         hours,
-		ChannelID:     channelID,
+		Group:         group,
 		Keyword:       keyword,
 		IncludeFailed: includeFailed,
 		Page:          page,
@@ -897,25 +1147,53 @@ func GetIQCheckResults(c *gin.Context) {
 		return
 	}
 
+	var channelGroupFallback map[int]string
 	items := make([]iqCheckResultItemView, 0, len(list.Items))
 	for _, item := range list.Items {
+		groupName := strings.TrimSpace(item.GroupName)
+		if groupName == "" && item.ChannelID > 0 {
+			if channelGroupFallback == nil {
+				channelGroupFallback = make(map[int]string)
+				if chs, chErr := model.ListChannelsForIQCheck(); chErr == nil {
+					for _, ch := range chs {
+						firstGroup, _, _ := strings.Cut(ch.Group, ",")
+						if trimmed := strings.TrimSpace(firstGroup); trimmed != "" {
+							channelGroupFallback[ch.Id] = trimmed
+						}
+					}
+				}
+			}
+			groupName = channelGroupFallback[item.ChannelID]
+		}
+		if groupName == "" {
+			groupName = "default"
+		}
 		view := iqCheckResultItemView{
-			ID:          item.ID,
-			RunID:       item.RunID,
-			ChannelID:   item.ChannelID,
-			ChannelName: item.ChannelName,
-			Model:       item.Model,
-			Prompt:      string(item.Prompt),
-			Status:      item.Status,
-			HTMLContent: string(item.HTMLContent),
-			DurationMs:  item.DurationMs,
-			CreatedAt:   item.CreatedAt,
-			ExpiresAt:   item.CreatedAt + model.IQCheckRetentionSeconds,
+			ID:               item.ID,
+			RunID:            item.RunID,
+			GroupName:        groupName,
+			GroupDescription: resolveIQCheckGroupDescription(groupName),
+			Model:            item.Model,
+			ReasoningEffort:  item.ReasoningEffort,
+			Prompt:           string(item.Prompt),
+			Status:           item.Status,
+			HTMLContent:      string(item.HTMLContent),
+			DurationMs:       item.DurationMs,
+			CreatedAt:        item.CreatedAt,
+			ExpiresAt:        item.CreatedAt + model.IQCheckRetentionSeconds,
 		}
 		if isAdmin {
 			view.ErrorMessage = item.ErrorMessage
 		}
 		items = append(items, view)
+	}
+
+	groups := make([]iqCheckGroupSummaryView, 0, len(list.AvailableGroups))
+	for _, groupName := range list.AvailableGroups {
+		groups = append(groups, iqCheckGroupSummaryView{
+			Group:       groupName,
+			Description: resolveIQCheckGroupDescription(groupName),
+		})
 	}
 
 	resolvedPage := max(page, 1)
@@ -935,7 +1213,7 @@ func GetIQCheckResults(c *gin.Context) {
 			"page_size":      resolvedPageSize,
 			"window_hours":   list.WindowHours,
 			"retention_days": model.IQCheckRetentionDays,
-			"channels":       list.AvailableChannels,
+			"groups":         groups,
 			"summary": gin.H{
 				"enabled":          cfg.Enabled,
 				"interval_minutes": cfg.IntervalMinutes,
@@ -955,44 +1233,20 @@ func GetIQCheckConfig(c *gin.Context) {
 		return
 	}
 
-	channels, err := model.ListChannelsForIQCheck()
+	options, err := buildIQCheckGroupOptions()
 	if err != nil {
 		common.ApiError(c, err)
 		return
-	}
-
-	options := make([]iqCheckChannelOptionView, 0, len(channels))
-	for _, ch := range channels {
-		if !isIQCheckChannelSupported(ch) {
-			continue
-		}
-		testModel := ""
-		if ch.TestModel != nil {
-			testModel = strings.TrimSpace(*ch.TestModel)
-		}
-		models := ch.GetModels()
-		if models == nil {
-			models = []string{}
-		}
-		options = append(options, iqCheckChannelOptionView{
-			ID:        ch.Id,
-			Name:      ch.Name,
-			Type:      ch.Type,
-			Status:    ch.Status,
-			TestModel: testModel,
-			Models:    models,
-			Group:     ch.Group,
-		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"config":             cfg,
-			"active_task":        buildActiveIQCheckTaskView(),
-			"available_channels": options,
-			"retention_days":     model.IQCheckRetentionDays,
+			"config":           cfg,
+			"active_task":      buildActiveIQCheckTaskView(),
+			"available_groups": options,
+			"retention_days":   model.IQCheckRetentionDays,
 		},
 	})
 }
@@ -1015,9 +1269,16 @@ func UpdateIQCheckConfig(c *gin.Context) {
 		return
 	}
 
+	for _, target := range req.Targets {
+		if !model.IsValidIQCheckReasoningEffort(target.ReasoningEffort) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid reasoning effort value"))
+			return
+		}
+	}
+
 	targets := model.NormalizeIQCheckTargets(req.Targets)
 	if len(targets) > model.IQCheckMaxTargets {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Too many channels selected for IQ check"))
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Too many groups selected for IQ check"))
 		return
 	}
 
@@ -1027,19 +1288,28 @@ func UpdateIQCheckConfig(c *gin.Context) {
 			return
 		}
 		if len(targets) == 0 {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("At least one channel must be selected when scheduled IQ check is enabled"))
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("At least one group must be selected when scheduled IQ check is enabled"))
 			return
 		}
 	}
 
+	availableGroups, err := buildIQCheckGroupOptions()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	groupMap := make(map[string]iqCheckGroupOptionView, len(availableGroups))
+	for _, option := range availableGroups {
+		groupMap[option.Group] = option
+	}
 	for _, target := range targets {
-		ch, err := model.GetChannelById(target.ChannelID, false)
-		if err != nil || ch == nil {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected channel does not exist"))
+		option, ok := groupMap[target.Group]
+		if !ok {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected group does not exist"))
 			return
 		}
-		if !isIQCheckChannelSupported(ch) {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected channel type is not supported for IQ check"))
+		if option.ChannelCount == 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected group has no enabled supported channels"))
 			return
 		}
 	}
@@ -1082,26 +1352,36 @@ func TriggerIQCheckRun(c *gin.Context) {
 		return
 	}
 
-	targets := selectIQCheckTargets(cfg.Targets, req.ChannelIDs)
+	targets := selectIQCheckTargets(cfg.Targets, req.Groups)
 	if len(targets) == 0 {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Please select at least one channel first"))
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Please select at least one group first"))
 		return
 	}
+
+	availableGroups, err := buildIQCheckGroupOptions()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	groupMap := make(map[string]iqCheckGroupOptionView, len(availableGroups))
+	for _, option := range availableGroups {
+		groupMap[option.Group] = option
+	}
 	for _, target := range targets {
-		ch, chErr := model.GetChannelById(target.ChannelID, false)
-		if chErr != nil || ch == nil {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected channel does not exist"))
+		option, ok := groupMap[target.Group]
+		if !ok {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected group does not exist"))
 			return
 		}
-		if !isIQCheckChannelSupported(ch) {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected channel type is not supported for IQ check"))
+		if option.ChannelCount == 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Selected group has no enabled supported channels"))
 			return
 		}
 	}
 
 	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeIQCheck, iqCheckTaskPayload{
-		Manual:     true,
-		ChannelIDs: req.ChannelIDs,
+		Manual: true,
+		Groups: req.Groups,
 	})
 	if err != nil {
 		common.ApiError(c, err)

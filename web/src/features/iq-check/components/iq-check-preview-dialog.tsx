@@ -22,7 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
-import { Badge } from '@/components/ui/badge'
+import { GroupBadge } from '@/components/group-badge'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
@@ -52,8 +52,19 @@ export function IQCheckPreviewDialog(props: IQCheckPreviewDialogProps) {
     return buildSandboxedHtmlDoc(item.html_content)
   }, [item?.html_content])
 
+  let modelSummary = ''
+  if (item) {
+    modelSummary = item.reasoning_effort
+      ? `${item.model} (${item.reasoning_effort})`
+      : item.model
+  }
+
   const description = item
-    ? `${item.model} · ${formatDurationMs(item.duration_ms, locale)} · ${new Date(item.created_at * 1000).toLocaleString(locale)} · ${t('Auto-deletes on')} ${new Date(item.expires_at * 1000).toLocaleString(locale)}`
+    ? `${modelSummary} · ${formatDurationMs(item.duration_ms, locale)} · ${new Date(item.created_at * 1000).toLocaleString(locale)} · ${t('Auto-deletes on')} ${new Date(item.expires_at * 1000).toLocaleString(locale)}`
+    : ''
+
+  const groupDescription = item?.group_description
+    ? t(item.group_description)
     : ''
 
   return (
@@ -69,10 +80,12 @@ export function IQCheckPreviewDialog(props: IQCheckPreviewDialogProps) {
       title={
         item ? (
           <span className='inline-flex flex-wrap items-center gap-2'>
-            <span>{item.channel_name}</span>
-            <Badge variant='outline' className='font-mono text-xs font-normal'>
-              #{item.channel_id}
-            </Badge>
+            <GroupBadge group={item.group_name} />
+            {groupDescription ? (
+              <span className='text-muted-foreground text-sm font-normal'>
+                {groupDescription}
+              </span>
+            ) : null}
           </span>
         ) : (
           ''
@@ -180,8 +193,8 @@ export function IQCheckPreviewDialog(props: IQCheckPreviewDialogProps) {
                   sandbox='allow-scripts'
                   referrerPolicy='no-referrer'
                   srcDoc={sandboxedDoc}
-                  title={t('HTML preview for {{channel}}', {
-                    channel: item.channel_name,
+                  title={t('HTML preview for {{group}}', {
+                    group: item.group_name,
                   })}
                   className='h-[60vh] min-h-[360px] w-full border-0 bg-white'
                 />

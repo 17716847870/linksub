@@ -20,6 +20,7 @@ import { AlertTriangle, Clock, Expand, Gauge, Trash2 } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { GroupBadge } from '@/components/group-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
@@ -35,6 +36,7 @@ import type { IQCheckResultItem } from '../types'
 interface IQCheckCardProps {
   item: IQCheckResultItem
   isAdmin: boolean
+  hideGroupHeader?: boolean
   onPreview: (item: IQCheckResultItem) => void
   onDelete?: (item: IQCheckResultItem) => void
 }
@@ -60,6 +62,9 @@ export function IQCheckCard(props: IQCheckCardProps) {
     locale
   )
   const durationLabel = formatDurationMs(props.item.duration_ms, locale)
+  const groupDescription = props.item.group_description
+    ? t(props.item.group_description)
+    : ''
 
   return (
     <article className='bg-card text-card-foreground group flex flex-col overflow-hidden rounded-xl border shadow-xs transition-shadow hover:shadow-md'>
@@ -69,8 +74,8 @@ export function IQCheckCard(props: IQCheckCardProps) {
             type='button'
             className='focus-visible:ring-ring relative block size-full cursor-pointer overflow-hidden bg-white text-left outline-none focus-visible:ring-2'
             onClick={() => props.onPreview(props.item)}
-            aria-label={t('Preview HTML from {{channel}}', {
-              channel: props.item.channel_name,
+            aria-label={t('Preview HTML from {{group}}', {
+              group: props.item.group_name,
             })}
           >
             <iframe
@@ -79,8 +84,8 @@ export function IQCheckCard(props: IQCheckCardProps) {
               loading='lazy'
               tabIndex={-1}
               srcDoc={sandboxedDoc}
-              title={t('HTML preview for {{channel}}', {
-                channel: props.item.channel_name,
+              title={t('HTML preview for {{group}}', {
+                group: props.item.group_name,
               })}
               className='pointer-events-none h-[200%] w-[200%] origin-top-left scale-50 border-0 bg-white'
             />
@@ -109,20 +114,37 @@ export function IQCheckCard(props: IQCheckCardProps) {
 
       <header className='flex items-start justify-between gap-2 px-3.5 pt-3 pb-1.5'>
         <div className='min-w-0 flex-1'>
-          <div className='flex items-center gap-1.5'>
-            <h3 className='truncate text-sm font-semibold'>
-              {props.item.channel_name}
-            </h3>
-            <Badge
-              variant='outline'
-              className='shrink-0 font-mono text-[11px] font-normal'
-            >
-              #{props.item.channel_id}
-            </Badge>
+          {!props.hideGroupHeader ? (
+            <div className='mb-1 flex min-w-0 items-center gap-1.5'>
+              <h3 className='min-w-0 truncate text-sm font-semibold'>
+                <GroupBadge group={props.item.group_name} />
+              </h3>
+              {groupDescription ? (
+                <span className='text-muted-foreground truncate text-xs'>
+                  {groupDescription}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          <div className='flex flex-wrap items-center gap-1.5'>
+            {props.hideGroupHeader ? (
+              <h3 className='truncate font-mono text-sm font-semibold'>
+                {props.item.model}
+              </h3>
+            ) : (
+              <p className='text-muted-foreground truncate font-mono text-xs'>
+                {props.item.model}
+              </p>
+            )}
+            {props.item.reasoning_effort ? (
+              <Badge
+                variant='outline'
+                className='h-4 shrink-0 px-1.5 font-mono text-[10px] font-normal'
+              >
+                {props.item.reasoning_effort}
+              </Badge>
+            ) : null}
           </div>
-          <p className='text-muted-foreground mt-0.5 truncate font-mono text-xs'>
-            {props.item.model}
-          </p>
         </div>
 
         <Badge

@@ -30,8 +30,9 @@ const (
 )
 
 type IQCheckTarget struct {
-	ChannelID int    `json:"channel_id"`
-	Model     string `json:"model,omitempty"`
+	Group           string `json:"group"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type IQCheckConfigRecord struct {
@@ -56,31 +57,28 @@ type IQCheckConfig struct {
 }
 
 type IQCheckResult struct {
-	ID           int64    `json:"id" gorm:"primaryKey"`
-	RunID        string   `json:"run_id" gorm:"type:varchar(64);index;not null"`
-	ChannelID    int      `json:"channel_id" gorm:"index:idx_iq_check_results_channel_created;not null"`
-	ChannelName  string   `json:"channel_name" gorm:"type:varchar(191);not null"`
-	Model        string   `json:"model" gorm:"type:varchar(191);index;not null"`
-	Prompt       LongText `json:"prompt" gorm:"not null"`
-	Status       string   `json:"status" gorm:"type:varchar(24);index;not null"`
-	HTMLContent  LongText `json:"html_content" gorm:"column:html_content;not null"`
-	ErrorMessage string   `json:"error_message,omitempty" gorm:"type:text"`
-	DurationMs   int64    `json:"duration_ms" gorm:"bigint;not null"`
-	CreatedAt    int64    `json:"created_at" gorm:"bigint;index:idx_iq_check_results_created;index:idx_iq_check_results_channel_created;not null"`
+	ID              int64    `json:"id" gorm:"primaryKey"`
+	RunID           string   `json:"run_id" gorm:"type:varchar(64);index;not null"`
+	GroupName       string   `json:"group_name" gorm:"column:group_name;type:varchar(64);index:idx_iq_check_results_group_created;default:''"`
+	ChannelID       int      `json:"channel_id" gorm:"index:idx_iq_check_results_channel_created;not null"`
+	ChannelName     string   `json:"channel_name" gorm:"type:varchar(191);not null"`
+	Model           string   `json:"model" gorm:"type:varchar(191);index;not null"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty" gorm:"type:varchar(32);default:''"`
+	Prompt          LongText `json:"prompt" gorm:"not null"`
+	Status          string   `json:"status" gorm:"type:varchar(24);index;not null"`
+	HTMLContent     LongText `json:"html_content" gorm:"column:html_content;not null"`
+	ErrorMessage    string   `json:"error_message,omitempty" gorm:"type:text"`
+	DurationMs      int64    `json:"duration_ms" gorm:"bigint;not null"`
+	CreatedAt       int64    `json:"created_at" gorm:"bigint;index:idx_iq_check_results_created;index:idx_iq_check_results_channel_created;index:idx_iq_check_results_group_created;not null"`
 }
 
 func (IQCheckResult) TableName() string {
 	return "iq_check_results"
 }
 
-type IQCheckChannelSummary struct {
-	ChannelID   int    `json:"channel_id"`
-	ChannelName string `json:"channel_name"`
-}
-
 type IQCheckResultQuery struct {
 	Hours         int
-	ChannelID     int
+	Group         string
 	Keyword       string
 	IncludeFailed bool
 	Page          int
@@ -88,11 +86,11 @@ type IQCheckResultQuery struct {
 }
 
 type IQCheckResultList struct {
-	Items             []*IQCheckResult
-	Total             int64
-	WindowHours       int
-	AvailableChannels []IQCheckChannelSummary
-	LatestCreatedAt   int64
+	Items           []*IQCheckResult
+	Total           int64
+	WindowHours     int
+	AvailableGroups []string
+	LatestCreatedAt int64
 }
 
 func IQCheckRetentionCutoff(now int64) int64 {
@@ -108,23 +106,42 @@ func DefaultIQCheckConfig() IQCheckConfig {
 	}
 }
 
+func IsValidIQCheckReasoningEffort(effort string) bool {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+func NormalizeIQCheckReasoningEffort(effort string) string {
+	normalized := strings.ToLower(strings.TrimSpace(effort))
+	if !IsValidIQCheckReasoningEffort(normalized) {
+		return ""
+	}
+	return normalized
+}
+
 func NormalizeIQCheckTargets(targets []IQCheckTarget) []IQCheckTarget {
 	if len(targets) == 0 {
 		return []IQCheckTarget{}
 	}
-	seen := make(map[int]struct{}, len(targets))
+	seen := make(map[string]struct{}, len(targets))
 	normalized := make([]IQCheckTarget, 0, len(targets))
 	for _, target := range targets {
-		if target.ChannelID <= 0 {
+		group := strings.TrimSpace(target.Group)
+		if group == "" || group == "auto" {
 			continue
 		}
-		if _, dup := seen[target.ChannelID]; dup {
+		if _, dup := seen[group]; dup {
 			continue
 		}
-		seen[target.ChannelID] = struct{}{}
+		seen[group] = struct{}{}
 		normalized = append(normalized, IQCheckTarget{
-			ChannelID: target.ChannelID,
-			Model:     strings.TrimSpace(target.Model),
+			Group:           group,
+			Model:           strings.TrimSpace(target.Model),
+			ReasoningEffort: NormalizeIQCheckReasoningEffort(target.ReasoningEffort),
 		})
 	}
 	return normalized
@@ -255,25 +272,24 @@ func ListIQCheckResults(query IQCheckResultQuery) (*IQCheckResultList, error) {
 		base = base.Where("status = ?", IQCheckStatusSucceeded)
 	}
 
-	type channelRow struct {
-		ChannelID   int
-		ChannelName string
-		LatestAt    int64
+	type groupRow struct {
+		GroupName string
+		LatestAt  int64
 	}
-	var channelRows []channelRow
+	var groupRows []groupRow
 	if err := base.Session(&gorm.Session{}).
-		Select("channel_id, MAX(channel_name) AS channel_name, MAX(created_at) AS latest_at").
-		Group("channel_id").
-		Order("latest_at DESC, channel_id ASC").
-		Scan(&channelRows).Error; err != nil {
+		Select("group_name, MAX(created_at) AS latest_at").
+		Where("group_name <> ''").
+		Group("group_name").
+		Order("latest_at DESC, group_name ASC").
+		Scan(&groupRows).Error; err != nil {
 		return nil, err
 	}
-	availableChannels := make([]IQCheckChannelSummary, 0, len(channelRows))
-	for _, row := range channelRows {
-		availableChannels = append(availableChannels, IQCheckChannelSummary{
-			ChannelID:   row.ChannelID,
-			ChannelName: row.ChannelName,
-		})
+	availableGroups := make([]string, 0, len(groupRows))
+	for _, row := range groupRows {
+		if trimmed := strings.TrimSpace(row.GroupName); trimmed != "" {
+			availableGroups = append(availableGroups, trimmed)
+		}
 	}
 
 	var latestRow struct {
@@ -288,12 +304,12 @@ func ListIQCheckResults(query IQCheckResultQuery) (*IQCheckResultList, error) {
 	}
 
 	filtered := base.Session(&gorm.Session{})
-	if query.ChannelID > 0 {
-		filtered = filtered.Where("channel_id = ?", query.ChannelID)
+	if group := strings.TrimSpace(query.Group); group != "" {
+		filtered = filtered.Where("group_name = ?", group)
 	}
 	if keyword := strings.TrimSpace(query.Keyword); keyword != "" {
 		likePattern := "%" + strings.ToLower(keyword) + "%"
-		filtered = filtered.Where("LOWER(channel_name) LIKE ? OR LOWER(model) LIKE ?", likePattern, likePattern)
+		filtered = filtered.Where("LOWER(group_name) LIKE ? OR LOWER(model) LIKE ?", likePattern, likePattern)
 	}
 
 	var total int64
@@ -311,11 +327,11 @@ func ListIQCheckResults(query IQCheckResultQuery) (*IQCheckResultList, error) {
 	}
 
 	return &IQCheckResultList{
-		Items:             items,
-		Total:             total,
-		WindowHours:       windowHours,
-		AvailableChannels: availableChannels,
-		LatestCreatedAt:   latestRow.LatestAt,
+		Items:           items,
+		Total:           total,
+		WindowHours:     windowHours,
+		AvailableGroups: availableGroups,
+		LatestCreatedAt: latestRow.LatestAt,
 	}, nil
 }
 
@@ -349,8 +365,8 @@ func DeleteExpiredIQCheckResults(cutoff int64, limit int) (int64, error) {
 func ListChannelsForIQCheck() ([]*Channel, error) {
 	var channels []*Channel
 	err := DB.Model(&Channel{}).
-		Select("id", "name", "type", "status", "test_model", "models", commonGroupCol).
-		Order("id ASC").
+		Select("id", "name", "type", "status", "priority", "weight", "test_model", "models", commonGroupCol).
+		Order("COALESCE(priority, 0) DESC, id ASC").
 		Find(&channels).Error
 	return channels, err
 }

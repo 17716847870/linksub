@@ -35,7 +35,7 @@ type ServerResponse<T> = {
 
 export async function getIQCheckResults(params: {
   hours?: number
-  channelId?: number | 'all'
+  group?: string | 'all'
   keyword?: string
   includeFailed?: boolean
   page?: number
@@ -45,8 +45,8 @@ export async function getIQCheckResults(params: {
   if (params.hours) {
     query.set('hours', String(params.hours))
   }
-  if (typeof params.channelId === 'number' && params.channelId > 0) {
-    query.set('channel_id', String(params.channelId))
+  if (params.group && params.group !== 'all') {
+    query.set('group', params.group)
   }
   if (params.keyword?.trim()) {
     query.set('keyword', params.keyword.trim())
@@ -88,10 +88,9 @@ export async function updateIQCheckConfig(payload: {
 }
 
 export async function triggerIQCheckRun(
-  channelIds?: number[]
+  groups?: string[]
 ): Promise<IQCheckRunResponse> {
-  const body =
-    channelIds && channelIds.length > 0 ? { channel_ids: channelIds } : {}
+  const body = groups && groups.length > 0 ? { groups } : {}
   const res = await api.post<ServerResponse<IQCheckRunResponse>>(
     '/api/iq_check/run',
     body

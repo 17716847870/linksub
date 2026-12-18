@@ -37,7 +37,7 @@ const iqCheckApiMocks = vi.hoisted(() => ({
     vi.fn<
       (params: {
         hours?: number
-        channelId?: number | 'all'
+        group?: string | 'all'
         keyword?: string
         includeFailed?: boolean
         page?: number
@@ -45,15 +45,18 @@ const iqCheckApiMocks = vi.hoisted(() => ({
       }) => Promise<IQCheckResultsResponse>
     >(),
   getIQCheckConfig: vi.fn<() => Promise<IQCheckConfigResponse>>(),
-  updateIQCheckConfig:
-    vi.fn<
-      (payload: {
-        enabled: boolean
-        interval_minutes: number
-        prompt: string
-        targets: Array<{ channel_id: number; model?: string }>
-      }) => Promise<IQCheckConfig>
-    >(),
+  updateIQCheckConfig: vi.fn<
+    (payload: {
+      enabled: boolean
+      interval_minutes: number
+      prompt: string
+      targets: Array<{
+        group: string
+        model?: string
+        reasoning_effort?: string
+      }>
+    }) => Promise<IQCheckConfig>
+  >(),
   triggerIQCheckRun: vi.fn<() => Promise<IQCheckRunResponse>>(),
   deleteIQCheckResult: vi.fn<(id: number) => Promise<void>>(),
 }))
@@ -95,9 +98,10 @@ function buildResultsResponse(
       {
         id: 101,
         run_id: 'iqrun_1',
-        channel_id: 7,
-        channel_name: 'OpenAI Primary',
-        model: 'gpt-4o',
+        group_name: 'vip',
+        group_description: 'VIP group',
+        model: 'gpt-6.3-astra',
+        reasoning_effort: 'xhigh',
         prompt: 'Draw a pelican riding a bicycle in HTML',
         status: 'succeeded',
         html_content:
@@ -112,7 +116,7 @@ function buildResultsResponse(
     page_size: 24,
     window_hours: 24,
     retention_days: 2,
-    channels: [{ channel_id: 7, channel_name: 'OpenAI Primary' }],
+    groups: [{ group: 'vip', description: 'VIP group' }],
     summary: {
       enabled: true,
       interval_minutes: 360,
@@ -150,7 +154,7 @@ describe('IQCheck page', () => {
       enabled: true,
       interval_minutes: 360,
       prompt: 'Draw a clock',
-      targets: [{ channel_id: 7, model: 'gpt-4o' }],
+      targets: [{ group: 'vip', model: 'gpt-6.3-astra', reasoning_effort: '' }],
       updated_at: Math.floor(Date.now() / 1000),
     })
   })
@@ -165,15 +169,16 @@ describe('IQCheck page', () => {
     })
   })
 
-  test('regular user sees sandboxed HTML cards without admin controls and can switch time window and inspect source', async () => {
+  test('regular user sees group name on sandboxed HTML cards without admin controls and can inspect source', async () => {
     const user = userEvent.setup()
     setMockUserRole(ROLE.USER)
     iqCheckApiMocks.getIQCheckResults.mockResolvedValue(buildResultsResponse())
 
     const { container } = renderIQCheck()
 
-    expect(await screen.findByText('OpenAI Primary')).toBeInTheDocument()
-    expect(screen.getByText('gpt-4o')).toBeInTheDocument()
+    expect(await screen.findByText('vip')).toBeInTheDocument()
+    expect(screen.getByText('gpt-6.3-astra')).toBeInTheDocument()
+    expect(screen.getByText('xhigh')).toBeInTheDocument()
     expect(
       screen.getByText('Kept for 2 days · Auto-delete')
     ).toBeInTheDocument()
@@ -219,7 +224,7 @@ describe('IQCheck page', () => {
     ).toBeInTheDocument()
   })
 
-  test('admin can trigger a manual run, configure scheduled targets, and delete a result', async () => {
+  test('admin can trigger a manual run, configure scheduled group targets, and delete a result', async () => {
     const user = userEvent.setup()
     setMockUserRole(ROLE.ADMIN)
     iqCheckApiMocks.getIQCheckResults.mockResolvedValue(buildResultsResponse())
@@ -232,15 +237,13 @@ describe('IQCheck page', () => {
         updated_at: 0,
       },
       active_task: null,
-      available_channels: [
+      available_groups: [
         {
-          id: 7,
-          name: 'OpenAI Primary',
-          type: 1,
-          status: 1,
-          test_model: 'gpt-4o',
-          models: ['gpt-4o', 'gpt-4o-mini'],
-          group: 'default',
+          group: 'vip',
+          description: 'VIP group',
+          channel_count: 3,
+          default_model: 'gpt-6.3-astra',
+          models: ['gpt-6.3-astra', 'gpt-4o'],
         },
       ],
       retention_days: 2,
@@ -248,7 +251,7 @@ describe('IQCheck page', () => {
 
     renderIQCheck()
 
-    expect(await screen.findByText('OpenAI Primary')).toBeInTheDocument()
+    expect(await screen.findByText('vip')).toBeInTheDocument()
 
     // Trigger immediate check.
     await user.click(screen.getByRole('button', { name: 'Run Now' }))
@@ -256,7 +259,7 @@ describe('IQCheck page', () => {
       expect(iqCheckApiMocks.triggerIQCheckRun).toHaveBeenCalledTimes(1)
     )
 
-    // Open settings dialog, fill example prompt, select channel, and save.
+    // Open settings dialog, fill example prompt, select group, and save.
     await user.click(screen.getByRole('button', { name: 'Settings' }))
     expect(await screen.findByText('IQ Check Settings')).toBeInTheDocument()
 
@@ -270,7 +273,7 @@ describe('IQCheck page', () => {
       expect(iqCheckApiMocks.updateIQCheckConfig).toHaveBeenCalledWith(
         expect.objectContaining({
           interval_minutes: 360,
-          targets: [{ channel_id: 7, model: '' }],
+          targets: [{ group: 'vip', model: '', reasoning_effort: '' }],
         })
       )
     )
@@ -285,13 +288,85 @@ describe('IQCheck page', () => {
     )
   })
 
+  test('groups interleaved results into one horizontal row per group with scroll controls', async () => {
+    const user = userEvent.setup()
+    setMockUserRole(ROLE.USER)
+    const now = Math.floor(Date.now() / 1000)
+    iqCheckApiMocks.getIQCheckResults.mockResolvedValue(
+      buildResultsResponse({
+        total: 3,
+        groups: [{ group: 'gpt-pro' }, { group: 'gpt-welfare' }],
+        items: [
+          {
+            id: 201,
+            run_id: 'r2',
+            group_name: 'gpt-pro',
+            model: 'gpt-6.3-astra',
+            prompt: 'Draw pelican',
+            status: 'succeeded',
+            html_content: '<!DOCTYPE html><html><body>pro-new</body></html>',
+            duration_ms: 2100,
+            created_at: now - 600,
+            expires_at: now + 47 * 3600,
+          },
+          {
+            id: 202,
+            run_id: 'r2',
+            group_name: 'gpt-welfare',
+            model: 'gpt-6.3-astra',
+            prompt: 'Draw pelican',
+            status: 'succeeded',
+            html_content: '<!DOCTYPE html><html><body>welfare</body></html>',
+            duration_ms: 1900,
+            created_at: now - 700,
+            expires_at: now + 47 * 3600,
+          },
+          {
+            id: 203,
+            run_id: 'r1',
+            group_name: 'gpt-pro',
+            model: 'gpt-4o',
+            prompt: 'Draw pelican',
+            status: 'succeeded',
+            html_content: '<!DOCTYPE html><html><body>pro-old</body></html>',
+            duration_ms: 1500,
+            created_at: now - 3600,
+            expires_at: now + 46 * 3600,
+          },
+        ],
+      })
+    )
+
+    renderIQCheck()
+
+    const proRow = await screen.findByRole('region', { name: 'gpt-pro' })
+    const welfareRow = screen.getByRole('region', { name: 'gpt-welfare' })
+
+    const proTrack = proRow.querySelector('[data-slot="iq-check-group-track"]')
+    expect(proTrack).not.toBeNull()
+    expect(proTrack?.className).toContain('flex-nowrap')
+    expect(proTrack?.className).toContain('overflow-x-auto')
+    expect(proRow.querySelectorAll('article')).toHaveLength(2)
+    expect(welfareRow.querySelectorAll('article')).toHaveLength(1)
+
+    const scrollBySpy = vi.fn()
+    if (proTrack) {
+      proTrack.scrollBy = scrollBySpy
+    }
+    await user.click(screen.getByRole('button', { name: 'Scroll right' }))
+    expect(scrollBySpy).toHaveBeenCalledWith({
+      left: 376,
+      behavior: 'smooth',
+    })
+  })
+
   test('renders error state with retry action when loading results fails', async () => {
     const user = userEvent.setup()
     setMockUserRole(ROLE.USER)
     iqCheckApiMocks.getIQCheckResults
       .mockRejectedValueOnce(new Error('network error'))
       .mockResolvedValueOnce(
-        buildResultsResponse({ items: [], total: 0, channels: [] })
+        buildResultsResponse({ items: [], total: 0, groups: [] })
       )
 
     renderIQCheck()

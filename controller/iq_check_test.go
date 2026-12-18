@@ -29,10 +29,14 @@ func setupIQCheckTestDB(t *testing.T) *gorm.DB {
 	oldDBType := common.MainDatabaseType()
 	oldRedis := common.RedisEnabled
 	oldMemoryCache := common.MemoryCacheEnabled
+	oldRetryTimes := common.RetryTimes
+	oldRetryDelay := iqCheckRetryRoundDelay
 	model.DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	common.RedisEnabled = false
 	common.MemoryCacheEnabled = false
+	common.RetryTimes = 0
+	iqCheckRetryRoundDelay = 0
 	model.InitDialectColumns()
 	invalidateIQCheckConfigCache()
 	t.Cleanup(func() {
@@ -40,6 +44,8 @@ func setupIQCheckTestDB(t *testing.T) *gorm.DB {
 		common.SetMainDatabaseType(oldDBType)
 		common.RedisEnabled = oldRedis
 		common.MemoryCacheEnabled = oldMemoryCache
+		common.RetryTimes = oldRetryTimes
+		iqCheckRetryRoundDelay = oldRetryDelay
 		model.InitDialectColumns()
 		invalidateIQCheckConfigCache()
 	})
@@ -47,6 +53,7 @@ func setupIQCheckTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, db.AutoMigrate(
 		&model.User{},
 		&model.Channel{},
+		&model.Ability{},
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
 		&model.IQCheckConfigRecord{},
@@ -160,37 +167,75 @@ func TestExtractIQCheckHTML(t *testing.T) {
 	}
 }
 
-func TestRunIQCheckTaskPersistsResultsAndCleansExpired(t *testing.T) {
+func TestRunIQCheckTaskRoutesByGroupPriorityAndCleansExpired(t *testing.T) {
 	db := setupIQCheckTestDB(t)
 
+	highPrio := int64(20)
+	lowPrio := int64(5)
 	testModel := "gpt-4o"
-	chOK := &model.Channel{
-		Name:      "Good Channel",
+
+	chVIPHigh := &model.Channel{
+		Name:      "VIP High Priority",
 		Type:      constant.ChannelTypeOpenAI,
-		Key:       "sk-good",
+		Key:       "sk-vip-high",
 		Status:    common.ChannelStatusEnabled,
+		Priority:  &highPrio,
 		Models:    "gpt-4o",
 		TestModel: &testModel,
+		Group:     "vip",
+	}
+	chVIPLow := &model.Channel{
+		Name:      "VIP Low Priority",
+		Type:      constant.ChannelTypeOpenAI,
+		Key:       "sk-vip-low",
+		Status:    common.ChannelStatusEnabled,
+		Priority:  &lowPrio,
+		Models:    "gpt-4o",
+		TestModel: &testModel,
+		Group:     "vip",
+	}
+	chDefault := &model.Channel{
+		Name:     "Default Channel",
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-default",
+		Status:   common.ChannelStatusEnabled,
+		Priority: &highPrio,
+		Models:   "gpt-4o-mini",
+		Group:    "default",
+	}
+	require.NoError(t, db.Create(chVIPHigh).Error)
+	require.NoError(t, db.Create(chVIPLow).Error)
+	require.NoError(t, db.Create(chDefault).Error)
+
+	require.NoError(t, db.Create(&model.Ability{
+		Group:     "vip",
+		Model:     "gpt-4o",
+		ChannelId: chVIPHigh.Id,
+		Enabled:   true,
+		Priority:  &highPrio,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group:     "vip",
+		Model:     "gpt-4o",
+		ChannelId: chVIPLow.Id,
+		Enabled:   true,
+		Priority:  &lowPrio,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
 		Group:     "default",
-	}
-	chErr := &model.Channel{
-		Name:   "Bad Channel",
-		Type:   constant.ChannelTypeOpenAI,
-		Key:    "sk-bad",
-		Status: common.ChannelStatusEnabled,
-		Models: "gpt-4o-mini",
-		Group:  "default",
-	}
-	require.NoError(t, db.Create(chOK).Error)
-	require.NoError(t, db.Create(chErr).Error)
+		Model:     "gpt-4o-mini",
+		ChannelId: chDefault.Id,
+		Enabled:   true,
+		Priority:  &highPrio,
+	}).Error)
 
 	_, err := model.SaveIQCheckConfig(&model.IQCheckConfig{
 		Enabled:         true,
 		IntervalMinutes: 60,
 		Prompt:          "Draw a clock in HTML",
 		Targets: []model.IQCheckTarget{
-			{ChannelID: chOK.Id, Model: ""},
-			{ChannelID: chErr.Id, Model: "gpt-4o-mini"},
+			{Group: "vip", Model: "", ReasoningEffort: "xhigh"},
+			{Group: "default", Model: "gpt-4o-mini", ReasoningEffort: "low"},
 		},
 	})
 	require.NoError(t, err)
@@ -198,8 +243,9 @@ func TestRunIQCheckTaskPersistsResultsAndCleansExpired(t *testing.T) {
 	// Seed an expired result (> 2 days old) to verify post-run cleanup deletes it.
 	require.NoError(t, model.CreateIQCheckResult(&model.IQCheckResult{
 		RunID:       "iqrun_old",
-		ChannelID:   chOK.Id,
-		ChannelName: chOK.Name,
+		GroupName:   "vip",
+		ChannelID:   chVIPHigh.Id,
+		ChannelName: chVIPHigh.Name,
 		Model:       "gpt-4o",
 		Prompt:      "old",
 		Status:      model.IQCheckStatusSucceeded,
@@ -207,14 +253,29 @@ func TestRunIQCheckTaskPersistsResultsAndCleansExpired(t *testing.T) {
 		CreatedAt:   common.GetTimestamp() - model.IQCheckRetentionSeconds - 300,
 	}))
 
+	// High-priority VIP channel fails -> must immediately fall back to low-priority VIP channel even when RetryTimes=0.
+	// Single-channel default group fails once -> must immediately retry in round 2 and succeed so every group succeeds!
+	var vipAttemptOrder []int
+	var defaultAttempts int
 	origInvoker := iqCheckInvokeChannel
-	iqCheckInvokeChannel = func(_ context.Context, ch *model.Channel, _ int, modelName, _ string) (string, error) {
-		if ch.Id == chOK.Id {
+	iqCheckInvokeChannel = func(_ context.Context, ch *model.Channel, _ int, groupName, modelName, effort, _ string) (string, error) {
+		if groupName == "vip" {
 			assert.Equal(t, "gpt-4o", modelName)
-			return "<!DOCTYPE html><html><body><p>OK</p></body></html>", nil
+			assert.Equal(t, "xhigh", effort)
+			vipAttemptOrder = append(vipAttemptOrder, ch.Id)
+			if ch.Id == chVIPHigh.Id {
+				return "", errors.New("high priority channel failed")
+			}
+			return "<!DOCTYPE html><html><body><p>VIP Fallback OK</p></body></html>", nil
 		}
+		assert.Equal(t, "default", groupName)
 		assert.Equal(t, "gpt-4o-mini", modelName)
-		return "", errors.New("upstream timeout")
+		assert.Equal(t, "low", effort)
+		defaultAttempts++
+		if defaultAttempts == 1 {
+			return "", errors.New("transient upstream timeout")
+		}
+		return "<!DOCTYPE html><html><body><p>Default Retry OK</p></body></html>", nil
 	}
 	t.Cleanup(func() { iqCheckInvokeChannel = origInvoker })
 
@@ -224,16 +285,60 @@ func TestRunIQCheckTaskPersistsResultsAndCleansExpired(t *testing.T) {
 		lastTotal = total
 	})
 	require.NoError(t, err)
+	assert.Equal(t, []int{chVIPHigh.Id, chVIPLow.Id}, vipAttemptOrder)
+	assert.Equal(t, 2, defaultAttempts)
 	assert.Equal(t, 2, summary.Tested)
-	assert.Equal(t, 1, summary.Succeeded)
-	assert.Equal(t, 1, summary.Failed)
+	assert.Equal(t, 2, summary.Succeeded)
+	assert.Equal(t, 0, summary.Failed)
 	assert.Equal(t, int64(1), summary.Cleaned)
 	assert.Equal(t, 2, lastProcessed)
 	assert.Equal(t, 2, lastTotal)
 
-	list, err := model.ListIQCheckResults(model.IQCheckResultQuery{Hours: 48, IncludeFailed: true, Page: 1, PageSize: 20})
+	list, err := model.ListIQCheckResults(model.IQCheckResultQuery{Hours: 48, IncludeFailed: false, Page: 1, PageSize: 20})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), list.Total)
+}
+
+func TestExecuteSingleIQCheckTargetStopsAfterMaxRetryRounds(t *testing.T) {
+	db := setupIQCheckTestDB(t)
+	prio := int64(10)
+	ch := &model.Channel{
+		Name:     "Always Failing",
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-fail",
+		Status:   common.ChannelStatusEnabled,
+		Priority: &prio,
+		Models:   "gpt-4o",
+		Group:    "broken",
+	}
+	require.NoError(t, db.Create(ch).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group:     "broken",
+		Model:     "gpt-4o",
+		ChannelId: ch.Id,
+		Enabled:   true,
+		Priority:  &prio,
+	}).Error)
+
+	attempts := 0
+	origInvoker := iqCheckInvokeChannel
+	iqCheckInvokeChannel = func(_ context.Context, _ *model.Channel, _ int, _, _, _, _ string) (string, error) {
+		attempts++
+		return "", errors.New("persistent 502")
+	}
+	t.Cleanup(func() { iqCheckInvokeChannel = origInvoker })
+
+	ok := executeSingleIQCheckTarget(context.Background(), "iqrun_fail", 1, "draw html", model.IQCheckTarget{
+		Group: "broken",
+		Model: "gpt-4o",
+	})
+	assert.False(t, ok)
+	assert.Equal(t, iqCheckMaxRetryRounds, attempts)
+
+	list, err := model.ListIQCheckResults(model.IQCheckResultQuery{Hours: 24, IncludeFailed: true, Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), list.Total)
+	assert.Equal(t, model.IQCheckStatusFailed, list.Items[0].Status)
 }
 
 func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
@@ -246,7 +351,7 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 		Key:    "sk-secret-key",
 		Status: common.ChannelStatusEnabled,
 		Models: "gpt-4o",
-		Group:  "default",
+		Group:  "vip",
 	}
 	chMidjourney := &model.Channel{
 		Name:   "MJ Channel",
@@ -254,21 +359,22 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 		Key:    "mj-key",
 		Status: common.ChannelStatusEnabled,
 		Models: "midjourney",
-		Group:  "default",
+		Group:  "mj-only",
 	}
 	require.NoError(t, db.Create(chOpenAI).Error)
 	require.NoError(t, db.Create(chMidjourney).Error)
 
-	// 1. Reject unsupported channel type and invalid interval.
+	// 1. Reject invalid interval, missing group, empty channel group, and invalid reasoning effort.
 	for _, tc := range []struct {
 		name string
 		body string
 	}{
 		{name: "interval too small", body: `{"enabled":false,"interval_minutes":5,"prompt":"hi","targets":[]}`},
-		{name: "enabled without prompt", body: fmt.Sprintf(`{"enabled":true,"interval_minutes":60,"prompt":" ","targets":[{"channel_id":%d}]}`, chOpenAI.Id)},
+		{name: "enabled without prompt", body: `{"enabled":true,"interval_minutes":60,"prompt":" ","targets":[{"group":"vip"}]}`},
 		{name: "enabled without targets", body: `{"enabled":true,"interval_minutes":60,"prompt":"draw html","targets":[]}`},
-		{name: "unsupported channel type", body: fmt.Sprintf(`{"enabled":true,"interval_minutes":60,"prompt":"draw html","targets":[{"channel_id":%d}]}`, chMidjourney.Id)},
-		{name: "missing channel", body: `{"enabled":true,"interval_minutes":60,"prompt":"draw html","targets":[{"channel_id":99999}]}`},
+		{name: "group without supported channels", body: `{"enabled":true,"interval_minutes":60,"prompt":"draw html","targets":[{"group":"mj-only"}]}`},
+		{name: "missing group", body: `{"enabled":true,"interval_minutes":60,"prompt":"draw html","targets":[{"group":"nonexistent-group"}]}`},
+		{name: "invalid reasoning effort", body: `{"enabled":true,"interval_minutes":60,"prompt":"draw html","targets":[{"group":"vip","reasoning_effort":"ultra"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
@@ -281,7 +387,7 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 	}
 
 	// 2. Valid config save succeeds.
-	validBody := fmt.Sprintf(`{"enabled":true,"interval_minutes":120,"prompt":"Draw a sunset HTML","targets":[{"channel_id":%d,"model":"gpt-4o"}]}`, chOpenAI.Id)
+	validBody := `{"enabled":true,"interval_minutes":120,"prompt":"Draw a sunset HTML","targets":[{"group":"vip","model":"gpt-4o","reasoning_effort":"high"}]}`
 	wSave := httptest.NewRecorder()
 	cSave, _ := gin.CreateTestContext(wSave)
 	cSave.Request = httptest.NewRequest(http.MethodPut, "/api/iq_check/config", bytes.NewBufferString(validBody))
@@ -289,21 +395,24 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 	UpdateIQCheckConfig(cSave)
 	require.Equal(t, http.StatusOK, wSave.Code)
 
-	// 3. Seed succeeded + failed results and verify non-admin cannot inspect failures or error_message.
+	// 3. Seed succeeded + failed results and verify non-admin cannot inspect failures or error_message, and never receives channel info.
 	now := common.GetTimestamp()
 	okResult := &model.IQCheckResult{
-		RunID:       "iqrun_1",
-		ChannelID:   chOpenAI.Id,
-		ChannelName: chOpenAI.Name,
-		Model:       "gpt-4o",
-		Prompt:      "Draw a sunset HTML",
-		Status:      model.IQCheckStatusSucceeded,
-		HTMLContent: "<!DOCTYPE html><html><body>sunset</body></html>",
-		DurationMs:  1200,
-		CreatedAt:   now - 10,
+		RunID:           "iqrun_1",
+		GroupName:       "vip",
+		ChannelID:       chOpenAI.Id,
+		ChannelName:     chOpenAI.Name,
+		Model:           "gpt-4o",
+		ReasoningEffort: "high",
+		Prompt:          "Draw a sunset HTML",
+		Status:          model.IQCheckStatusSucceeded,
+		HTMLContent:     "<!DOCTYPE html><html><body>sunset</body></html>",
+		DurationMs:      1200,
+		CreatedAt:       now - 10,
 	}
 	failResult := &model.IQCheckResult{
 		RunID:        "iqrun_1",
+		GroupName:    "vip",
 		ChannelID:    chOpenAI.Id,
 		ChannelName:  chOpenAI.Name,
 		Model:        "gpt-4o",
@@ -323,6 +432,7 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 	cUser.Request = httptest.NewRequest(http.MethodGet, "/api/iq_check/results?include_failed=true", nil)
 	GetIQCheckResults(cUser)
 	require.Equal(t, http.StatusOK, wUser.Code)
+	assert.NotContains(t, wUser.Body.String(), "OpenAI Channel")
 	var userResp struct {
 		Success bool `json:"success"`
 		Data    struct {
@@ -335,6 +445,7 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 	assert.Equal(t, int64(1), userResp.Data.Total)
 	require.Len(t, userResp.Data.Items, 1)
 	assert.Equal(t, okResult.ID, userResp.Data.Items[0].ID)
+	assert.Equal(t, "vip", userResp.Data.Items[0].GroupName)
 	assert.Empty(t, userResp.Data.Items[0].ErrorMessage)
 
 	wAdmin := httptest.NewRecorder()
@@ -385,11 +496,15 @@ func TestIQCheckHTTPHandlersPermissionsAndValidation(t *testing.T) {
 
 func TestInvokeChannelForIQCheckEndToEndMockUpstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	db := setupIQCheckTestDB(t)
-	_ = db
+	setupIQCheckTestDB(t)
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		var sent struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		require.NoError(t, common.DecodeJson(r.Body, &sent))
+		assert.Equal(t, "xhigh", sent.ReasoningEffort)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Here you go:\n` + "```html\\n<!DOCTYPE html><html><body><h1>IQ Test</h1></body></html>\\n```" + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`))
 	}))
@@ -404,10 +519,10 @@ func TestInvokeChannelForIQCheckEndToEndMockUpstream(t *testing.T) {
 		BaseURL: &baseURL,
 		Status:  common.ChannelStatusEnabled,
 		Models:  "gpt-4o",
-		Group:   "default",
+		Group:   "vip",
 	}
 
-	htmlDoc, err := invokeChannelForIQCheck(context.Background(), channel, 1, "gpt-4o", "Draw an HTML page")
+	htmlDoc, err := invokeChannelForIQCheck(context.Background(), channel, 1, "vip", "gpt-4o", "xhigh", "Draw an HTML page")
 	require.NoError(t, err)
 	assert.Equal(t, "<!DOCTYPE html><html><body><h1>IQ Test</h1></body></html>", htmlDoc)
 }
