@@ -533,12 +533,13 @@ func queryAdminOperationsPeriodStats(startTime int64, endTime int64, precomputed
 	stats.SubscriptionMoney = roundAdminOpsMoney(subAgg.Money)
 	stats.SubscriptionOrders = subAgg.Orders
 
-	// Redemption codes redeemed in [startTime, endTime)
+	// Redemption codes redeemed in [startTime, endTime).
+	// Use Unscoped so soft-deleted used codes (e.g. cleaned up after redemption) still count toward historical revenue.
 	var redAgg struct {
 		Quota int64 `gorm:"column:quota"`
 		Count int64 `gorm:"column:cnt"`
 	}
-	if err := DB.Model(&Redemption{}).
+	if err := DB.Unscoped().Model(&Redemption{}).
 		Select("COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
 		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
 			common.RedemptionCodeStatusUsed, startTime, endTime).
@@ -647,7 +648,7 @@ func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime 
 		Scan(&subMoney).Error; err != nil {
 		return stats, err
 	}
-	if err := DB.Model(&Redemption{}).
+	if err := DB.Unscoped().Model(&Redemption{}).
 		Select("COALESCE(SUM(quota), 0)").
 		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
 			common.RedemptionCodeStatusUsed, startTime, endTime).
@@ -768,7 +769,7 @@ func queryAdminOperationsPlatformStats(nowUnix int64, adminAdjustments []adminQu
 		Quota int64 `gorm:"column:quota"`
 		Count int64 `gorm:"column:cnt"`
 	}
-	if err := DB.Model(&Redemption{}).
+	if err := DB.Unscoped().Model(&Redemption{}).
 		Select("COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
 		Where("status = ?", common.RedemptionCodeStatusUsed).
 		Scan(&redAll).Error; err != nil {
@@ -841,7 +842,7 @@ func countDistinctPayingUsers(startTime int64, endTime int64, adminAdjustments [
 		userSet[id] = struct{}{}
 	}
 
-	redQuery := DB.Model(&Redemption{}).Where("status = ? AND used_user_id > 0", common.RedemptionCodeStatusUsed)
+	redQuery := DB.Unscoped().Model(&Redemption{}).Where("status = ? AND used_user_id > 0", common.RedemptionCodeStatusUsed)
 	if bounded {
 		redQuery = redQuery.Where("redeemed_time >= ? AND redeemed_time < ?", startTime, endTime)
 	}
@@ -941,7 +942,7 @@ func populateAdminOperationsDailyTrend(points []AdminOperationsDailyPoint, range
 		Quota    int64 `gorm:"column:quota"`
 		Count    int64 `gorm:"column:cnt"`
 	}
-	if err := DB.Model(&Redemption{}).
+	if err := DB.Unscoped().Model(&Redemption{}).
 		Select(redBucket+" AS day_index, COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
 		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
 			common.RedemptionCodeStatusUsed, rangeStart, endTime).
@@ -1187,7 +1188,7 @@ func queryAdminOperationsPaymentBreakdown(startTime int64, endTime int64, adminA
 		Quota int64 `gorm:"column:quota"`
 		Count int64 `gorm:"column:cnt"`
 	}
-	if err := DB.Model(&Redemption{}).
+	if err := DB.Unscoped().Model(&Redemption{}).
 		Select("COALESCE(SUM(quota), 0) AS quota, COUNT(*) AS cnt").
 		Where("status = ? AND redeemed_time >= ? AND redeemed_time < ?",
 			common.RedemptionCodeStatusUsed, startTime, endTime).
@@ -1289,7 +1290,7 @@ func queryAdminOperationsRecentTopUps(limit int, adminAdjustments []adminQuotaAd
 		Quota        int64 `gorm:"column:quota"`
 		RedeemedTime int64 `gorm:"column:redeemed_time"`
 	}
-	if err := DB.Model(&Redemption{}).
+	if err := DB.Unscoped().Model(&Redemption{}).
 		Select("id, used_user_id, quota, redeemed_time").
 		Where("status = ?", common.RedemptionCodeStatusUsed).
 		Order("redeemed_time DESC, id DESC").
