@@ -666,10 +666,16 @@ export function IQCheckConfigDialog(props: IQCheckConfigDialogProps) {
       open={props.open}
       onOpenChange={props.onOpenChange}
       title={t('IQ Check Settings')}
-      description={t(
-        'Configure scheduled HTML drawing checks for selected groups. Generated HTML is kept for {{days}} days and deleted automatically afterward.',
-        { days: retentionDays }
-      )}
+      description={
+        retentionDays === 1
+          ? t(
+              'Configure scheduled HTML drawing checks for selected groups. Generated HTML is kept for 1 day and deleted automatically afterward.'
+            )
+          : t(
+              'Configure scheduled HTML drawing checks for selected groups. Generated HTML is kept for {{days}} days and deleted automatically afterward.',
+              { days: retentionDays }
+            )
+      }
       contentClassName='sm:max-w-4xl max-h-[90vh]'
       footer={
         <div className='flex w-full flex-wrap items-center justify-end gap-2'>

@@ -12,7 +12,7 @@ const (
 	IQCheckStatusSucceeded = "succeeded"
 	IQCheckStatusFailed    = "failed"
 
-	IQCheckRetentionDays    = 2
+	IQCheckRetentionDays    = 1
 	IQCheckRetentionSeconds = int64(IQCheckRetentionDays * 24 * 3600)
 
 	IQCheckDefaultDisplayHours = 24

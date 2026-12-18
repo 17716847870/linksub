@@ -94,7 +94,7 @@ function makeItem(id: number, groupName: string): IQCheckResultItem {
     html_content: `<!DOCTYPE html><html><body><div>Card ${id}</div></body></html>`,
     duration_ms: 1500,
     created_at: now - id * 60,
-    expires_at: now + 47 * 3600,
+    expires_at: now + 23 * 3600,
   }
 }
 
@@ -220,7 +220,7 @@ describe('IQCheck virtualization and iframe lifecycle', () => {
       page: 1,
       page_size: 60,
       window_hours: 24,
-      retention_days: 2,
+      retention_days: 1,
       groups: items.map((item) => ({ group: item.group_name })),
       summary: {
         enabled: true,

@@ -235,11 +235,11 @@ func runIQCheckDBMatrixSuite(t *testing.T, db *gorm.DB, dbType common.DatabaseTy
 	assert.Equal(t, largeHTML, string(list24.Items[1].HTMLContent))
 	assert.Equal(t, []string{"vip", "default"}, list24.AvailableGroups)
 
-	// 48h window includes 30h-old result but NEVER includes >48h expired result.
-	list48, err := ListIQCheckResults(IQCheckResultQuery{Hours: 48, Page: 1, PageSize: 24})
+	// Requesting a larger window (e.g. 48h) clamps to 24h (1 day retention) and excludes >24h rows.
+	listClamped, err := ListIQCheckResults(IQCheckResultQuery{Hours: 48, Page: 1, PageSize: 24})
 	require.NoError(t, err)
-	assert.Equal(t, 48, list48.WindowHours)
-	assert.Equal(t, int64(3), list48.Total)
+	assert.Equal(t, IQCheckMaxDisplayHours, listClamped.WindowHours)
+	assert.Equal(t, int64(2), listClamped.Total)
 
 	// Admin IncludeFailed=true sees the failed item too.
 	listAdmin, err := ListIQCheckResults(IQCheckResultQuery{Hours: 24, IncludeFailed: true, Page: 1, PageSize: 24})
@@ -248,19 +248,19 @@ func runIQCheckDBMatrixSuite(t *testing.T, db *gorm.DB, dbType common.DatabaseTy
 	assert.Equal(t, recentFailure.ID, listAdmin.Items[0].ID)
 
 	// Group filter and case-insensitive keyword filter.
-	filtered, err := ListIQCheckResults(IQCheckResultQuery{Hours: 48, Group: "vip", Keyword: "CLAUDE", Page: 1, PageSize: 24})
+	filtered, err := ListIQCheckResults(IQCheckResultQuery{Hours: 24, Group: "vip", Keyword: "CLAUDE", Page: 1, PageSize: 24})
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), filtered.Total)
 	assert.Equal(t, recentSuccessB.ID, filtered.Items[0].ID)
 
-	// Expired cleanup deletes only rows older than 2 days.
+	// Expired cleanup deletes all rows older than 1 day (both 30h-old and >24h expired rows).
 	deletedExpired, err := DeleteExpiredIQCheckResults(IQCheckRetentionCutoff(now), 10)
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), deletedExpired)
+	assert.Equal(t, int64(2), deletedExpired)
 
 	var remaining int64
 	require.NoError(t, db.Model(&IQCheckResult{}).Count(&remaining).Error)
-	assert.Equal(t, int64(4), remaining)
+	assert.Equal(t, int64(3), remaining)
 
 	// Single row delete.
 	deletedOne, err := DeleteIQCheckResult(recentSuccessB.ID)

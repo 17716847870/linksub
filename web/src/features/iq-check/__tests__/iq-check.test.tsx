@@ -108,14 +108,14 @@ function buildResultsResponse(
           '<!DOCTYPE html><html><body><h1>Pelican</h1></body></html>',
         duration_ms: 2450,
         created_at: now - 1200,
-        expires_at: now + 47 * 3600,
+        expires_at: now + 23 * 3600,
       },
     ],
     total: 1,
     page: 1,
     page_size: 24,
     window_hours: 24,
-    retention_days: 2,
+    retention_days: 1,
     groups: [{ group: 'vip', description: 'VIP group' }],
     summary: {
       enabled: true,
@@ -179,9 +179,11 @@ describe('IQCheck page', () => {
     expect(await screen.findByText('vip')).toBeInTheDocument()
     expect(screen.getByText('gpt-6.3-astra')).toBeInTheDocument()
     expect(screen.getByText('xhigh')).toBeInTheDocument()
-    expect(
-      screen.getByText('Kept for 2 days · Auto-delete')
-    ).toBeInTheDocument()
+    expect(screen.getByText('Kept for 1 day · Auto-delete')).toBeInTheDocument()
+
+    // Time-window toggle buttons are removed since retention is fixed to 1 day.
+    expect(screen.queryByRole('button', { name: 'Last 24 hours' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Last 48 hours' })).toBeNull()
 
     // Admin actions must not be shown to non-admin users.
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
@@ -200,15 +202,9 @@ describe('IQCheck page', () => {
       'http-equiv="Content-Security-Policy"'
     )
 
-    // Default query uses Last 24 hours; switching to Last 48 hours re-queries with hours=48.
+    // Queries fixed 24h (1 day) window without time-range switcher.
     expect(iqCheckApiMocks.getIQCheckResults).toHaveBeenCalledWith(
       expect.objectContaining({ hours: 24, includeFailed: false })
-    )
-    await user.click(screen.getByRole('button', { name: 'Last 48 hours' }))
-    await waitFor(() =>
-      expect(iqCheckApiMocks.getIQCheckResults).toHaveBeenLastCalledWith(
-        expect.objectContaining({ hours: 48, includeFailed: false })
-      )
     )
 
     // Open full preview modal and inspect HTML source tab.
@@ -246,7 +242,7 @@ describe('IQCheck page', () => {
           models: ['gpt-6.3-astra', 'gpt-4o'],
         },
       ],
-      retention_days: 2,
+      retention_days: 1,
     })
 
     renderIQCheck()

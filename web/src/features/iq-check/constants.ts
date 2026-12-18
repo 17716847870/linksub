@@ -16,10 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-export const IQ_CHECK_RETENTION_DAYS = 2
+export const IQ_CHECK_RETENTION_DAYS = 1
 export const IQ_CHECK_RETENTION_SECONDS = IQ_CHECK_RETENTION_DAYS * 24 * 3600
 export const IQ_CHECK_DEFAULT_WINDOW_HOURS = 24
-export const IQ_CHECK_MAX_WINDOW_HOURS = 48
 export const IQ_CHECK_MIN_INTERVAL_MINUTES = 10
 export const IQ_CHECK_MAX_INTERVAL_MINUTES = 10080
 export const IQ_CHECK_DEFAULT_INTERVAL_MINUTES = 360

@@ -71,7 +71,6 @@ import { IQCheckGroupRow } from './components/iq-check-group-row'
 import { IQCheckPreviewDialog } from './components/iq-check-preview-dialog'
 import {
   IQ_CHECK_DEFAULT_WINDOW_HOURS,
-  IQ_CHECK_MAX_WINDOW_HOURS,
   IQ_CHECK_PAGE_SIZE,
   IQ_CHECK_RETENTION_DAYS,
 } from './constants'
@@ -100,9 +99,6 @@ export function IQCheck() {
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const groupScrollPositionsRef = useRef<Map<string, number>>(new Map())
 
-  const [windowHours, setWindowHours] = useState<number>(
-    IQ_CHECK_DEFAULT_WINDOW_HOURS
-  )
   const [selectedGroup, setSelectedGroup] = useState<string>('all')
   const [keyword, setKeyword] = useState('')
   const deferredKeyword = useDeferredValue(keyword)
@@ -118,7 +114,6 @@ export function IQCheck() {
   const resultsQuery = useQuery({
     queryKey: [
       'iq-check-results',
-      windowHours,
       selectedGroup,
       deferredKeyword,
       isAdmin && includeFailed,
@@ -134,7 +129,7 @@ export function IQCheck() {
     },
     queryFn: () =>
       getIQCheckResults({
-        hours: windowHours,
+        hours: IQ_CHECK_DEFAULT_WINDOW_HOURS,
         group: selectedGroup,
         keyword: deferredKeyword,
         includeFailed: isAdmin && includeFailed,
@@ -245,7 +240,7 @@ export function IQCheck() {
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0
     }
-  }, [windowHours, selectedGroup, deferredKeyword, includeFailed, page])
+  }, [selectedGroup, deferredKeyword, includeFailed, page])
 
   const handlePreview = useCallback((selected: IQCheckResultItem) => {
     setPreviewItem(selected)
@@ -273,15 +268,11 @@ export function IQCheck() {
     rowVirtualizer.getTotalSize()
   )
 
-  const hasFilters =
-    selectedGroup !== 'all' ||
-    keyword.trim().length > 0 ||
-    windowHours !== IQ_CHECK_DEFAULT_WINDOW_HOURS
+  const hasFilters = selectedGroup !== 'all' || keyword.trim().length > 0
 
   const resetFilters = () => {
     setSelectedGroup('all')
     setKeyword('')
-    setWindowHours(IQ_CHECK_DEFAULT_WINDOW_HOURS)
     setPage(1)
   }
 
@@ -301,9 +292,7 @@ export function IQCheck() {
     )
     let emptyAction: ReactNode = null
     if (hasFilters) {
-      emptyDescription = t(
-        'Try switching the time range or clearing your filters.'
-      )
+      emptyDescription = t('Try adjusting or clearing your filters.')
       emptyAction = (
         <Button
           type='button'
@@ -441,9 +430,11 @@ export function IQCheck() {
           >
             <Clock className='size-3.5 shrink-0' aria-hidden='true' />
             <span>
-              {t('Kept for {{days}} days · Auto-delete', {
-                days: retentionDays,
-              })}
+              {retentionDays === 1
+                ? t('Kept for 1 day · Auto-delete')
+                : t('Kept for {{days}} days · Auto-delete', {
+                    days: retentionDays,
+                  })}
             </span>
           </Badge>
 
@@ -514,37 +505,6 @@ export function IQCheck() {
 
       <div className='flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2'>
         <div className='flex flex-wrap items-center gap-1.5'>
-          <Button
-            type='button'
-            size='xs'
-            variant={
-              windowHours === IQ_CHECK_DEFAULT_WINDOW_HOURS
-                ? 'secondary'
-                : 'ghost'
-            }
-            aria-pressed={windowHours === IQ_CHECK_DEFAULT_WINDOW_HOURS}
-            onClick={() => {
-              setWindowHours(IQ_CHECK_DEFAULT_WINDOW_HOURS)
-              setPage(1)
-            }}
-          >
-            {t('Last 24 hours')}
-          </Button>
-          <Button
-            type='button'
-            size='xs'
-            variant={
-              windowHours === IQ_CHECK_MAX_WINDOW_HOURS ? 'secondary' : 'ghost'
-            }
-            aria-pressed={windowHours === IQ_CHECK_MAX_WINDOW_HOURS}
-            onClick={() => {
-              setWindowHours(IQ_CHECK_MAX_WINDOW_HOURS)
-              setPage(1)
-            }}
-          >
-            {t('Last 48 hours')}
-          </Button>
-
           {groupOptions.length > 1 ? (
             <Select
               items={groupOptions}
