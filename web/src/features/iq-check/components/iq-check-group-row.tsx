@@ -16,47 +16,112 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
-import { useRef } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useMediaQuery } from '@/hooks/use-media-query'
+import { cn } from '@/lib/utils'
 
+import {
+  createObserveNonZeroElementRect,
+  getVirtualTrackPadding,
+} from '../lib/virtualization'
 import type { IQCheckResultItem } from '../types'
 import { IQCheckCard } from './iq-check-card'
 
-const SCROLL_STEP_PX = 376
+const CARD_WIDTH_COMPACT_PX = 320
+const CARD_WIDTH_DESKTOP_PX = 360
+const CARD_GAP_PX = 16
+const ABOVE_FOLD_ROW_LIMIT = 2
+const ABOVE_FOLD_CARD_LIMIT = 4
+const HORIZONTAL_FALLBACK_RECT = { width: 1200, height: 360 }
+const observeHorizontalTrackRect =
+  createObserveNonZeroElementRect<HTMLDivElement>(HORIZONTAL_FALLBACK_RECT)
 
 interface IQCheckGroupRowProps {
   groupName: string
   groupDescription?: string
   items: IQCheckResultItem[]
   isAdmin: boolean
+  rowIndex: number
+  getInitialScrollLeft?: (groupName: string) => number
+  onScrollPositionChange?: (groupName: string, scrollLeft: number) => void
   onPreview: (item: IQCheckResultItem) => void
   onDelete?: (item: IQCheckResultItem) => void
 }
 
-export function IQCheckGroupRow(props: IQCheckGroupRowProps) {
+export const IQCheckGroupRow = memo(function IQCheckGroupRow(
+  props: IQCheckGroupRowProps
+) {
   const { t } = useTranslation()
   const trackRef = useRef<HTMLDivElement>(null)
+  const [initialScrollLeft] = useState(
+    () => props.getInitialScrollLeft?.(props.groupName) ?? 0
+  )
+  const isCompactViewport = useMediaQuery('(max-width: 639px)')
+  const cardWidth = isCompactViewport
+    ? CARD_WIDTH_COMPACT_PX
+    : CARD_WIDTH_DESKTOP_PX
+  const scrollStepPx = cardWidth + CARD_GAP_PX
+
   const translatedDescription = props.groupDescription
     ? t(props.groupDescription)
     : ''
 
+  const cardVirtualizer = useVirtualizer({
+    count: props.items.length,
+    getScrollElement: () => trackRef.current,
+    horizontal: true,
+    estimateSize: () => cardWidth,
+    gap: CARD_GAP_PX,
+    overscan: 1,
+    initialOffset: initialScrollLeft,
+    initialRect: HORIZONTAL_FALLBACK_RECT,
+    observeElementRect: observeHorizontalTrackRect,
+    getItemKey: (index) => props.items[index]?.id ?? index,
+  })
+
+  useEffect(() => {
+    cardVirtualizer.measure()
+  }, [cardWidth, cardVirtualizer])
+
+  useLayoutEffect(() => {
+    const track = trackRef.current
+    if (!track || initialScrollLeft <= 0) {
+      return
+    }
+    track.scrollLeft = initialScrollLeft
+  }, [initialScrollLeft])
+
+  const virtualCards = cardVirtualizer.getVirtualItems()
+  const trackPadding = getVirtualTrackPadding(
+    virtualCards,
+    cardVirtualizer.getTotalSize()
+  )
+
   const scrollTrack = (direction: -1 | 1) => {
     trackRef.current?.scrollBy({
-      left: direction * SCROLL_STEP_PX,
+      left: direction * scrollStepPx,
       behavior: 'smooth',
     })
   }
+
+  const isBelowFold = props.rowIndex >= ABOVE_FOLD_ROW_LIMIT
 
   return (
     <section
       aria-label={props.groupName}
       data-slot='iq-check-group-row'
-      className='flex flex-col gap-2.5'
+      className={cn(
+        'flex flex-col gap-2.5 [contain:layout_style_paint]',
+        isBelowFold &&
+          '[contain-intrinsic-size:auto_none_auto_398px] [content-visibility:auto]'
+      )}
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex min-w-0 items-center gap-2'>
@@ -103,23 +168,50 @@ export function IQCheckGroupRow(props: IQCheckGroupRowProps) {
       <div
         ref={trackRef}
         data-slot='iq-check-group-track'
-        className='flex snap-x snap-mandatory flex-nowrap gap-4 overflow-x-auto scroll-smooth pb-2'
+        onScroll={(event) =>
+          props.onScrollPositionChange?.(
+            props.groupName,
+            event.currentTarget.scrollLeft
+          )
+        }
+        className='flex snap-x snap-mandatory flex-nowrap overflow-x-auto scroll-smooth pb-2'
       >
-        {props.items.map((item) => (
-          <div
-            key={item.id}
-            className='w-[320px] shrink-0 snap-start sm:w-[360px]'
-          >
-            <IQCheckCard
-              item={item}
-              isAdmin={props.isAdmin}
-              hideGroupHeader
-              onPreview={props.onPreview}
-              onDelete={props.onDelete}
-            />
-          </div>
-        ))}
+        <div
+          className='flex w-max flex-nowrap gap-4'
+          style={{
+            paddingInlineStart: trackPadding.start,
+            paddingInlineEnd: trackPadding.end,
+          }}
+        >
+          {virtualCards.map((virtualCard) => {
+            const item = props.items[virtualCard.index]
+            if (!item) {
+              return null
+            }
+            const prioritySlot =
+              !isBelowFold && virtualCard.index < ABOVE_FOLD_CARD_LIMIT
+                ? props.rowIndex * ABOVE_FOLD_CARD_LIMIT + virtualCard.index
+                : undefined
+
+            return (
+              <div
+                key={item.id}
+                data-index={virtualCard.index}
+                className='w-[320px] shrink-0 snap-start sm:w-[360px]'
+              >
+                <IQCheckCard
+                  item={item}
+                  isAdmin={props.isAdmin}
+                  hideGroupHeader
+                  prioritySlot={prioritySlot}
+                  onPreview={props.onPreview}
+                  onDelete={props.onDelete}
+                />
+              </div>
+            )
+          })}
+        </div>
       </div>
     </section>
   )
-}
+})

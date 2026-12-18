@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   BrainCircuit,
   Clock,
@@ -26,7 +27,15 @@ import {
   Search,
   Settings2,
 } from 'lucide-react'
-import { type ReactNode, useDeferredValue, useMemo, useState } from 'react'
+import {
+  type ReactNode,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -46,6 +55,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import { handleServerError } from '@/lib/handle-server-error'
 import { ROLE } from '@/lib/roles'
 import { cn } from '@/lib/utils'
@@ -66,13 +76,29 @@ import {
   IQ_CHECK_RETENTION_DAYS,
 } from './constants'
 import { formatIntervalSummary } from './lib/sandbox'
+import {
+  createObserveNonZeroElementRect,
+  getVirtualTrackPadding,
+  measureElementWithFallback,
+} from './lib/virtualization'
 import type { IQCheckResultItem } from './types'
+
+const ROW_HEIGHT_COMPACT_PX = 372
+const ROW_HEIGHT_DESKTOP_PX = 398
+const ROW_GAP_PX = 24
+const VERTICAL_FALLBACK_RECT = { width: 1200, height: 900 }
+const observeVerticalListRect = createObserveNonZeroElementRect<HTMLDivElement>(
+  VERTICAL_FALLBACK_RECT
+)
 
 export function IQCheck() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const user = useAuthStore((s) => s.auth.user)
   const isAdmin = (user?.role ?? 0) >= ROLE.ADMIN
+  const isCompactViewport = useMediaQuery('(max-width: 639px)')
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const groupScrollPositionsRef = useRef<Map<string, number>>(new Map())
 
   const [windowHours, setWindowHours] = useState<number>(
     IQ_CHECK_DEFAULT_WINDOW_HOURS
@@ -181,15 +207,71 @@ export function IQCheck() {
     return [...map.values()]
   }, [items])
 
-  const groupOptions = [
-    { value: 'all', label: t('All groups') },
-    ...(data?.groups ?? []).map((entry) => ({
-      value: entry.group,
-      label: entry.description
-        ? `${entry.group} · ${t(entry.description)}`
-        : entry.group,
-    })),
-  ]
+  const groupOptions = useMemo(
+    () => [
+      { value: 'all', label: t('All groups') },
+      ...(data?.groups ?? []).map((entry) => ({
+        value: entry.group,
+        label: entry.description
+          ? `${entry.group} · ${t(entry.description)}`
+          : entry.group,
+      })),
+    ],
+    [data?.groups, t]
+  )
+
+  const estimatedRowHeight = isCompactViewport
+    ? ROW_HEIGHT_COMPACT_PX
+    : ROW_HEIGHT_DESKTOP_PX
+
+  const rowVirtualizer = useVirtualizer({
+    count: groupedRows.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => estimatedRowHeight,
+    gap: ROW_GAP_PX,
+    overscan: 1,
+    initialRect: VERTICAL_FALLBACK_RECT,
+    observeElementRect: observeVerticalListRect,
+    measureElement: measureElementWithFallback,
+    getItemKey: (index) => groupedRows[index]?.groupName ?? index,
+  })
+
+  useEffect(() => {
+    rowVirtualizer.measure()
+  }, [estimatedRowHeight, rowVirtualizer])
+
+  useEffect(() => {
+    groupScrollPositionsRef.current.clear()
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0
+    }
+  }, [windowHours, selectedGroup, deferredKeyword, includeFailed, page])
+
+  const handlePreview = useCallback((selected: IQCheckResultItem) => {
+    setPreviewItem(selected)
+  }, [])
+
+  const handleDelete = useCallback((selected: IQCheckResultItem) => {
+    setDeletingItem(selected)
+  }, [])
+
+  const getInitialGroupScrollLeft = useCallback(
+    (groupName: string) => groupScrollPositionsRef.current.get(groupName) ?? 0,
+    []
+  )
+
+  const handleGroupScrollPositionChange = useCallback(
+    (groupName: string, scrollLeft: number) => {
+      groupScrollPositionsRef.current.set(groupName, scrollLeft)
+    },
+    []
+  )
+
+  const virtualRows = rowVirtualizer.getVirtualItems()
+  const verticalPadding = getVirtualTrackPadding(
+    virtualRows,
+    rowVirtualizer.getTotalSize()
+  )
 
   const hasFilters =
     selectedGroup !== 'all' ||
@@ -259,19 +341,40 @@ export function IQCheck() {
   } else {
     body = (
       <div className='flex flex-col gap-6'>
-        {groupedRows.map((groupRow) => (
-          <IQCheckGroupRow
-            key={groupRow.groupName}
-            groupName={groupRow.groupName}
-            groupDescription={groupRow.groupDescription}
-            items={groupRow.items}
-            isAdmin={isAdmin}
-            onPreview={(selected) => setPreviewItem(selected)}
-            onDelete={
-              isAdmin ? (selected) => setDeletingItem(selected) : undefined
+        <div
+          data-slot='iq-check-group-list'
+          className='flex flex-col gap-6'
+          style={{
+            paddingTop: verticalPadding.start,
+            paddingBottom: verticalPadding.end,
+          }}
+        >
+          {virtualRows.map((virtualRow) => {
+            const groupRow = groupedRows[virtualRow.index]
+            if (!groupRow) {
+              return null
             }
-          />
-        ))}
+            return (
+              <div
+                key={groupRow.groupName}
+                ref={rowVirtualizer.measureElement}
+                data-index={virtualRow.index}
+              >
+                <IQCheckGroupRow
+                  groupName={groupRow.groupName}
+                  groupDescription={groupRow.groupDescription}
+                  items={groupRow.items}
+                  isAdmin={isAdmin}
+                  rowIndex={virtualRow.index}
+                  getInitialScrollLeft={getInitialGroupScrollLeft}
+                  onScrollPositionChange={handleGroupScrollPositionChange}
+                  onPreview={handlePreview}
+                  onDelete={isAdmin ? handleDelete : undefined}
+                />
+              </div>
+            )
+          })}
+        </div>
 
         {totalPages > 1 ? (
           <div className='flex items-center justify-center gap-2 pt-2'>
@@ -528,7 +631,13 @@ export function IQCheck() {
         </div>
       </div>
 
-      <div className='min-h-0 flex-1 overflow-y-auto p-4'>{body}</div>
+      <div
+        ref={scrollContainerRef}
+        data-slot='iq-check-scroll-container'
+        className='min-h-0 flex-1 overflow-y-auto p-4'
+      >
+        {body}
+      </div>
 
       <IQCheckPreviewDialog
         item={previewItem}
@@ -538,7 +647,7 @@ export function IQCheck() {
             setPreviewItem(null)
           }
         }}
-        onDelete={isAdmin ? (selected) => setDeletingItem(selected) : undefined}
+        onDelete={isAdmin ? handleDelete : undefined}
       />
 
       {isAdmin ? (

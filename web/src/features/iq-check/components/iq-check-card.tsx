@@ -17,15 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { AlertTriangle, Clock, Expand, Gauge, Trash2 } from 'lucide-react'
-import { useMemo } from 'react'
+import { memo, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Skeleton } from '@/components/ui/skeleton'
 import { toIntlLocale } from '@/i18n/languages'
 import { cn } from '@/lib/utils'
 
+import { useDeferredIframeMount } from '../hooks/use-deferred-iframe-mount'
 import {
   buildSandboxedHtmlDoc,
   formatDurationMs,
@@ -37,21 +39,29 @@ interface IQCheckCardProps {
   item: IQCheckResultItem
   isAdmin: boolean
   hideGroupHeader?: boolean
+  prioritySlot?: number
   onPreview: (item: IQCheckResultItem) => void
   onDelete?: (item: IQCheckResultItem) => void
 }
 
-export function IQCheckCard(props: IQCheckCardProps) {
+export const IQCheckCard = memo(function IQCheckCard(props: IQCheckCardProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const previewContainerRef = useRef<HTMLDivElement>(null)
   const isSuccess = props.item.status === 'succeeded'
 
+  const shouldMountIframe = useDeferredIframeMount({
+    containerRef: previewContainerRef,
+    enabled: isSuccess && Boolean(props.item.html_content),
+    prioritySlot: props.prioritySlot,
+  })
+
   const sandboxedDoc = useMemo(() => {
-    if (!isSuccess || !props.item.html_content) {
+    if (!shouldMountIframe || !isSuccess || !props.item.html_content) {
       return ''
     }
     return buildSandboxedHtmlDoc(props.item.html_content)
-  }, [isSuccess, props.item.html_content])
+  }, [shouldMountIframe, isSuccess, props.item.html_content])
 
   const retention = formatIQCheckRetention(
     props.item.created_at,
@@ -67,8 +77,11 @@ export function IQCheckCard(props: IQCheckCardProps) {
     : ''
 
   return (
-    <article className='bg-card text-card-foreground group flex flex-col overflow-hidden rounded-xl border shadow-xs transition-shadow hover:shadow-md'>
-      <div className='bg-muted/40 relative aspect-[16/10] w-full overflow-hidden border-b'>
+    <article className='bg-card text-card-foreground group flex flex-col overflow-hidden rounded-xl border shadow-xs transition-shadow [contain:layout_style_paint] hover:shadow-md'>
+      <div
+        ref={previewContainerRef}
+        className='bg-muted/40 relative aspect-[16/10] w-full overflow-hidden border-b'
+      >
         {isSuccess ? (
           <button
             type='button'
@@ -78,17 +91,24 @@ export function IQCheckCard(props: IQCheckCardProps) {
               group: props.item.group_name,
             })}
           >
-            <iframe
-              sandbox='allow-scripts'
-              referrerPolicy='no-referrer'
-              loading='lazy'
-              tabIndex={-1}
-              srcDoc={sandboxedDoc}
-              title={t('HTML preview for {{group}}', {
-                group: props.item.group_name,
-              })}
-              className='pointer-events-none h-[200%] w-[200%] origin-top-left scale-50 border-0 bg-white'
-            />
+            {shouldMountIframe ? (
+              <iframe
+                sandbox='allow-scripts'
+                referrerPolicy='no-referrer'
+                tabIndex={-1}
+                srcDoc={sandboxedDoc}
+                title={t('HTML preview for {{group}}', {
+                  group: props.item.group_name,
+                })}
+                className='pointer-events-none h-[200%] w-[200%] origin-top-left scale-50 border-0 bg-white'
+              />
+            ) : (
+              <Skeleton
+                aria-hidden='true'
+                data-slot='iq-check-preview-placeholder'
+                className='size-full rounded-none'
+              />
+            )}
             <span className='bg-background/85 text-foreground pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium opacity-0 shadow-xs backdrop-blur-xs transition-opacity group-focus-within:opacity-100 group-hover:opacity-100'>
               <Expand className='size-3.5' aria-hidden='true' />
               <span>{t('Inspect')}</span>
@@ -208,4 +228,4 @@ export function IQCheckCard(props: IQCheckCardProps) {
       </footer>
     </article>
   )
-}
+})
