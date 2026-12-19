@@ -8718,6 +8718,8 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム"
+    "Zoom": "ズーム",
+    "Too many requests. Please try again in {{seconds}} seconds.": "リクエストが多すぎます。{{seconds}} 秒後にもう一度お試しください。",
+    "Too many requests. Please try again later.": "リクエストが多すぎます。しばらくしてからもう一度お試しください。"
   }
 }

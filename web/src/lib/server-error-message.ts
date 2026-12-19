@@ -132,6 +132,53 @@ export function getServerErrorStatus(value: unknown): number | undefined {
   return undefined
 }
 
+export function parseRetryAfterSeconds(headers: unknown): number | undefined {
+  if (!isRecord(headers)) return undefined
+  let raw: unknown
+  if (typeof headers.get === 'function') {
+    raw = (headers.get as (name: string) => unknown)('retry-after')
+  } else {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === 'retry-after') {
+        raw = value
+        break
+      }
+    }
+  }
+  if (Array.isArray(raw)) raw = raw[0]
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.ceil(raw)
+  }
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : undefined
+  }
+  const timestamp = Date.parse(trimmed)
+  if (!Number.isFinite(timestamp)) return undefined
+  const remainingSeconds = Math.ceil((timestamp - Date.now()) / 1000)
+  return remainingSeconds > 0 ? remainingSeconds : undefined
+}
+
+export function getRateLimitErrorMessage(value: unknown): string | undefined {
+  if (getServerErrorStatus(value) !== 429) return undefined
+  for (const source of getServerErrorSources(value)) {
+    const headers = isRecord(source.response)
+      ? source.response.headers
+      : source.headers
+    const seconds = parseRetryAfterSeconds(headers)
+    if (seconds !== undefined) {
+      return i18next.t(
+        'Too many requests. Please try again in {{seconds}} seconds.',
+        { seconds }
+      )
+    }
+  }
+  return i18next.t('Too many requests. Please try again later.')
+}
+
 export function isServerErrorCancelled(value: unknown): boolean {
   return getServerErrorSources(value).some(
     (source) =>
@@ -219,6 +266,12 @@ export function getServerErrorMessage(
   const status = getServerErrorStatus(value)
   if (status === 304) return i18next.t('Content not modified!')
   if (status === 204) return i18next.t('Content not found.')
+  if (status === 429) {
+    return (
+      getRateLimitErrorMessage(value) ??
+      i18next.t('Too many requests. Please try again later.')
+    )
+  }
   for (const source of sources) {
     const message = messageText(source.message)
     if (message) return message

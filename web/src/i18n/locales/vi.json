@@ -8718,6 +8718,8 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Too many requests. Please try again in {{seconds}} seconds.": "Quá nhiều yêu cầu. Vui lòng thử lại sau {{seconds}} giây.",
+    "Too many requests. Please try again later.": "Quá nhiều yêu cầu. Vui lòng thử lại sau."
   }
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -48,6 +49,10 @@ func redisIPRateLimitKey(mark string, clientIP string) string {
 
 func redisUserRateLimitKey(mark string, userID int) string {
 	return fmt.Sprintf("%s:user:%s:%d", redisRateLimitNamespace, mark, userID)
+}
+
+func redisTokenRateLimitKey(mark string, tokenID int) string {
+	return fmt.Sprintf("%s:token:%s:%d", redisRateLimitNamespace, mark, tokenID)
 }
 
 func redisReplyInteger(value any) (int64, error) {
@@ -126,7 +131,7 @@ func redisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark st
 }
 
 func memoryRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
-	key := mark + c.ClientIP()
+	key := mark + ":" + c.ClientIP()
 	if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
 		writeRateLimited(c, duration)
 		return
@@ -135,11 +140,31 @@ func memoryRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark s
 
 // writeRateLimited rejects the request with 429 and a Retry-After hint so
 // clients can back off instead of treating the rejection as a fatal error.
+// API routes also receive a structured JSON error payload with a translatable
+// message_key, while web/static and HEAD requests stay status-only.
 // The in-memory limiter cannot report the remaining window, so callers
 // without a TTL pass the full window duration as a conservative upper bound.
 func writeRateLimited(c *gin.Context, retryAfterSeconds int64) {
 	if retryAfterSeconds > 0 {
 		c.Header("Retry-After", strconv.FormatInt(retryAfterSeconds, 10))
+	}
+	tag := c.GetString(RouteTagKey)
+	isAPIRequest := c.Request != nil &&
+		c.Request.Method != http.MethodHead &&
+		(tag == "api" || tag == "old_api" || strings.HasPrefix(c.Request.URL.Path, "/api/"))
+	if isAPIRequest {
+		var message *common.Message
+		if retryAfterSeconds > 0 {
+			message = common.NewMessage(
+				"Too many requests. Please try again in {{seconds}} seconds.",
+				map[string]any{"seconds": retryAfterSeconds},
+			)
+		} else {
+			message = common.NewMessage("Too many requests. Please try again later.")
+		}
+		common.ApiErrorStatus(c, http.StatusTooManyRequests, message, gin.H{"code": "RATE_LIMITED"})
+		c.Abort()
+		return
 	}
 	c.Status(http.StatusTooManyRequests)
 	c.Abort()
@@ -188,10 +213,42 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 }
 
 func CriticalRateLimit() func(c *gin.Context) {
-	if common.CriticalRateLimitEnable {
-		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "CT")
+	return CriticalRateLimitScope("")
+}
+
+// CriticalRateLimitScope applies the critical per-IP rate limit under an
+// isolated scope so unrelated sensitive flows (login, registration, password
+// recovery, OAuth, card-shop sync) cannot exhaust each other's budget.
+func CriticalRateLimitScope(scope string) func(c *gin.Context) {
+	if !common.CriticalRateLimitEnable {
+		return defNext
 	}
-	return defNext
+	mark := "CT"
+	if scope != "" {
+		mark = "CT:" + scope
+	}
+	return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, mark)
+}
+
+// AuthSessionRateLimit limits browser session refresh and logout per IP in a
+// dedicated bucket so normal multi-tab or shared-NAT session refreshes neither
+// collide with login brute-force limits nor get starved by API polling.
+func AuthSessionRateLimit() func(c *gin.Context) {
+	if !common.AuthSessionRateLimitEnable {
+		return defNext
+	}
+	return rateLimitFactory(common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration, "AS")
+}
+
+// TokenReadRateLimit limits read-only API token queries (/api/usage/token/,
+// /api/log/token) per authenticated token ID so balance widgets polling
+// multiple tokens never exhaust login or session IP budgets.
+// Must be used AFTER TokenAuthReadOnly.
+func TokenReadRateLimit() func(c *gin.Context) {
+	if !common.TokenReadRateLimitEnable {
+		return defNext
+	}
+	return tokenRateLimitFactory(common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration, "TR")
 }
 
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {
@@ -220,7 +277,7 @@ func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c
 	if common.RedisEnabled {
 		return func(c *gin.Context) {
 			userID := c.GetInt("id")
-			if userID == 0 {
+			if userID <= 0 {
 				c.Status(http.StatusUnauthorized)
 				c.Abort()
 				return
@@ -232,12 +289,42 @@ func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c
 	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
 		userID := c.GetInt("id")
-		if userID == 0 {
+		if userID <= 0 {
 			c.Status(http.StatusUnauthorized)
 			c.Abort()
 			return
 		}
 		key := fmt.Sprintf("%s:user:%d", mark, userID)
+		if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
+			writeRateLimited(c, duration)
+			return
+		}
+	}
+}
+
+// tokenRateLimitFactory creates a rate limiter keyed by authenticated API token
+// ID. Must be used AFTER TokenAuthReadOnly / TokenAuth.
+func tokenRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c *gin.Context) {
+	if common.RedisEnabled {
+		return func(c *gin.Context) {
+			tokenID := c.GetInt("token_id")
+			if tokenID <= 0 {
+				c.Status(http.StatusUnauthorized)
+				c.Abort()
+				return
+			}
+			userRedisRateLimiter(c, maxRequestNum, duration, redisTokenRateLimitKey(mark, tokenID))
+		}
+	}
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	return func(c *gin.Context) {
+		tokenID := c.GetInt("token_id")
+		if tokenID <= 0 {
+			c.Status(http.StatusUnauthorized)
+			c.Abort()
+			return
+		}
+		key := fmt.Sprintf("%s:token:%d", mark, tokenID)
 		if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
 			writeRateLimited(c, duration)
 			return

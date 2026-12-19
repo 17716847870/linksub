@@ -21,6 +21,7 @@ import axios from 'axios'
 import { t } from 'i18next'
 
 import { publishAuthSessionEvent } from '@/lib/auth-session-sync'
+import { parseRetryAfterSeconds } from '@/lib/server-error-message'
 import { hasSessionHint } from '@/lib/session-hint'
 import {
   useAuthStore,
@@ -40,6 +41,7 @@ export interface AuthRefreshHTTPResponse {
   status: number
   data?: unknown
   error?: unknown
+  retryAfterSeconds?: number
 }
 
 export interface AuthRefreshRuntime {
@@ -49,6 +51,7 @@ export interface AuthRefreshRuntime {
   acceptBundle: (bundle: AuthBundle) => void
   clear: (synchronizeTabs: boolean, bootstrapState?: AuthBootstrapState) => void
   markTransient: () => void
+  recordRateLimit?: (retryAfterSeconds?: number, error?: unknown) => void
   wait: (delay: number) => Promise<void>
   isCurrent?: () => boolean
 }
@@ -77,8 +80,12 @@ const authClient = axios.create({
 })
 
 const refreshRaceDelays = [80, 200, 500] as const
+const DEFAULT_REFRESH_RATE_LIMIT_COOLDOWN_SECONDS = 15
+const MAX_REFRESH_RATE_LIMIT_COOLDOWN_SECONDS = 60
 let refreshPromise: Promise<RefreshOutcome> | null = null
 let authEpoch = 0
+let refreshRateLimitUntil = 0
+let refreshRateLimitError: unknown = null
 
 class AuthRefreshSupersededError extends Error {
   constructor() {
@@ -153,6 +160,8 @@ export function applyAuthBundle(
 ): void {
   const previousSID = useAuthStore.getState().auth.session?.sid
   authEpoch += 1
+  refreshRateLimitUntil = 0
+  refreshRateLimitError = null
   useAuthStore.getState().auth.setBundle(bundle)
   if (synchronizeTabs && previousSID !== bundle.session.sid) {
     publishAuthSessionEvent('authenticated', bundle.session.sid)
@@ -190,6 +199,8 @@ export function clearAuthentication(
 ): void {
   const sid = useAuthStore.getState().auth.session?.sid
   authEpoch += 1
+  refreshRateLimitUntil = 0
+  refreshRateLimitError = null
   useAuthStore.getState().auth.reset(bootstrapState)
   if (synchronizeTabs && sid) {
     publishAuthSessionEvent('signed_out', sid)
@@ -256,6 +267,12 @@ export function createRefreshRunner(
     }
 
     if (!response.status || response.status >= 500 || response.status === 429) {
+      if (response.status === 429) {
+        runtime.recordRateLimit?.(
+          response.retryAfterSeconds,
+          response.error ?? response.data
+        )
+      }
       runtime.markTransient()
       return {
         kind: 'transient_error',
@@ -291,6 +308,7 @@ async function requestRefresh(
       status: error.response?.status ?? 0,
       data: error.response?.data,
       error,
+      retryAfterSeconds: parseRetryAfterSeconds(error.response?.headers),
     }
   }
 }
@@ -309,6 +327,14 @@ function runRefresh(refreshEpoch: number): Promise<RefreshOutcome> {
       clearAuthentication(synchronizeTabs, bootstrapState)
     },
     markTransient: () => useAuthStore.getState().auth.setBootstrapState('idle'),
+    recordRateLimit: (retryAfterSeconds, error) => {
+      const cooldownSeconds =
+        retryAfterSeconds && retryAfterSeconds > 0
+          ? Math.min(retryAfterSeconds, MAX_REFRESH_RATE_LIMIT_COOLDOWN_SECONDS)
+          : DEFAULT_REFRESH_RATE_LIMIT_COOLDOWN_SECONDS
+      refreshRateLimitUntil = Date.now() + cooldownSeconds * 1000
+      refreshRateLimitError = error ?? null
+    },
     wait: waitForRefreshRace,
     isCurrent: () => authEpoch === refreshEpoch,
   })()
@@ -333,6 +359,13 @@ async function performRefreshWithBrowserLock(
 }
 
 export function refreshAuthentication(): Promise<RefreshOutcome> {
+  if (Date.now() < refreshRateLimitUntil) {
+    useAuthStore.getState().auth.setBootstrapState('idle')
+    return Promise.resolve({
+      kind: 'transient_error',
+      error: refreshRateLimitError,
+    })
+  }
   if (!refreshPromise) {
     const refreshEpoch = authEpoch
     refreshPromise = performRefreshWithBrowserLock(refreshEpoch).finally(() => {

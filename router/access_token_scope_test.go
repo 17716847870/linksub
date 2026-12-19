@@ -1,9 +1,12 @@
 package router
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,7 +16,9 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -199,4 +204,71 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 		_, listed := service.AccessTokenVerificationScope(scope)
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
 	}
+}
+
+func TestApiRouterIsolatesRateLimitBucketsAcrossDomains(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	require.NoError(t, redisClient.Ping(context.Background()).Err())
+
+	prevRedisEnabled, prevRDB := common.RedisEnabled, common.RDB
+	prevGlobalEnable, prevGlobalNum, prevGlobalDur := common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration
+	prevCritEnable, prevCritNum, prevCritDur := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+	prevAuthEnable, prevAuthNum, prevAuthDur := common.AuthSessionRateLimitEnable, common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration
+	prevTokenEnable, prevTokenNum, prevTokenDur := common.TokenReadRateLimitEnable, common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration
+	t.Cleanup(func() {
+		_ = redisClient.Close()
+		common.RedisEnabled, common.RDB = prevRedisEnabled, prevRDB
+		common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration = prevGlobalEnable, prevGlobalNum, prevGlobalDur
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = prevCritEnable, prevCritNum, prevCritDur
+		common.AuthSessionRateLimitEnable, common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration = prevAuthEnable, prevAuthNum, prevAuthDur
+		common.TokenReadRateLimitEnable, common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration = prevTokenEnable, prevTokenNum, prevTokenDur
+	})
+
+	common.RedisEnabled, common.RDB = true, redisClient
+	common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration = true, 100, 60
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 1, 120
+	common.AuthSessionRateLimitEnable, common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration = true, 2, 120
+	common.TokenReadRateLimitEnable, common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration = true, 2, 60
+
+	engine := gin.New()
+	require.NoError(t, engine.SetTrustedProxies(nil))
+	SetApiRouter(engine)
+
+	send := func(method, path string, body string, origin string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "192.0.2.120:43210"
+		req.Host = "example.com"
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		engine.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	// Read-only /api/ratio_config and /api/usage/token/ must not consume login or session budgets.
+	for range 4 {
+		assert.NotEqual(t, http.StatusTooManyRequests, send(http.MethodGet, "/api/ratio_config", "", "").Code)
+		assert.Equal(t, http.StatusUnauthorized, send(http.MethodGet, "/api/usage/token/", "", "").Code)
+	}
+	assert.False(t, redisServer.Exists("rateLimit:v2:ip:CT:192.0.2.120"))
+	assert.False(t, redisServer.Exists("rateLimit:v2:ip:CT:auth-login:192.0.2.120"))
+	assert.False(t, redisServer.Exists("rateLimit:v2:ip:AS:192.0.2.120"))
+
+	// POST /api/user/login enforces its own strict auth-login bucket with structured JSON 429.
+	assert.NotEqual(t, http.StatusTooManyRequests, send(http.MethodPost, "/api/user/login", "{}", "").Code)
+	loginLimited := send(http.MethodPost, "/api/user/login", "{}", "")
+	assert.Equal(t, http.StatusTooManyRequests, loginLimited.Code)
+	assert.Equal(t, "120", loginLimited.Header().Get("Retry-After"))
+	assert.Contains(t, loginLimited.Body.String(), `"code":"RATE_LIMITED"`)
+
+	// Exhausting auth-login must not block auth-session refresh on the same IP.
+	for range 2 {
+		assert.Equal(t, http.StatusUnauthorized, send(http.MethodPost, "/api/user/auth/refresh", "", "http://example.com").Code)
+	}
+	refreshLimited := send(http.MethodPost, "/api/user/auth/refresh", "", "http://example.com")
+	assert.Equal(t, http.StatusTooManyRequests, refreshLimited.Code)
+	assert.Equal(t, "120", refreshLimited.Header().Get("Retry-After"))
 }

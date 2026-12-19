@@ -290,3 +290,157 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		assert.Equal(t, "1", webCount)
 	})
 }
+
+func TestCriticalRateLimitScopeIsolatesBucketsAndReturnsAPIError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer, _ := useRateLimitMiniRedis(t)
+
+	prevCritEnable, prevCritNum, prevCritDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+	prevAuthEnable, prevAuthNum, prevAuthDuration := common.AuthSessionRateLimitEnable, common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration
+	t.Cleanup(func() {
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = prevCritEnable, prevCritNum, prevCritDuration
+		common.AuthSessionRateLimitEnable, common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration = prevAuthEnable, prevAuthNum, prevAuthDuration
+	})
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 2, 45
+	common.AuthSessionRateLimitEnable, common.AuthSessionRateLimitNum, common.AuthSessionRateLimitDuration = true, 3, 60
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	api := router.Group("/api")
+	api.Use(RouteTag("api"))
+	api.POST("/user/login", CriticalRateLimitScope("auth-login"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.HEAD("/user/login", CriticalRateLimitScope("auth-login"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.POST("/oauth/state", CriticalRateLimitScope("auth-oauth"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.POST("/user/auth/refresh", AuthSessionRateLimit(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	const remoteAddr = "192.0.2.80:12345"
+	send := func(method, path string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, nil)
+		req.RemoteAddr = remoteAddr
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	assert.Equal(t, http.StatusNoContent, send(http.MethodPost, "/api/user/login").Code)
+	assert.Equal(t, http.StatusNoContent, send(http.MethodPost, "/api/user/login").Code)
+
+	loginLimited := send(http.MethodPost, "/api/user/login")
+	assert.Equal(t, http.StatusTooManyRequests, loginLimited.Code)
+	assert.Equal(t, "45", loginLimited.Header().Get("Retry-After"))
+	assert.JSONEq(t, `{"success":false,"code":"RATE_LIMITED","message":"Too many requests. Please try again in 45 seconds.","message_key":"Too many requests. Please try again in {{seconds}} seconds.","message_params":{"seconds":45}}`, loginLimited.Body.String())
+
+	// HEAD requests keep status and Retry-After without a response body.
+	headLimited := send(http.MethodHead, "/api/user/login")
+	assert.Equal(t, http.StatusTooManyRequests, headLimited.Code)
+	assert.Equal(t, "45", headLimited.Header().Get("Retry-After"))
+	assert.Empty(t, headLimited.Body.String())
+
+	// Exhausting auth-login must not block auth-oauth or auth-session refresh on the same IP.
+	assert.Equal(t, http.StatusNoContent, send(http.MethodPost, "/api/oauth/state").Code)
+	for range 3 {
+		assert.Equal(t, http.StatusNoContent, send(http.MethodPost, "/api/user/auth/refresh").Code)
+	}
+	refreshLimited := send(http.MethodPost, "/api/user/auth/refresh")
+	assert.Equal(t, http.StatusTooManyRequests, refreshLimited.Code)
+	assert.Equal(t, "60", refreshLimited.Header().Get("Retry-After"))
+
+	// auth-login recovers after its fixed window expires.
+	redisServer.FastForward(45 * time.Second)
+	assert.Equal(t, http.StatusNoContent, send(http.MethodPost, "/api/user/login").Code)
+}
+
+func TestTokenReadRateLimitIsolatesTokensAndFailsClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer, _ := useRateLimitMiniRedis(t)
+
+	prevTokenEnable, prevTokenNum, prevTokenDuration := common.TokenReadRateLimitEnable, common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration
+	prevCritEnable, prevCritNum, prevCritDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+	t.Cleanup(func() {
+		common.TokenReadRateLimitEnable, common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration = prevTokenEnable, prevTokenNum, prevTokenDuration
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = prevCritEnable, prevCritNum, prevCritDuration
+	})
+	common.TokenReadRateLimitEnable, common.TokenReadRateLimitNum, common.TokenReadRateLimitDuration = true, 2, 60
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 1, 300
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	api := router.Group("/api")
+	api.Use(RouteTag("api"))
+	api.GET("/usage/token/", func(c *gin.Context) {
+		if id := c.Query("token_id"); id != "" {
+			if id == "101" {
+				c.Set("token_id", 101)
+			} else if id == "102" {
+				c.Set("token_id", 102)
+			}
+		}
+		c.Next()
+	}, TokenReadRateLimit(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.POST("/user/login", CriticalRateLimitScope("auth-login"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	// Missing token_id fails closed.
+	assert.Equal(t, http.StatusUnauthorized, performRateLimitRequest(router, "/api/usage/token/", "192.0.2.90:12345").Code)
+
+	// Token 101 hits its limit even across rotating IPs.
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/api/usage/token/?token_id=101", "192.0.2.90:12345").Code)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/api/usage/token/?token_id=101", "198.51.100.90:12345").Code)
+	limited := performRateLimitRequest(router, "/api/usage/token/?token_id=101", "203.0.113.90:12345")
+	assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+	assert.Equal(t, "60", limited.Header().Get("Retry-After"))
+	assert.True(t, redisServer.Exists(redisTokenRateLimitKey("TR", 101)))
+
+	// Token 102 and auth-login on the same IP remain unaffected.
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/api/usage/token/?token_id=102", "192.0.2.90:12345").Code)
+	loginRecorder := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/user/login", nil)
+	loginReq.RemoteAddr = "192.0.2.90:12345"
+	router.ServeHTTP(loginRecorder, loginReq)
+	assert.Equal(t, http.StatusNoContent, loginRecorder.Code)
+}
+
+func TestUserCriticalRateLimitIsolatesSharedIPAndBlocksRotation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_, _ = useRateLimitMiniRedis(t)
+
+	prevEnable, prevNum, prevDuration := common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+	t.Cleanup(func() {
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = prevEnable, prevNum, prevDuration
+	})
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 1, 300
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	api := router.Group("/api")
+	api.Use(RouteTag("api"))
+	setUser := func(c *gin.Context) {
+		switch c.Query("uid") {
+		case "1":
+			c.Set("id", 1)
+		case "2":
+			c.Set("id", 2)
+		}
+		c.Next()
+	}
+	api.POST("/token/1/key", setUser, UserCriticalRateLimit("token-key"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	api.POST("/user/pay", setUser, UserCriticalRateLimit("payment"), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	post := func(path, remoteAddr string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.RemoteAddr = remoteAddr
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	// Missing user ID fails closed.
+	assert.Equal(t, http.StatusUnauthorized, post("/api/token/1/key", "192.0.2.95:12345").Code)
+
+	// User 1 hits token-key limit even when rotating client IP.
+	assert.Equal(t, http.StatusNoContent, post("/api/token/1/key?uid=1", "192.0.2.95:12345").Code)
+	assert.Equal(t, http.StatusTooManyRequests, post("/api/token/1/key?uid=1", "198.51.100.95:12345").Code)
+
+	// User 2 behind the same NAT IP and user 1 on a different scope remain unaffected.
+	assert.Equal(t, http.StatusNoContent, post("/api/token/1/key?uid=2", "192.0.2.95:12345").Code)
+	assert.Equal(t, http.StatusNoContent, post("/api/user/pay?uid=1", "192.0.2.95:12345").Code)
+}

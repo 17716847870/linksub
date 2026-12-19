@@ -17,15 +17,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient } from '@tanstack/react-query'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '../stores/auth-store'
 import {
+  applyAuthBundle,
   applyAuthRotation,
   bootstrapAuthentication,
   clearAuthenticatedClientState,
+  clearAuthentication,
   createRefreshRunner,
   isAuthBundle,
+  resolveAuthentication,
   type AuthRefreshRuntime,
 } from './auth-session'
 
@@ -51,7 +54,8 @@ const bundle: AuthBundle = {
 }
 
 afterEach(() => {
-  useAuthStore.getState().auth.reset('idle')
+  vi.useRealTimers()
+  clearAuthentication(false, 'idle')
 })
 
 describe('authentication session coordination', () => {
@@ -322,5 +326,94 @@ describe('authentication session coordination', () => {
     expect(queryClient.getQueryData(['account', bundle.user.id])).toBe(
       undefined
     )
+  })
+
+  test('a 429 refresh response enforces Retry-After cooldown across consecutive guards and clears on sign-in', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-19T12:00:00Z'))
+
+    let requestCount = 0
+    let retryAfterHeader = '30'
+    vi.spyOn(
+      XMLHttpRequest.prototype,
+      'getAllResponseHeaders'
+    ).mockImplementation(() =>
+      retryAfterHeader ? `retry-after: ${retryAfterHeader}\r\n` : ''
+    )
+    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(function (
+      this: XMLHttpRequest
+    ) {
+      requestCount += 1
+      Object.defineProperties(this, {
+        status: { value: 429, configurable: true },
+        statusText: { value: 'Too Many Requests', configurable: true },
+        responseText: { value: '', configurable: true },
+        readyState: { value: 4, configurable: true },
+      })
+      this.onloadend?.(new ProgressEvent('loadend'))
+    })
+
+    // Simulates __root -> _authenticated -> /sign-in guard chain hitting 429.
+    for (let i = 0; i < 4; i++) {
+      const outcome = await resolveAuthentication()
+      expect(outcome.kind).toBe('transient_error')
+    }
+    expect(requestCount).toBe(1)
+
+    // Still inside the 30s Retry-After cooldown.
+    vi.advanceTimersByTime(29_000)
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(1)
+
+    // Once Retry-After expires, the next check reaches the server again, and
+    // oversized Retry-After headers are capped at 60s on the client.
+    retryAfterHeader = '600'
+    vi.advanceTimersByTime(2_000)
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(2)
+
+    vi.advanceTimersByTime(59_000)
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(2)
+
+    vi.advanceTimersByTime(2_000)
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(3)
+
+    // Explicit sign-in clears the cooldown immediately.
+    applyAuthBundle(bundle, false)
+    clearAuthentication(false, 'idle')
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(4)
+  })
+
+  test('a bare 429 refresh response without Retry-After still applies default cooldown', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-19T12:00:00Z'))
+
+    let requestCount = 0
+    vi.spyOn(XMLHttpRequest.prototype, 'getAllResponseHeaders').mockReturnValue(
+      ''
+    )
+    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(function (
+      this: XMLHttpRequest
+    ) {
+      requestCount += 1
+      Object.defineProperties(this, {
+        status: { value: 429, configurable: true },
+        statusText: { value: 'Too Many Requests', configurable: true },
+        responseText: { value: '', configurable: true },
+        readyState: { value: 4, configurable: true },
+      })
+      this.onloadend?.(new ProgressEvent('loadend'))
+    })
+
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(1)
+
+    vi.advanceTimersByTime(15_000)
+    expect((await resolveAuthentication()).kind).toBe('transient_error')
+    expect(requestCount).toBe(2)
   })
 })

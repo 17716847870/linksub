@@ -8718,6 +8718,8 @@
     "Zhipu": "智譜",
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放"
+    "Zoom": "縮放",
+    "Too many requests. Please try again in {{seconds}} seconds.": "請求過於頻繁，請在 {{seconds}} 秒後重試。",
+    "Too many requests. Please try again later.": "請求過於頻繁，請稍後再試。"
   }
 }
