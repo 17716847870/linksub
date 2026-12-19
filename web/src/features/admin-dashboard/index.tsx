@@ -30,7 +30,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
@@ -108,6 +108,7 @@ interface PlatformSnapshotItem {
   label: string
   value: string
   subtext: string
+  extraSubtexts?: string[]
   icon: typeof Wallet
 }
 
@@ -140,16 +141,21 @@ export function AdminOperationsDashboard() {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [days, setDays] = useState<OperationsRangeDays>(14)
   const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), [])
+  const forceRefreshRef = useRef(false)
 
   const query = useQuery({
     queryKey: ['admin-operations-dashboard', days, tzOffsetMinutes],
-    queryFn: () =>
-      getAdminOperationsDashboard({
+    queryFn: () => {
+      const refresh = forceRefreshRef.current
+      forceRefreshRef.current = false
+      return getAdminOperationsDashboard({
         days,
         tzOffsetMinutes,
-      }),
+        refresh,
+      })
+    },
     placeholderData: keepPreviousData,
-    staleTime: 30_000,
+    staleTime: 60_000,
   })
 
   const data = query.data
@@ -257,7 +263,21 @@ export function AdminOperationsDashboard() {
         key: 'remaining-liability',
         label: t('Remaining User Balance'),
         value: formatQuotaValue(platform?.total_remaining_quota, locale),
-        subtext: t('Total unspent balance across users'),
+        subtext: t('Excludes admin and disabled'),
+        extraSubtexts: [
+          t('7d active: {{amount}}', {
+            amount: formatQuotaValue(
+              platform?.active_7d_remaining_quota,
+              locale
+            ),
+          }),
+          t('14d active: {{amount}}', {
+            amount: formatQuotaValue(
+              platform?.active_14d_remaining_quota,
+              locale
+            ),
+          }),
+        ],
         icon: Wallet,
       },
       {
@@ -331,7 +351,10 @@ export function AdminOperationsDashboard() {
           <Button
             variant='outline'
             size='sm'
-            onClick={() => void query.refetch()}
+            onClick={() => {
+              forceRefreshRef.current = true
+              void query.refetch()
+            }}
             disabled={query.isFetching}
           >
             <RefreshCw
@@ -479,6 +502,15 @@ export function AdminOperationsDashboard() {
                             >
                               {item.subtext}
                             </div>
+                            {item.extraSubtexts?.map((line) => (
+                              <div
+                                key={line}
+                                className='text-muted-foreground truncate text-xs'
+                                title={line}
+                              >
+                                {line}
+                              </div>
+                            ))}
                           </>
                         )}
                       </div>

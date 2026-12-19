@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -9,10 +10,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
-const adminOpsCacheTTL = 15 * time.Second
+const adminOpsCacheTTL = 60 * time.Second
 
 type adminOpsCacheKey struct {
 	db              *gorm.DB
@@ -29,6 +31,7 @@ type adminOpsCacheEntry struct {
 var (
 	adminOpsCacheMu sync.Mutex
 	adminOpsCache   = make(map[adminOpsCacheKey]adminOpsCacheEntry)
+	adminOpsFlight  singleflight.Group
 )
 
 func GetAdminOperationsDashboard(c *gin.Context) {
@@ -75,29 +78,49 @@ func GetAdminOperationsDashboard(c *gin.Context) {
 		adminOpsCacheMu.Unlock()
 	}
 
-	data, err := model.GetAdminOperationsDashboard(now, days, tzOffsetMinutes)
+	flightKey := fmt.Sprintf("%p|%p|%d|%d", cacheKey.db, cacheKey.logDB, days, tzOffsetMinutes)
+	if bypassCache {
+		flightKey += ":refresh"
+	}
+	value, err, _ := adminOpsFlight.Do(flightKey, func() (any, error) {
+		fetchedAt := time.Now()
+		if !bypassCache {
+			adminOpsCacheMu.Lock()
+			if entry, ok := adminOpsCache[cacheKey]; ok && fetchedAt.Before(entry.expiresAt) {
+				adminOpsCacheMu.Unlock()
+				return entry.data, nil
+			}
+			adminOpsCacheMu.Unlock()
+		}
+
+		data, err := model.GetAdminOperationsDashboard(fetchedAt, days, tzOffsetMinutes)
+		if err != nil {
+			return nil, err
+		}
+
+		adminOpsCacheMu.Lock()
+		if len(adminOpsCache) >= 64 {
+			for k, v := range adminOpsCache {
+				if !fetchedAt.Before(v.expiresAt) {
+					delete(adminOpsCache, k)
+				}
+			}
+		}
+		adminOpsCache[cacheKey] = adminOpsCacheEntry{
+			data:      data,
+			expiresAt: fetchedAt.Add(adminOpsCacheTTL),
+		}
+		adminOpsCacheMu.Unlock()
+		return data, nil
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
-	adminOpsCacheMu.Lock()
-	if len(adminOpsCache) >= 64 {
-		for k, v := range adminOpsCache {
-			if !now.Before(v.expiresAt) {
-				delete(adminOpsCache, k)
-			}
-		}
-	}
-	adminOpsCache[cacheKey] = adminOpsCacheEntry{
-		data:      data,
-		expiresAt: now.Add(adminOpsCacheTTL),
-	}
-	adminOpsCacheMu.Unlock()
-
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    data,
+		"data":    value.(*model.AdminOperationsDashboard),
 	})
 }

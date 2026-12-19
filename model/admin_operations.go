@@ -56,6 +56,8 @@ type AdminOperationsPlatformStats struct {
 	EnabledUsers             int64   `json:"enabled_users"`
 	TotalPayingUsers         int64   `json:"total_paying_users"`
 	TotalRemainingQuota      int64   `json:"total_remaining_quota"`
+	Active7dRemainingQuota   int64   `json:"active_7d_remaining_quota"`
+	Active14dRemainingQuota  int64   `json:"active_14d_remaining_quota"`
 	TotalConsumedQuota       int64   `json:"total_consumed_quota"`
 	AllTimeRevenueMoney      float64 `json:"all_time_revenue_money"`
 	AllTimeTopUpOrders       int64   `json:"all_time_top_up_orders"`
@@ -369,7 +371,18 @@ func GetAdminOperationsDashboard(now time.Time, days int, tzOffsetMinutes int) (
 		}
 	}
 
-	todayConsume, err := queryAdminOperationsTodayConsume(todayStart, tomorrowStart, 10)
+	histStart := min(last30dStart, rangeStart)
+	hasQuotaDataTable := DB != nil && DB.Migrator().HasTable(&QuotaData{})
+	useQuotaData := hasQuotaDataTable && hasAdminOpsQuotaData(tzOffsetMinutes, histStart, todayStart)
+	useQuotaDataForToday := hasQuotaDataTable && common.DataExportEnabled && hasAdminOpsQuotaData(tzOffsetMinutes, todayStart, tomorrowStart)
+
+	var todayConsume adminOpsTodayConsume
+	var err error
+	if useQuotaDataForToday {
+		todayConsume, err = queryAdminOperationsTodayConsumeFromQuotaData(todayStart, tomorrowStart, 10)
+	} else {
+		todayConsume, err = queryAdminOperationsTodayConsume(todayStart, tomorrowStart, 10)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -379,9 +392,6 @@ func GetAdminOperationsDashboard(now time.Time, days int, tzOffsetMinutes int) (
 	if err != nil {
 		return nil, err
 	}
-
-	histStart := min(last30dStart, rangeStart)
-	useQuotaData := canUseAdminOpsQuotaData(tzOffsetMinutes, histStart, todayStart)
 
 	if result.Today, err = queryAdminOperationsPeriodStats(todayStart, tomorrowStart, &todayConsume, false, adminAdjustments); err != nil {
 		return nil, err
@@ -395,13 +405,15 @@ func GetAdminOperationsDashboard(now time.Time, days int, tzOffsetMinutes int) (
 	if result.Last30Days, err = queryAdminOperationsWindowStats(last30dStart, todayStart, tomorrowStart, &todayConsume, useQuotaData, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.Platform, err = queryAdminOperationsPlatformStats(now.Unix(), adminAdjustments); err != nil {
+	if result.Platform, err = queryAdminOperationsPlatformStats(now.Unix(), hasQuotaDataTable, &todayConsume, adminAdjustments); err != nil {
 		return nil, err
 	}
 	if err = populateAdminOperationsDailyTrend(result.DailyTrend, rangeStart, todayStart, tomorrowStart, result.Today, useQuotaData, adminAdjustments); err != nil {
 		return nil, err
 	}
-	if result.TopModelsToday, err = queryAdminOperationsTopModels(todayStart, tomorrowStart, 10); err != nil {
+	if todayConsume.topModels != nil {
+		result.TopModelsToday = todayConsume.topModels
+	} else if result.TopModelsToday, err = queryAdminOperationsTopModels(todayStart, tomorrowStart, 10); err != nil {
 		return nil, err
 	}
 	if result.PaymentBreakdown, err = queryAdminOperationsPaymentBreakdown(rangeStart, tomorrowStart, adminAdjustments); err != nil {
@@ -420,13 +432,20 @@ type adminOpsTodayConsume struct {
 	totalTokens   int64
 	activeUserIDs map[int]struct{}
 	topUsers      []AdminOperationsTopUser
+	topModels     []AdminOperationsTopModel
 }
 
-func canUseAdminOpsQuotaData(tzOffsetMinutes int, startTime int64, endTime int64) bool {
+type adminOpsQuotaAggRow struct {
+	UserId       int    `gorm:"column:user_id"`
+	Username     string `gorm:"column:username"`
+	ModelName    string `gorm:"column:model_name"`
+	ConsumeQuota int64  `gorm:"column:consume_quota"`
+	RequestCount int64  `gorm:"column:request_count"`
+	TotalTokens  int64  `gorm:"column:total_tokens"`
+}
+
+func hasAdminOpsQuotaData(tzOffsetMinutes int, startTime int64, endTime int64) bool {
 	if tzOffsetMinutes%60 != 0 || startTime >= endTime || DB == nil {
-		return false
-	}
-	if !DB.Migrator().HasTable(&QuotaData{}) {
 		return false
 	}
 	var count int64
@@ -435,6 +454,132 @@ func canUseAdminOpsQuotaData(tzOffsetMinutes int, startTime int64, endTime int64
 		Limit(1).
 		Count(&count).Error
 	return err == nil && count > 0
+}
+
+func snapshotPendingQuotaData(startTime int64, endTime int64) []adminOpsQuotaAggRow {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	if len(CacheQuotaData) == 0 {
+		return nil
+	}
+	rows := make([]adminOpsQuotaAggRow, 0, len(CacheQuotaData))
+	for _, qd := range CacheQuotaData {
+		if qd == nil || qd.CreatedAt < startTime || qd.CreatedAt >= endTime {
+			continue
+		}
+		rows = append(rows, adminOpsQuotaAggRow{
+			UserId:       qd.UserID,
+			Username:     qd.Username,
+			ModelName:    qd.ModelName,
+			ConsumeQuota: int64(qd.Quota),
+			RequestCount: int64(qd.Count),
+			TotalTokens:  int64(qd.TokenUsed),
+		})
+	}
+	return rows
+}
+
+func queryAdminOperationsTodayConsumeFromQuotaData(startTime int64, endTime int64, topLimit int) (adminOpsTodayConsume, error) {
+	var rows []adminOpsQuotaAggRow
+	if err := DB.Model(&QuotaData{}).
+		Select("user_id, MAX(username) AS username, model_name, COALESCE(SUM(quota), 0) AS consume_quota, COALESCE(SUM(count), 0) AS request_count, COALESCE(SUM(token_used), 0) AS total_tokens").
+		Where("created_at >= ? AND created_at < ?", startTime, endTime).
+		Group("user_id, model_name").
+		Scan(&rows).Error; err != nil {
+		return adminOpsTodayConsume{}, err
+	}
+	if pending := snapshotPendingQuotaData(startTime, endTime); len(pending) > 0 {
+		rows = append(rows, pending...)
+	}
+
+	summary := adminOpsTodayConsume{
+		activeUserIDs: make(map[int]struct{}),
+		topUsers:      make([]AdminOperationsTopUser, 0),
+		topModels:     make([]AdminOperationsTopModel, 0),
+	}
+	userTotals := make(map[int]*AdminOperationsTopUser)
+	modelTotals := make(map[string]*AdminOperationsTopModel)
+	modelUsers := make(map[string]map[int]struct{})
+
+	for _, row := range rows {
+		summary.consumeQuota += row.ConsumeQuota
+		summary.requestCount += row.RequestCount
+		summary.totalTokens += row.TotalTokens
+
+		if row.UserId > 0 {
+			summary.activeUserIDs[row.UserId] = struct{}{}
+			entry := userTotals[row.UserId]
+			if entry == nil {
+				entry = &AdminOperationsTopUser{UserId: row.UserId}
+				userTotals[row.UserId] = entry
+			}
+			if row.Username > entry.Username {
+				entry.Username = row.Username
+			}
+			entry.ConsumeQuota += row.ConsumeQuota
+			entry.RequestCount += row.RequestCount
+			entry.TotalTokens += row.TotalTokens
+		}
+
+		if row.ModelName != "" {
+			modelEntry := modelTotals[row.ModelName]
+			if modelEntry == nil {
+				modelEntry = &AdminOperationsTopModel{ModelName: row.ModelName}
+				modelTotals[row.ModelName] = modelEntry
+			}
+			modelEntry.ConsumeQuota += row.ConsumeQuota
+			modelEntry.RequestCount += row.RequestCount
+			modelEntry.TotalTokens += row.TotalTokens
+			if row.UserId > 0 {
+				users := modelUsers[row.ModelName]
+				if users == nil {
+					users = make(map[int]struct{})
+					modelUsers[row.ModelName] = users
+				}
+				users[row.UserId] = struct{}{}
+			}
+		}
+	}
+
+	userRows := make([]AdminOperationsTopUser, 0, len(userTotals))
+	for _, entry := range userTotals {
+		userRows = append(userRows, *entry)
+	}
+	slices.SortFunc(userRows, func(a, b AdminOperationsTopUser) int {
+		if c := cmp.Compare(b.ConsumeQuota, a.ConsumeQuota); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.RequestCount, a.RequestCount); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.UserId, b.UserId)
+	})
+	if len(userRows) > topLimit {
+		userRows = userRows[:topLimit]
+	}
+	enrichMissingUsernames(userRows)
+	summary.topUsers = userRows
+
+	modelRows := make([]AdminOperationsTopModel, 0, len(modelTotals))
+	for name, entry := range modelTotals {
+		entry.ActiveUsers = int64(len(modelUsers[name]))
+		modelRows = append(modelRows, *entry)
+	}
+	slices.SortFunc(modelRows, func(a, b AdminOperationsTopModel) int {
+		if c := cmp.Compare(b.ConsumeQuota, a.ConsumeQuota); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.RequestCount, a.RequestCount); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ModelName, b.ModelName)
+	})
+	if len(modelRows) > topLimit {
+		modelRows = modelRows[:topLimit]
+	}
+	summary.topModels = modelRows
+
+	return summary, nil
 }
 
 func queryAdminOperationsTodayConsume(startTime int64, endTime int64, topLimit int) (adminOpsTodayConsume, error) {
@@ -718,7 +863,7 @@ func queryAdminOperationsWindowStats(startTime int64, todayStart int64, endTime 
 	return stats, nil
 }
 
-func queryAdminOperationsPlatformStats(nowUnix int64, adminAdjustments []adminQuotaAdjustmentRecord) (AdminOperationsPlatformStats, error) {
+func queryAdminOperationsPlatformStats(nowUnix int64, hasQuotaDataTable bool, todayPrecomputed *adminOpsTodayConsume, adminAdjustments []adminQuotaAdjustmentRecord) (AdminOperationsPlatformStats, error) {
 	var stats AdminOperationsPlatformStats
 
 	var userAgg struct {
@@ -728,7 +873,15 @@ func queryAdminOperationsPlatformStats(nowUnix int64, adminAdjustments []adminQu
 		TotalConsumedQuota  int64 `gorm:"column:total_consumed_quota"`
 	}
 	if err := DB.Model(&User{}).
-		Select("COUNT(*) AS total_users, COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS enabled_users, COALESCE(SUM(CASE WHEN quota > 0 THEN quota ELSE 0 END), 0) AS total_remaining_quota, COALESCE(SUM(used_quota), 0) AS total_consumed_quota", common.UserStatusEnabled).
+		Select(
+			"COUNT(*) AS total_users, "+
+				"COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS enabled_users, "+
+				"COALESCE(SUM(CASE WHEN status = ? AND role < ? AND quota > 0 THEN quota ELSE 0 END), 0) AS total_remaining_quota, "+
+				"COALESCE(SUM(used_quota), 0) AS total_consumed_quota",
+			common.UserStatusEnabled,
+			common.UserStatusEnabled,
+			common.RoleAdminUser,
+		).
 		Scan(&userAgg).Error; err != nil {
 		return stats, err
 	}
@@ -736,6 +889,13 @@ func queryAdminOperationsPlatformStats(nowUnix int64, adminAdjustments []adminQu
 	stats.EnabledUsers = userAgg.EnabledUsers
 	stats.TotalRemainingQuota = userAgg.TotalRemainingQuota
 	stats.TotalConsumedQuota = userAgg.TotalConsumedQuota
+
+	active7d, active14d, err := queryActiveRemainingQuotas(nowUnix, hasQuotaDataTable, todayPrecomputed)
+	if err != nil {
+		return stats, err
+	}
+	stats.Active7dRemainingQuota = active7d
+	stats.Active14dRemainingQuota = active14d
 
 	payingUsers, err := countDistinctPayingUsers(0, 0, adminAdjustments)
 	if err != nil {
@@ -812,6 +972,72 @@ func queryAdminOperationsPlatformStats(nowUnix int64, adminAdjustments []adminQu
 	}
 
 	return stats, nil
+}
+
+func queryActiveRemainingQuotas(nowUnix int64, hasQuotaDataTable bool, todayPrecomputed *adminOpsTodayConsume) (int64, int64, error) {
+	cutoff7d := nowUnix - 7*secondsPerDay
+	cutoff14d := nowUnix - 14*secondsPerDay
+
+	var activeRows []struct {
+		UserID     int   `gorm:"column:user_id"`
+		LastUsedAt int64 `gorm:"column:last_used_at"`
+	}
+	if hasQuotaDataTable && common.DataExportEnabled {
+		if err := DB.Model(&QuotaData{}).
+			Select("user_id, MAX(created_at) AS last_used_at").
+			Where("created_at >= ? AND user_id > 0 AND (count > 0 OR quota > 0)", cutoff14d).
+			Group("user_id").
+			Scan(&activeRows).Error; err != nil {
+			return 0, 0, err
+		}
+	}
+	if len(activeRows) == 0 {
+		if err := adminOpsLogDB().Model(&Log{}).
+			Select("user_id, MAX(created_at) AS last_used_at").
+			Where("type = ? AND created_at >= ? AND user_id > 0", LogTypeConsume, cutoff14d).
+			Group("user_id").
+			Scan(&activeRows).Error; err != nil {
+			return 0, 0, err
+		}
+	}
+
+	lastUsedByUser := make(map[int]int64, len(activeRows))
+	for _, row := range activeRows {
+		if row.UserID > 0 && row.LastUsedAt > lastUsedByUser[row.UserID] {
+			lastUsedByUser[row.UserID] = row.LastUsedAt
+		}
+	}
+	if todayPrecomputed != nil {
+		for userID := range todayPrecomputed.activeUserIDs {
+			if userID > 0 && nowUnix > lastUsedByUser[userID] {
+				lastUsedByUser[userID] = nowUnix
+			}
+		}
+	}
+
+	var positiveUsers []struct {
+		ID    int   `gorm:"column:id"`
+		Quota int64 `gorm:"column:quota"`
+	}
+	if err := DB.Model(&User{}).
+		Select("id, quota").
+		Where("status = ? AND role < ? AND quota > 0", common.UserStatusEnabled, common.RoleAdminUser).
+		Scan(&positiveUsers).Error; err != nil {
+		return 0, 0, err
+	}
+
+	var active7d, active14d int64
+	for _, user := range positiveUsers {
+		lastUsed, ok := lastUsedByUser[user.ID]
+		if !ok || lastUsed < cutoff14d {
+			continue
+		}
+		active14d += user.Quota
+		if lastUsed >= cutoff7d {
+			active7d += user.Quota
+		}
+	}
+	return active7d, active14d, nil
 }
 
 func countDistinctPayingUsers(startTime int64, endTime int64, adminAdjustments []adminQuotaAdjustmentRecord) (int64, error) {

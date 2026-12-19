@@ -181,6 +181,7 @@
     "10 / page": "10 / trang",
     "100 / page": "100 / trang",
     "14 Days": "14 ngày",
+    "14d active: {{amount}}": "Hoạt động 14n: {{amount}}",
     "180 days": "180 ngày",
     "192.168.1.1&#10;10.0.0.0/8": "192.168.1.1&#10;10.0.0.0/8",
     "1M": "1M",
@@ -211,6 +212,7 @@
     "7 days ago": "7 ngày trước",
     "7d / 30d Active": "Hoạt động 7n / 30n",
     "7d / 30d New": "Mới 7n / 30n",
+    "7d active: {{amount}}": "Hoạt động 7n: {{amount}}",
     "80,443,8080": "80,443,8080",
     "90 days": "90 ngày",
     "A billing multiplier. Lower ratios mean lower API call costs.": "Hệ số tính phí. Tỷ lệ càng thấp thì chi phí gọi API càng thấp.",
@@ -2875,6 +2877,7 @@
     "Exchange rate must be greater than 0": "Tỷ giá phải lớn hơn 0",
     "Exclude from referral rebates": "Không tính vào hoa hồng giới thiệu",
     "Excluded from referral rebates": "Không tính hoa hồng giới thiệu",
+    "Excludes admin and disabled": "Trừ quản trị và bị khóa",
     "Excludes the first attempt. Counted per group.": "Không tính lần đầu, tính theo từng nhóm.",
     "Execute code in a sandbox during the response": "Thực thi mã trong sandbox trong quá trình phản hồi",
     "Executor": "Trình thực thi",
@@ -7823,6 +7826,8 @@
     "Too many items in batch request, maximum is {{max}}": "Yêu cầu hàng loạt có quá nhiều mục, tối đa là {{max}}",
     "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.": "Gần đây đã tạo quá nhiều phiên đăng nhập. Vui lòng chờ cửa sổ thời gian trượt kết thúc rồi thử lại.",
     "Too many requests": "Quá nhiều yêu cầu",
+    "Too many requests. Please try again in {{seconds}} seconds.": "Quá nhiều yêu cầu. Vui lòng thử lại sau {{seconds}} giây.",
+    "Too many requests. Please try again later.": "Quá nhiều yêu cầu. Vui lòng thử lại sau.",
     "Tool": "Công cụ",
     "Tool / function declarations the model may call": "Khai báo công cụ / hàm mà model có thể gọi",
     "Tool identifier": "Định danh công cụ",
@@ -8718,8 +8723,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom",
-    "Too many requests. Please try again in {{seconds}} seconds.": "Quá nhiều yêu cầu. Vui lòng thử lại sau {{seconds}} giây.",
-    "Too many requests. Please try again later.": "Quá nhiều yêu cầu. Vui lòng thử lại sau."
+    "Zoom": "Zoom"
   }
 }

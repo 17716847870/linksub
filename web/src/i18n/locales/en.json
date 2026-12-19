@@ -181,6 +181,7 @@
     "10 / page": "10 / page",
     "100 / page": "100 / page",
     "14 Days": "14 Days",
+    "14d active: {{amount}}": "14d active: {{amount}}",
     "180 days": "180 days",
     "192.168.1.1&#10;10.0.0.0/8": "192.168.1.1&#10;10.0.0.0/8",
     "1M": "1M",
@@ -211,6 +212,7 @@
     "7 days ago": "7 days ago",
     "7d / 30d Active": "7d / 30d Active",
     "7d / 30d New": "7d / 30d New",
+    "7d active: {{amount}}": "7d active: {{amount}}",
     "80,443,8080": "80,443,8080",
     "90 days": "90 days",
     "A billing multiplier. Lower ratios mean lower API call costs.": "A billing multiplier. Lower ratios mean lower API call costs.",
@@ -2875,6 +2877,7 @@
     "Exchange rate must be greater than 0": "Exchange rate must be greater than 0",
     "Exclude from referral rebates": "Exclude from referral rebates",
     "Excluded from referral rebates": "Excluded from referral rebates",
+    "Excludes admin and disabled": "Excludes admin and disabled",
     "Excludes the first attempt. Counted per group.": "Excludes the first attempt. Counted per group.",
     "Execute code in a sandbox during the response": "Execute code in a sandbox during the response",
     "Executor": "Executor",
@@ -7823,6 +7826,8 @@
     "Too many items in batch request, maximum is {{max}}": "Too many items in batch request, maximum is {{max}}",
     "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.": "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.",
     "Too many requests": "Too many requests",
+    "Too many requests. Please try again in {{seconds}} seconds.": "Too many requests. Please try again in {{seconds}} seconds.",
+    "Too many requests. Please try again later.": "Too many requests. Please try again later.",
     "Tool": "Tool",
     "Tool / function declarations the model may call": "Tool / function declarations the model may call",
     "Tool identifier": "Tool identifier",
@@ -8718,8 +8723,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom",
-    "Too many requests. Please try again in {{seconds}} seconds.": "Too many requests. Please try again in {{seconds}} seconds.",
-    "Too many requests. Please try again later.": "Too many requests. Please try again later."
+    "Zoom": "Zoom"
   }
 }

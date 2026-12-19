@@ -181,6 +181,7 @@
     "10 / page": "10 / страница",
     "100 / page": "100 / страница",
     "14 Days": "14 дней",
+    "14d active: {{amount}}": "Активны 14д: {{amount}}",
     "180 days": "180 дней",
     "192.168.1.1&#10;10.0.0.0/8": "192.168.1.1&#10;10.0.0.0/8",
     "1M": "1М",
@@ -211,6 +212,7 @@
     "7 days ago": "7 дней назад",
     "7d / 30d Active": "Активны 7 / 30 дн.",
     "7d / 30d New": "Новые 7 / 30 дн.",
+    "7d active: {{amount}}": "Активны 7д: {{amount}}",
     "80,443,8080": "80,443,8080",
     "90 days": "90 дней",
     "A billing multiplier. Lower ratios mean lower API call costs.": "Множитель тарификации. Чем ниже коэффициент, тем ниже стоимость вызовов API.",
@@ -2875,6 +2877,7 @@
     "Exchange rate must be greater than 0": "Курс обмена должен быть больше 0",
     "Exclude from referral rebates": "Исключить из реферальных бонусов",
     "Excluded from referral rebates": "Без реферального бонуса",
+    "Excludes admin and disabled": "Без админов и отключённых",
     "Excludes the first attempt. Counted per group.": "Без первой попытки, отдельно для каждой группы.",
     "Execute code in a sandbox during the response": "Выполнять код в песочнице во время ответа",
     "Executor": "Исполнитель",
@@ -7823,6 +7826,8 @@
     "Too many items in batch request, maximum is {{max}}": "Слишком много элементов в пакетном запросе, максимум {{max}}",
     "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.": "За последнее время создано слишком много сеансов входа. Дождитесь окончания скользящего временного окна и повторите попытку.",
     "Too many requests": "Слишком много запросов",
+    "Too many requests. Please try again in {{seconds}} seconds.": "Слишком много запросов. Повторите попытку через {{seconds}} с.",
+    "Too many requests. Please try again later.": "Слишком много запросов. Повторите попытку позже.",
     "Tool": "Инструмент",
     "Tool / function declarations the model may call": "Объявления инструментов и функций, которые модель может вызывать",
     "Tool identifier": "Идентификатор инструмента",
@@ -8718,8 +8723,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom",
-    "Too many requests. Please try again in {{seconds}} seconds.": "Слишком много запросов. Повторите попытку через {{seconds}} с.",
-    "Too many requests. Please try again later.": "Слишком много запросов. Повторите попытку позже."
+    "Zoom": "Zoom"
   }
 }

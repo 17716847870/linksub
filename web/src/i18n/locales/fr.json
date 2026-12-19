@@ -181,6 +181,7 @@
     "10 / page": "10 / page",
     "100 / page": "100 / page",
     "14 Days": "14 jours",
+    "14d active: {{amount}}": "Actif 14j : {{amount}}",
     "180 days": "180 jours",
     "192.168.1.1&#10;10.0.0.0/8": "192.168.1.1&#10;10.0.0.0/8",
     "1M": "1M",
@@ -211,6 +212,7 @@
     "7 days ago": "Il y a 7 jours",
     "7d / 30d Active": "Actifs 7 j / 30 j",
     "7d / 30d New": "Nouveaux 7 j / 30 j",
+    "7d active: {{amount}}": "Actif 7j : {{amount}}",
     "80,443,8080": "80,443,8080",
     "90 days": "90 jours",
     "A billing multiplier. Lower ratios mean lower API call costs.": "Un multiplicateur de facturation. Plus le ratio est faible, plus le coût des appels API est bas.",
@@ -2875,6 +2877,7 @@
     "Exchange rate must be greater than 0": "Le taux de change doit être supérieur à 0",
     "Exclude from referral rebates": "Exclure des commissions de parrainage",
     "Excluded from referral rebates": "Exclu du parrainage",
+    "Excludes admin and disabled": "Hors admins et désactivés",
     "Excludes the first attempt. Counted per group.": "Hors première tentative, compté par groupe.",
     "Execute code in a sandbox during the response": "Exécuter du code dans un bac à sable pendant la réponse",
     "Executor": "Exécuteur",
@@ -7823,6 +7826,8 @@
     "Too many items in batch request, maximum is {{max}}": "Trop d'éléments dans la requête groupée, le maximum est {{max}}",
     "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.": "Trop de sessions de connexion ont été créées récemment. Attendez la fin de la fenêtre glissante, puis réessayez.",
     "Too many requests": "Trop de requêtes",
+    "Too many requests. Please try again in {{seconds}} seconds.": "Trop de requêtes. Veuillez réessayer dans {{seconds}} secondes.",
+    "Too many requests. Please try again later.": "Trop de requêtes. Veuillez réessayer plus tard.",
     "Tool": "Outil",
     "Tool / function declarations the model may call": "Déclarations d'outils / fonctions que le modèle peut appeler",
     "Tool identifier": "Identifiant d’outil",
@@ -8718,8 +8723,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom",
-    "Too many requests. Please try again in {{seconds}} seconds.": "Trop de requêtes. Veuillez réessayer dans {{seconds}} secondes.",
-    "Too many requests. Please try again later.": "Trop de requêtes. Veuillez réessayer plus tard."
+    "Zoom": "Zoom"
   }
 }

@@ -181,6 +181,7 @@
     "10 / page": "10 / ページ",
     "100 / page": "100 / ページ",
     "14 Days": "14日",
+    "14d active: {{amount}}": "14日アクティブ: {{amount}}",
     "180 days": "180 日",
     "192.168.1.1&#10;10.0.0.0/8": "192.168.1.1&#10;10.0.0.0/8",
     "1M": "1M",
@@ -211,6 +212,7 @@
     "7 days ago": "7日前",
     "7d / 30d Active": "7日 / 30日アクティブ",
     "7d / 30d New": "7日 / 30日新規",
+    "7d active: {{amount}}": "7日アクティブ: {{amount}}",
     "80,443,8080": "80,443,8080",
     "90 days": "90 日",
     "A billing multiplier. Lower ratios mean lower API call costs.": "課金倍率です。倍率が低いほど API 呼び出しコストは低くなります。",
@@ -2875,6 +2877,7 @@
     "Exchange rate must be greater than 0": "為替レートは 0 より大きくする必要があります",
     "Exclude from referral rebates": "紹介リベート対象外にする",
     "Excluded from referral rebates": "紹介リベート対象外",
+    "Excludes admin and disabled": "管理者・無効を除外",
     "Excludes the first attempt. Counted per group.": "初回を除く、グループごとの回数です。",
     "Execute code in a sandbox during the response": "応答中にサンドボックスでコードを実行",
     "Executor": "実行ノード",
@@ -7823,6 +7826,8 @@
     "Too many items in batch request, maximum is {{max}}": "一括リクエストの件数が多すぎます。最大 {{max}} 件です",
     "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.": "最近作成されたログインセッションが多すぎます。ローリングウィンドウが経過してから、もう一度お試しください。",
     "Too many requests": "リクエストが多すぎます",
+    "Too many requests. Please try again in {{seconds}} seconds.": "リクエストが多すぎます。{{seconds}} 秒後にもう一度お試しください。",
+    "Too many requests. Please try again later.": "リクエストが多すぎます。しばらくしてからもう一度お試しください。",
     "Tool": "ツール",
     "Tool / function declarations the model may call": "モデルが呼び出せるツール / 関数の宣言",
     "Tool identifier": "ツールID",
@@ -8718,8 +8723,6 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム",
-    "Too many requests. Please try again in {{seconds}} seconds.": "リクエストが多すぎます。{{seconds}} 秒後にもう一度お試しください。",
-    "Too many requests. Please try again later.": "リクエストが多すぎます。しばらくしてからもう一度お試しください。"
+    "Zoom": "ズーム"
   }
 }

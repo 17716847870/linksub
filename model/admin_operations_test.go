@@ -273,6 +273,24 @@ func TestAdminOperationsDashboardDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, int64(4), dash.Platform.TotalPayingUsers)
 			assert.Equal(t, int64(800000), dash.Platform.TotalRemainingQuota, "negative balance clamped to 0")
 			assert.Equal(t, int64(240000), dash.Platform.TotalConsumedQuota)
+
+			// Admin, root, and disabled accounts with positive balances must be excluded from TotalRemainingQuota;
+			// inactive users outside 7d / 14d windows must be excluded from Active7dRemainingQuota / Active14dRemainingQuota.
+			require.NoError(t, db.Create(&User{Username: "ops-admin", Password: "pw", AffCode: "OPA1", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Quota: 400000, CreatedAt: twentyDaysAgo}).Error)
+			require.NoError(t, db.Create(&User{Username: "ops-root", Password: "pw", AffCode: "OPR1", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Quota: 700000, CreatedAt: twentyDaysAgo}).Error)
+			require.NoError(t, db.Create(&User{Username: "ops-disabled-pos", Password: "pw", AffCode: "OPD1", Role: common.RoleCommonUser, Status: common.UserStatusDisabled, Quota: 200000, CreatedAt: twentyDaysAgo}).Error)
+			frank := User{Username: "frank-10d", Password: "pw", AffCode: "OPF1", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100000, CreatedAt: twentyDaysAgo}
+			grace := User{Username: "grace-20d", Password: "pw", AffCode: "OPG1", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 50000, CreatedAt: twentyDaysAgo}
+			require.NoError(t, db.Create(&frank).Error)
+			require.NoError(t, db.Create(&grace).Error)
+			tenDaysAgo := time.Date(2026, 11, 24, 10, 0, 0, 0, loc).Unix()
+			require.NoError(t, db.Create(&Log{UserId: frank.Id, Username: frank.Username, Type: LogTypeConsume, ModelName: "gpt-4.1", Quota: 1000, CreatedAt: tenDaysAgo}).Error)
+			require.NoError(t, db.Create(&Log{UserId: grace.Id, Username: grace.Username, Type: LogTypeConsume, ModelName: "gpt-4.1", Quota: 1000, CreatedAt: twentyDaysAgo}).Error)
+			dashAfterExcluded, err := GetAdminOperationsDashboard(now, 7, 480)
+			require.NoError(t, err)
+			assert.Equal(t, int64(950000), dashAfterExcluded.Platform.TotalRemainingQuota, "admin, root, and disabled positive balances excluded")
+			assert.Equal(t, int64(900000), dashAfterExcluded.Platform.Active14dRemainingQuota, "20d inactive excluded from 14d active balance")
+			assert.Equal(t, int64(800000), dashAfterExcluded.Platform.Active7dRemainingQuota, "10d and 20d inactive excluded from 7d active balance")
 			assert.Equal(t, int64(15050000), dash.Platform.AllTimeRedemptionQuota)
 			assert.InDelta(t, 30.1, dash.Platform.AllTimeRedemptionMoney, 1e-6)
 			assert.Equal(t, int64(17500000), dash.Platform.AllTimeAdminAdjustQuota)
@@ -547,6 +565,138 @@ func TestAdminOperationsDashboardUsesQuotaDataForHistoricalRanges(t *testing.T) 
 			assert.Equal(t, int64(3000), dash.DailyTrend[5].ConsumeQuota) // 2026-12-03
 			assert.Equal(t, int64(5000), dash.DailyTrend[6].ConsumeQuota) // 2026-12-04
 			assert.Equal(t, int64(1), dash.DailyTrend[6].ErrorCount)
+		})
+	}
+}
+
+func TestAdminOperationsDashboardUsesQuotaDataForTodayWithPendingCache(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				if os.Getenv("TEST_MYSQL_DSN") == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+			case "postgres":
+				if os.Getenv("TEST_POSTGRES_DSN") == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(os.Getenv("TEST_POSTGRES_DSN"))
+			}
+
+			db, err := gorm.Open(driver, &gorm.Config{
+				NamingStrategy: schema.NamingStrategy{TablePrefix: "admin_ops_today_qd_"},
+			})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+
+			oldDB, oldLog := DB, LOG_DB
+			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			oldExportEnabled := common.DataExportEnabled
+			CacheQuotaDataLock.Lock()
+			oldCache := CacheQuotaData
+			CacheQuotaData = make(map[string]*QuotaData)
+			CacheQuotaDataLock.Unlock()
+
+			DB, LOG_DB = db, db
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			common.DataExportEnabled = true
+			initCol()
+			t.Cleanup(func() {
+				CacheQuotaDataLock.Lock()
+				CacheQuotaData = oldCache
+				CacheQuotaDataLock.Unlock()
+				common.DataExportEnabled = oldExportEnabled
+				require.NoError(t, db.Migrator().DropTable(
+					&QuotaData{}, &ReferralRebate{}, &UserSubscription{}, &SubscriptionOrder{},
+					&Redemption{}, &TopUp{}, &Channel{}, &Log{}, &User{},
+				))
+				DB, LOG_DB = oldDB, oldLog
+				common.SetDatabaseTypes(oldMainType, oldLogType)
+				initCol()
+				require.NoError(t, sqlDB.Close())
+			})
+
+			require.NoError(t, db.AutoMigrate(
+				&User{}, &TopUp{}, &SubscriptionOrder{}, &UserSubscription{},
+				&Redemption{}, &Channel{}, &ReferralRebate{}, &Log{}, &QuotaData{},
+			))
+
+			loc := time.FixedZone("UTC+8", 8*3600)
+			now := time.Date(2026, 12, 4, 15, 0, 0, 0, loc)
+			todayHour := time.Date(2026, 12, 4, 12, 0, 0, 0, loc).Unix()
+			yesterdayHour := time.Date(2026, 12, 3, 14, 0, 0, 0, loc).Unix()
+
+			alice := User{Username: "tq-alice", Password: "pw", AffCode: "TQ1", Status: common.UserStatusEnabled, CreatedAt: todayHour}
+			bob := User{Username: "tq-bob", Password: "pw", AffCode: "TQ2", Status: common.UserStatusEnabled, CreatedAt: yesterdayHour}
+			require.NoError(t, db.Create(&alice).Error)
+			require.NoError(t, db.Create(&bob).Error)
+
+			// Seed today's quota_data rows (NO consume logs for today) plus one error log.
+			require.NoError(t, db.Create(&QuotaData{UserID: alice.Id, Username: "", ModelName: "gpt-4.1", CreatedAt: todayHour, Quota: 4000, Count: 2, TokenUsed: 200}).Error)
+			require.NoError(t, db.Create(&QuotaData{UserID: bob.Id, Username: "tq-bob", ModelName: "gpt-4.1", CreatedAt: todayHour, Quota: 1000, Count: 1, TokenUsed: 80}).Error)
+			require.NoError(t, db.Create(&QuotaData{UserID: 0, Username: "", ModelName: "", CreatedAt: todayHour, Quota: 500, Count: 1, TokenUsed: 20}).Error)
+			require.NoError(t, db.Create(&QuotaData{UserID: bob.Id, Username: "tq-bob", ModelName: "claude-sonnet-4-5", CreatedAt: yesterdayHour, Quota: 3000, Count: 3, TokenUsed: 300}).Error)
+			require.NoError(t, db.Create(&Log{UserId: alice.Id, Username: "tq-alice", Type: LogTypeError, ModelName: "gpt-4.1", CreatedAt: todayHour}).Error)
+
+			// Add unflushed in-memory CacheQuotaData for today (alice on claude-sonnet-4-5)
+			// and one out-of-range entry from yesterday (must not be added to today).
+			LogQuotaData(QuotaDataLogParams{UserID: alice.Id, Username: "tq-alice", ModelName: "claude-sonnet-4-5", Quota: 2500, CreatedAt: todayHour + 10, TokenUsed: 150})
+			LogQuotaData(QuotaDataLogParams{UserID: bob.Id, Username: "tq-bob", ModelName: "old-model", Quota: 99999, CreatedAt: yesterdayHour, TokenUsed: 999})
+
+			dash, err := GetAdminOperationsDashboard(now, 7, 480)
+			require.NoError(t, err)
+
+			// Totals include flushed quota_data + user_id=0 row + pending today cache (excludes yesterday cache).
+			assert.Equal(t, int64(8000), dash.Today.ConsumeQuota)
+			assert.Equal(t, int64(5), dash.Today.RequestCount)
+			assert.Equal(t, int64(450), dash.Today.TotalTokens)
+			assert.Equal(t, int64(2), dash.Today.ActiveUsers, "alice deduplicated across DB and pending cache; user_id=0 excluded")
+			assert.Equal(t, int64(1), dash.Today.ErrorCount)
+
+			// TopUsersToday merges DB and pending cache, sorted by ConsumeQuota desc.
+			require.Len(t, dash.TopUsersToday, 2)
+			assert.Equal(t, alice.Id, dash.TopUsersToday[0].UserId)
+			assert.Equal(t, "tq-alice", dash.TopUsersToday[0].Username)
+			assert.Equal(t, int64(6500), dash.TopUsersToday[0].ConsumeQuota)
+			assert.Equal(t, int64(3), dash.TopUsersToday[0].RequestCount)
+			assert.Equal(t, bob.Id, dash.TopUsersToday[1].UserId)
+			assert.Equal(t, int64(1000), dash.TopUsersToday[1].ConsumeQuota)
+
+			// TopModelsToday merges DB and pending cache, excludes empty model_name, counts distinct positive users.
+			require.Len(t, dash.TopModelsToday, 2)
+			assert.Equal(t, "gpt-4.1", dash.TopModelsToday[0].ModelName)
+			assert.Equal(t, int64(5000), dash.TopModelsToday[0].ConsumeQuota)
+			assert.Equal(t, int64(2), dash.TopModelsToday[0].ActiveUsers)
+			assert.Equal(t, "claude-sonnet-4-5", dash.TopModelsToday[1].ModelName)
+			assert.Equal(t, int64(2500), dash.TopModelsToday[1].ConsumeQuota)
+			assert.Equal(t, int64(1), dash.TopModelsToday[1].ActiveUsers)
+
+			// 7d deduplicates alice and bob across yesterday quota_data + today quota_data + pending cache.
+			assert.Equal(t, int64(11000), dash.Last7Days.ConsumeQuota)
+			assert.Equal(t, int64(8), dash.Last7Days.RequestCount)
+			assert.Equal(t, int64(2), dash.Last7Days.ActiveUsers)
+
+			// DailyTrend today matches merged today stats.
+			require.Len(t, dash.DailyTrend, 7)
+			assert.Equal(t, int64(8000), dash.DailyTrend[6].ConsumeQuota)
+			assert.Equal(t, int64(5), dash.DailyTrend[6].RequestCount)
+
+			// When DataExportEnabled is disabled, today falls back to logs instead of stale quota_data.
+			common.DataExportEnabled = false
+			require.NoError(t, db.Create(&Log{UserId: alice.Id, Username: "tq-alice", Type: LogTypeConsume, ModelName: "live-model", Quota: 777, PromptTokens: 10, CompletionTokens: 5, CreatedAt: todayHour}).Error)
+			fallbackDash, err := GetAdminOperationsDashboard(now, 7, 480)
+			require.NoError(t, err)
+			assert.Equal(t, int64(777), fallbackDash.Today.ConsumeQuota)
+			assert.Equal(t, int64(1), fallbackDash.Today.RequestCount)
 		})
 	}
 }

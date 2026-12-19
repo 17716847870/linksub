@@ -314,6 +314,27 @@ func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
+// CanonicalizeEmail normalizes email for duplicate detection.
+// For gmail.com and googlemail.com it strips dots and any +alias suffix from
+// the local part and maps googlemail.com to gmail.com, while keeping the
+// stored email unchanged for mail delivery and login.
+func CanonicalizeEmail(email string) string {
+	email = NormalizeEmail(email)
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" {
+		return email
+	}
+	if domain == "gmail.com" || domain == "googlemail.com" {
+		local, _, _ = strings.Cut(local, "+")
+		local = strings.ReplaceAll(local, ".", "")
+		if local == "" {
+			return email
+		}
+		return local + "@gmail.com"
+	}
+	return email
+}
+
 func emailQuery(tx *gorm.DB, email string) *gorm.DB {
 	if tx == nil {
 		tx = DB
@@ -321,27 +342,54 @@ func emailQuery(tx *gorm.DB, email string) *gorm.DB {
 	return tx.Unscoped().Model(&User{}).Where("LOWER(email) = ?", NormalizeEmail(email))
 }
 
-func CountUsersByEmail(email string) (int64, error) {
+func countConflictingEmails(tx *gorm.DB, email string, excludeUserID int) (int64, error) {
 	email = NormalizeEmail(email)
 	if email == "" {
 		return 0, nil
 	}
-	var count int64
-	err := emailQuery(DB, email).Count(&count).Error
-	return count, err
-}
-
-func IsEmailAvailable(email string, excludeUserID int) (bool, error) {
-	email = NormalizeEmail(email)
-	if email == "" {
-		return true, nil
+	if tx == nil {
+		tx = DB
 	}
-	query := emailQuery(DB, email)
+	canonical := CanonicalizeEmail(email)
+	if !strings.HasSuffix(canonical, "@gmail.com") {
+		query := emailQuery(tx, email)
+		if excludeUserID > 0 {
+			query = query.Where("id <> ?", excludeUserID)
+		}
+		var count int64
+		err := query.Count(&count).Error
+		return count, err
+	}
+
+	var candidates []struct {
+		Id    int
+		Email string
+	}
+	query := tx.Unscoped().Model(&User{}).
+		Select("id, email").
+		Where("TRIM(LOWER(email)) LIKE ? OR TRIM(LOWER(email)) LIKE ?", "%@gmail.com", "%@googlemail.com")
 	if excludeUserID > 0 {
 		query = query.Where("id <> ?", excludeUserID)
 	}
+	if err := query.Find(&candidates).Error; err != nil {
+		return 0, err
+	}
 	var count int64
-	if err := query.Count(&count).Error; err != nil {
+	for _, candidate := range candidates {
+		if CanonicalizeEmail(candidate.Email) == canonical {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func CountUsersByEmail(email string) (int64, error) {
+	return countConflictingEmails(DB, email, 0)
+}
+
+func IsEmailAvailable(email string, excludeUserID int) (bool, error) {
+	count, err := countConflictingEmails(DB, email, excludeUserID)
+	if err != nil {
 		return false, err
 	}
 	return count == 0, nil
@@ -382,13 +430,20 @@ func lockNormalizedEmail(tx *gorm.DB, email string) error {
 	if email == "" {
 		return nil
 	}
+	canonical := CanonicalizeEmail(email)
 	switch {
 	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", email).Error; err != nil {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", canonical).Error; err != nil {
 			return err
 		}
 	case common.UsingMainDatabase(common.DatabaseTypeMySQL):
 		var ids []int
+		if strings.HasSuffix(canonical, "@gmail.com") {
+			if err := tx.Raw("SELECT id FROM users WHERE TRIM(LOWER(email)) LIKE ? OR TRIM(LOWER(email)) LIKE ? FOR UPDATE", "%@gmail.com", "%@googlemail.com").Scan(&ids).Error; err != nil {
+				return err
+			}
+			return nil
+		}
 		if err := tx.Raw("SELECT id FROM users WHERE email = ? FOR UPDATE", email).Scan(&ids).Error; err != nil {
 			return err
 		}
@@ -641,16 +696,8 @@ func BindEmailToUser(user *User, email string) error {
 }
 
 func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) error {
-	email = NormalizeEmail(email)
-	if email == "" {
-		return nil
-	}
-	query := emailQuery(tx, email)
-	if excludeUserID > 0 {
-		query = query.Where("id <> ?", excludeUserID)
-	}
-	var count int64
-	if err := query.Count(&count).Error; err != nil {
+	count, err := countConflictingEmails(tx, email, excludeUserID)
+	if err != nil {
 		return err
 	}
 	if count > 0 {

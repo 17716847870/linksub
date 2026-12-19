@@ -181,6 +181,7 @@
     "10 / page": "10 條/頁",
     "100 / page": "100 條/頁",
     "14 Days": "14 日",
+    "14d active: {{amount}}": "近14日活躍: {{amount}}",
     "180 days": "180 天",
     "192.168.1.1&#10;10.0.0.0/8": "192.168.1.1&#10;10.0.0.0/8",
     "1M": "1 個月",
@@ -211,6 +212,7 @@
     "7 days ago": "7 日前",
     "7d / 30d Active": "7日 / 30日活躍",
     "7d / 30d New": "7日 / 30日新增",
+    "7d active: {{amount}}": "近7日活躍: {{amount}}",
     "80,443,8080": "80,443,8080",
     "90 days": "90 天",
     "A billing multiplier. Lower ratios mean lower API call costs.": "收費乘數，倍率越低，API 呼叫費用越低。",
@@ -2875,6 +2877,7 @@
     "Exchange rate must be greater than 0": "匯率必須大於 0",
     "Exclude from referral rebates": "不計入邀請返利",
     "Excluded from referral rebates": "不計入邀請返利",
+    "Excludes admin and disabled": "不含管理員及已停用",
     "Excludes the first attempt. Counted per group.": "不含首次，依分組計算。",
     "Execute code in a sandbox during the response": "在回應過程中沙箱執行程式碼",
     "Executor": "執行實例",
@@ -7823,6 +7826,8 @@
     "Too many items in batch request, maximum is {{max}}": "批次請求數量過多，最多 {{max}} 筆",
     "Too many login sessions were created recently. Please wait for the rolling window to pass, then try again.": "近期建立的登入工作階段過多。請等待滾動時間窗口結束後再試。",
     "Too many requests": "請求過於頻繁",
+    "Too many requests. Please try again in {{seconds}} seconds.": "請求過於頻繁，請在 {{seconds}} 秒後重試。",
+    "Too many requests. Please try again later.": "請求過於頻繁，請稍後再試。",
     "Tool": "工具",
     "Tool / function declarations the model may call": "模型可呼叫的工具 / 函數聲明",
     "Tool identifier": "工具標識",
@@ -8718,8 +8723,6 @@
     "Zhipu": "智譜",
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放",
-    "Too many requests. Please try again in {{seconds}} seconds.": "請求過於頻繁，請在 {{seconds}} 秒後重試。",
-    "Too many requests. Please try again later.": "請求過於頻繁，請稍後再試。"
+    "Zoom": "縮放"
   }
 }

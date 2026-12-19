@@ -58,6 +58,8 @@ export interface AdminOperationsPlatformStats {
   enabled_users: number
   total_paying_users: number
   total_remaining_quota: number
+  active_7d_remaining_quota: number
+  active_14d_remaining_quota: number
   total_consumed_quota: number
   all_time_revenue_money: number
   all_time_top_up_orders: number

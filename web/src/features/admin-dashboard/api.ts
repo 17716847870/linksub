@@ -24,6 +24,7 @@ import type { AdminOperationsDashboardData, OperationsRangeDays } from './types'
 export async function getAdminOperationsDashboard(params: {
   days: OperationsRangeDays
   tzOffsetMinutes: number
+  refresh?: boolean
 }): Promise<AdminOperationsDashboardData> {
   const res = await api.get<{
     success: boolean
@@ -33,6 +34,7 @@ export async function getAdminOperationsDashboard(params: {
     params: {
       days: params.days,
       tz_offset: params.tzOffsetMinutes,
+      ...(params.refresh ? { refresh: 1 } : {}),
     },
   })
 

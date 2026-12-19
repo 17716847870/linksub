@@ -2,15 +2,18 @@ package model
 
 import (
 	"errors"
+	"os"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -253,6 +256,113 @@ func TestEnsureEmailAvailableRejectsExistingEmailCaseInsensitive(t *testing.T) {
 	assert.Equal(t, "existing", user.Username)
 
 	require.NoError(t, EnsureEmailAvailable("taken@example.com", user.Id))
+}
+
+func TestGmailCanonicalDeduplicationDatabaseMatrix(t *testing.T) {
+	assert.Equal(t, "johndoe@gmail.com", CanonicalizeEmail(" John.Doe+tag@GoogleMail.COM "))
+	assert.Equal(t, "johndoe@gmail.com", CanonicalizeEmail("john.doe+a+b@gmail.com"))
+	assert.Equal(t, "john.doe@outlook.com", CanonicalizeEmail("John.Doe@Outlook.com"))
+	assert.Equal(t, "foo@evilgmail.com", CanonicalizeEmail("foo@evilgmail.com"))
+	assert.Equal(t, ".@gmail.com", CanonicalizeEmail(".@gmail.com"))
+
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+
+			previousDB, previousType := DB, common.MainDatabaseType()
+			previousRedis, previousBatch := common.RedisEnabled, common.BatchUpdateEnabled
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			common.RedisEnabled = false
+			common.BatchUpdateEnabled = false
+			t.Cleanup(func() {
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				initCol()
+				common.RedisEnabled = previousRedis
+				common.BatchUpdateEnabled = previousBatch
+				_ = sqlDB.Close()
+			})
+
+			var version string
+			verQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				verQuery = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(verQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+
+			require.NoError(t, db.AutoMigrate(&User{}))
+			require.NoError(t, db.Unscoped().Where("1 = 1").Delete(&User{}).Error)
+
+			existing := &User{
+				Username: "gmail-owner",
+				Email:    "John.Doe@Gmail.com",
+				Role:     common.RoleCommonUser,
+				Status:   common.UserStatusEnabled,
+			}
+			require.NoError(t, existing.Insert(0))
+			assert.Equal(t, "john.doe@gmail.com", existing.Email, "stored Gmail preserves dots for mail delivery")
+
+			other := &User{
+				Username: "outlook-owner",
+				Email:    "john.doe@outlook.com",
+				Role:     common.RoleCommonUser,
+				Status:   common.UserStatusEnabled,
+			}
+			require.NoError(t, other.Insert(0))
+
+			for _, variant := range []string{
+				"johndoe@gmail.com",
+				"j.o.h.n.doe@gmail.com",
+				"john.doe+alias@gmail.com",
+				"johndoe+a+b@googlemail.com",
+			} {
+				assert.True(t, IsEmailAlreadyTaken(variant), variant)
+				assert.ErrorIs(t, EnsureEmailAvailable(variant, 0), ErrEmailAlreadyTaken, variant)
+				assert.ErrorIs(t, BindEmailToUser(other, variant), ErrEmailAlreadyTaken, variant)
+				dup := &User{
+					Username: "dup-user",
+					Email:    variant,
+					Role:     common.RoleCommonUser,
+					Status:   common.UserStatusEnabled,
+				}
+				assert.ErrorIs(t, dup.Insert(0), ErrEmailAlreadyTaken, variant)
+			}
+
+			// Owner excluding self is still allowed; non-Gmail dots remain distinct.
+			require.NoError(t, EnsureEmailAvailable("johndoe@gmail.com", existing.Id))
+			require.NoError(t, EnsureEmailAvailable("johndoe@outlook.com", 0))
+			require.NoError(t, EnsureEmailAvailable("johndoe@evilgmail.com", 0))
+			require.NoError(t, EnsureEmailAvailable("johndoe@sub.gmail.com", 0))
+
+			// Soft-deleted Gmail row still blocks canonical duplicates.
+			require.NoError(t, db.Delete(existing).Error)
+			assert.True(t, IsEmailAlreadyTaken("johndoe@googlemail.com"))
+		})
+	}
 }
 
 func TestInsertRejectsDuplicateEmailWithoutUniqueIndex(t *testing.T) {

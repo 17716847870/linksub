@@ -119,6 +119,8 @@ function buildFixture(days = 14): AdminOperationsDashboardData {
       enabled_users: 1200,
       total_paying_users: 250,
       total_remaining_quota: 25000000,
+      active_7d_remaining_quota: 18000000,
+      active_14d_remaining_quota: 21000000,
       total_consumed_quota: 75000000,
       all_time_revenue_money: 48270,
       all_time_top_up_orders: 415,
@@ -271,6 +273,9 @@ describe('AdminOperationsDashboard', () => {
     expect(screen.getByText('9')).toBeTruthy()
     expect(screen.getByText('14 / 16')).toBeTruthy()
     expect(screen.getByText('11 / 8')).toBeTruthy()
+    expect(screen.getByText('Excludes admin and disabled')).toBeTruthy()
+    expect(screen.getByText(/7d active:.*36/)).toBeTruthy()
+    expect(screen.getByText(/14d active:.*42/)).toBeTruthy()
     expect(screen.getAllByText('plank (#7)').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByText('card-buyer (#8)')).toBeTruthy()
     expect(screen.getByText('vip-client (#9)')).toBeTruthy()
@@ -331,5 +336,27 @@ describe('AdminOperationsDashboard', () => {
       expect(screen.getByText('42')).toBeTruthy()
     })
     expect(getSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('passes refresh=1 to bypass backend cache only when clicking Refresh', async () => {
+    const user = userEvent.setup()
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: buildFixture(14) },
+    })
+
+    renderDashboard()
+    await waitFor(() => {
+      expect(screen.getByText('42')).toBeTruthy()
+    })
+    expect(getSpy.mock.calls[0]?.[1]?.params).not.toHaveProperty('refresh')
+
+    await user.click(screen.getByRole('button', { name: /refresh|刷新/i }))
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledTimes(2)
+    })
+    expect(getSpy.mock.calls[1]?.[1]?.params).toMatchObject({
+      days: 14,
+      refresh: 1,
+    })
   })
 })

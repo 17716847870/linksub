@@ -205,5 +205,31 @@ func TestGetAdminOperationsDashboardAuthorizationAndValidation(t *testing.T) {
 		assert.Equal(t, 7, resp.Data.Days)
 		assert.Equal(t, 480, resp.Data.TzOffsetMinutes)
 		assert.Len(t, resp.Data.DailyTrend, 7)
+
+		// Subsequent request within cache TTL reuses the cached snapshot; refresh=1 bypasses it.
+		require.NoError(t, db.Create(&model.Channel{Name: "ops-new-ch", Key: "k", Status: common.ChannelStatusEnabled}).Error)
+		cachedRec := httptest.NewRecorder()
+		cachedReq := httptest.NewRequest(http.MethodGet, "/api/data/admin/operations?days=7&tz_offset=480", nil)
+		cachedReq.Header.Set("Authorization", "Bearer "+adminPAT)
+		engine.ServeHTTP(cachedRec, cachedReq)
+		require.Equal(t, http.StatusOK, cachedRec.Code)
+		var cachedResp struct {
+			Success bool                            `json:"success"`
+			Data    *model.AdminOperationsDashboard `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(cachedRec.Body.Bytes(), &cachedResp))
+		assert.Equal(t, resp.Data.Platform.TotalChannels, cachedResp.Data.Platform.TotalChannels)
+
+		refreshedRec := httptest.NewRecorder()
+		refreshedReq := httptest.NewRequest(http.MethodGet, "/api/data/admin/operations?days=7&tz_offset=480&refresh=1", nil)
+		refreshedReq.Header.Set("Authorization", "Bearer "+adminPAT)
+		engine.ServeHTTP(refreshedRec, refreshedReq)
+		require.Equal(t, http.StatusOK, refreshedRec.Code)
+		var refreshedResp struct {
+			Success bool                            `json:"success"`
+			Data    *model.AdminOperationsDashboard `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(refreshedRec.Body.Bytes(), &refreshedResp))
+		assert.Equal(t, resp.Data.Platform.TotalChannels+1, refreshedResp.Data.Platform.TotalChannels)
 	})
 }

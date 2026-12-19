@@ -48,7 +48,7 @@ func ValidateAccountEmail(email string) (string, error) {
 			return "", ErrAccountEmailRestricted
 		}
 	}
-	if common.EmailAliasRestrictionEnabled && strings.ContainsAny(parts[0], "+.") {
+	if common.EmailAliasRestrictionEnabled && strings.Contains(parts[0], "+") {
 		return "", ErrAccountEmailRestricted
 	}
 	return email, nil

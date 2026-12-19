@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -248,4 +250,55 @@ func TestEmailKeyStatusIsDerivedAndReadOnly(t *testing.T) {
 	UpdateOption(context)
 	assert.Contains(t, response.Body.String(), `"success":false`)
 	assert.Contains(t, response.Body.String(), "read-only")
+}
+
+func TestEmailAliasPolicyAllowsDotsAndRejectsPlusAndGmailDuplicates(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousDB, previousRedis := model.DB, common.RedisEnabled
+	previousAlias, previousDomain := common.EmailAliasRestrictionEnabled, common.EmailDomainRestrictionEnabled
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	model.DB, common.RedisEnabled = db, false
+	common.EmailAliasRestrictionEnabled = true
+	common.EmailDomainRestrictionEnabled = false
+	t.Cleanup(func() {
+		model.DB, common.RedisEnabled = previousDB, previousRedis
+		common.EmailAliasRestrictionEnabled, common.EmailDomainRestrictionEnabled = previousAlias, previousDomain
+	})
+
+	require.NoError(t, db.Create(&model.User{
+		Username: "gmail-existing",
+		Email:    "alice.smith@gmail.com",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
+	sent := 0
+	http.DefaultTransport = emailHTTPTransport(func(*http.Request) (*http.Response, error) {
+		sent++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"ok"}`)), Header: make(http.Header)}, nil
+	})
+
+	tests := []struct {
+		email    string
+		wantOK   bool
+		wantText string
+	}{
+		{"first.last@outlook.com", true, `"success":true`},
+		{"new.user@gmail.com", true, `"success":true`},
+		{"alice+tag@outlook.com", false, "not allowed"},
+		{"alicesmith@gmail.com", false, "already in use"},
+		{"alice.smith@googlemail.com", false, "already in use"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.email, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			context, _ := gin.CreateTestContext(response)
+			context.Request = httptest.NewRequest(http.MethodGet, "/api/verification?email="+url.QueryEscape(tc.email), nil)
+			SendEmailVerification(context)
+			assert.Contains(t, response.Body.String(), tc.wantText)
+		})
+	}
+	assert.Equal(t, 2, sent)
 }
