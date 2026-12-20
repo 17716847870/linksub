@@ -161,6 +161,67 @@ describe('submitStudioImageGeneration', () => {
     ])
   })
 
+  test('parses Gemini fileData/file_data image URLs returned by upstream', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    fileData: {
+                      mimeType: 'image/jpeg',
+                      fileUri: 'https://img.example.com/out/1.jpg',
+                    },
+                  },
+                  {
+                    file_data: {
+                      mime_type: 'image/png',
+                      file_uri: 'https://img.example.com/out/2.png',
+                    },
+                  },
+                  {
+                    fileData: {
+                      mimeType: 'image/png',
+                      fileUri: 'javascript:alert(1)',
+                    },
+                  },
+                ],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const assets = await submitStudioImageGeneration({
+      apiKey: 'sk-abc',
+      model: 'gemini-3-pro-image-preview',
+      prompt: 'sunset',
+      size: '1024x1024',
+      quality: 'auto',
+      count: 1,
+      references: [],
+    })
+
+    expect(assets).toEqual([
+      {
+        kind: 'image',
+        mime_type: 'image/jpeg',
+        url: 'https://img.example.com/out/1.jpg',
+      },
+      {
+        kind: 'image',
+        mime_type: 'image/png',
+        url: 'https://img.example.com/out/2.png',
+      },
+    ])
+  })
+
   test('keeps OpenAI images/generations endpoint for non-Gemini models', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ data: [{ b64_json: 'openai-b64' }] }), {

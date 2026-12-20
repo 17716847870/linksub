@@ -583,18 +583,49 @@ async function submitGeminiNativeImageGeneration(params: {
         const inline = (part.inlineData ?? part.inline_data) as
           | Record<string, unknown>
           | undefined
-        if (!inline || typeof inline !== 'object') continue
-        const data = typeof inline.data === 'string' ? inline.data.trim() : ''
-        if (!data) continue
-        const mimeType =
-          (typeof inline.mimeType === 'string' && inline.mimeType.trim()) ||
-          (typeof inline.mime_type === 'string' && inline.mime_type.trim()) ||
-          'image/png'
-        assets.push({
-          kind: 'image',
-          mime_type: mimeType,
-          b64_json: data,
-        })
+        if (inline && typeof inline === 'object') {
+          const data = typeof inline.data === 'string' ? inline.data.trim() : ''
+          if (data) {
+            const mimeType =
+              (typeof inline.mimeType === 'string' && inline.mimeType.trim()) ||
+              (typeof inline.mime_type === 'string' &&
+                inline.mime_type.trim()) ||
+              'image/png'
+            assets.push({
+              kind: 'image',
+              mime_type: mimeType,
+              b64_json: data,
+            })
+            continue
+          }
+        }
+        const fileData = (part.fileData ?? part.file_data) as
+          | Record<string, unknown>
+          | undefined
+        if (fileData && typeof fileData === 'object') {
+          const rawUri =
+            (typeof fileData.fileUri === 'string' && fileData.fileUri.trim()) ||
+            (typeof fileData.file_uri === 'string' &&
+              fileData.file_uri.trim()) ||
+            ''
+          const lowerUri = rawUri.toLowerCase()
+          if (
+            rawUri &&
+            (lowerUri.startsWith('https://') || lowerUri.startsWith('http://'))
+          ) {
+            const mimeType =
+              (typeof fileData.mimeType === 'string' &&
+                fileData.mimeType.trim()) ||
+              (typeof fileData.mime_type === 'string' &&
+                fileData.mime_type.trim()) ||
+              'image/png'
+            assets.push({
+              kind: 'image',
+              mime_type: mimeType,
+              url: rawUri,
+            })
+          }
+        }
       }
     }
 
