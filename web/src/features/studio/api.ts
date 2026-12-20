@@ -425,6 +425,209 @@ export async function submitStudioVideoGeneration(params: {
   return { taskId, status, progress }
 }
 
+const GEMINI_SIZE_TO_ASPECT_RATIO: Record<string, string> = {
+  '256x256': '1:1',
+  '512x512': '1:1',
+  '1024x1024': '1:1',
+  '1536x1024': '3:2',
+  '1024x1536': '2:3',
+  '1024x1792': '9:16',
+  '1792x1024': '16:9',
+}
+
+function isGeminiNativeImageModel(model: string): boolean {
+  const lower = model.trim().toLowerCase()
+  return (
+    lower.startsWith('gemini-') &&
+    (lower.includes('image') || lower.includes('banana'))
+  )
+}
+
+function mapGeminiAspectRatio(size?: string): string | undefined {
+  const trimmed = (size ?? '').trim()
+  if (!trimmed) return undefined
+  if (trimmed.includes(':')) return trimmed
+  return GEMINI_SIZE_TO_ASPECT_RATIO[trimmed]
+}
+
+function mapGeminiImageSize(quality?: string): string | undefined {
+  switch ((quality ?? '').trim().toLowerCase()) {
+    case 'hd':
+    case 'high':
+    case '2k':
+      return '2K'
+    case '4k':
+      return '4K'
+    case 'standard':
+    case 'medium':
+    case 'low':
+    case '1k':
+      return '1K'
+    default:
+      return undefined
+  }
+}
+
+async function readReferenceInlineData(
+  ref: StudioReferenceAsset
+): Promise<{ mimeType: string; data: string } | null> {
+  const dataUrl = ref.dataUrl?.trim()
+  if (dataUrl && dataUrl.startsWith('data:')) {
+    const commaIdx = dataUrl.indexOf(',')
+    if (commaIdx > 0 && dataUrl.slice(0, commaIdx).includes(';base64')) {
+      const headerMime = dataUrl.slice(5, commaIdx).split(';')[0].trim()
+      const data = dataUrl.slice(commaIdx + 1).trim()
+      if (data) {
+        return {
+          mimeType: headerMime || ref.mimeType || 'image/png',
+          data,
+        }
+      }
+    }
+  }
+  if (!ref.file) return null
+  const bytes = new Uint8Array(await ref.file.arrayBuffer())
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return {
+    mimeType: ref.mimeType || ref.file.type || 'image/png',
+    data: btoa(binary),
+  }
+}
+
+async function submitGeminiNativeImageGeneration(params: {
+  authHeader: string
+  model: string
+  prompt: string
+  size?: string
+  quality?: string
+  count?: number
+  references: StudioReferenceAsset[]
+}): Promise<StudioMediaAsset[]> {
+  const parts: Array<Record<string, unknown>> = [{ text: params.prompt }]
+  for (const ref of params.references) {
+    if (ref.slot !== 'image') continue
+    const inline = await readReferenceInlineData(ref)
+    if (inline) {
+      parts.push({ inlineData: inline })
+    }
+  }
+
+  const imageConfig: Record<string, string> = {}
+  const aspectRatio = mapGeminiAspectRatio(params.size)
+  if (aspectRatio) imageConfig.aspectRatio = aspectRatio
+  const imageSize = mapGeminiImageSize(params.quality)
+  if (imageSize) imageConfig.imageSize = imageSize
+
+  const generationConfig: Record<string, unknown> = {
+    responseModalities: ['TEXT', 'IMAGE'],
+  }
+  if (Object.keys(imageConfig).length > 0) {
+    generationConfig.imageConfig = imageConfig
+  }
+
+  const requestBody = JSON.stringify({
+    contents: [{ role: 'user', parts }],
+    generationConfig,
+  })
+  const endpoint = `/v1beta/models/${encodeURIComponent(params.model.trim())}:generateContent`
+  const requestCount = Math.min(Math.max(1, Math.floor(params.count || 1)), 128)
+
+  const runOnce = async (): Promise<StudioMediaAsset[]> => {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: params.authHeader,
+      },
+      body: requestBody,
+    })
+
+    const rawText = await response.text()
+    let parsed: Record<string, unknown> = {}
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {}
+    } catch {
+      parsed = {}
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        readErrorMessage(parsed, `Image request failed (${response.status})`)
+      )
+    }
+
+    const candidates = Array.isArray(parsed.candidates) ? parsed.candidates : []
+    const assets: StudioMediaAsset[] = []
+    const texts: string[] = []
+    for (const candidate of candidates) {
+      if (!candidate || typeof candidate !== 'object') continue
+      const content = (candidate as Record<string, unknown>).content
+      if (!content || typeof content !== 'object') continue
+      const candidateParts = Array.isArray(
+        (content as Record<string, unknown>).parts
+      )
+        ? ((content as Record<string, unknown>).parts as unknown[])
+        : []
+      for (const rawPart of candidateParts) {
+        if (!rawPart || typeof rawPart !== 'object') continue
+        const part = rawPart as Record<string, unknown>
+        if (part.thought === true) continue
+        if (typeof part.text === 'string' && part.text.trim()) {
+          texts.push(part.text.trim())
+        }
+        const inline = (part.inlineData ?? part.inline_data) as
+          | Record<string, unknown>
+          | undefined
+        if (!inline || typeof inline !== 'object') continue
+        const data = typeof inline.data === 'string' ? inline.data.trim() : ''
+        if (!data) continue
+        const mimeType =
+          (typeof inline.mimeType === 'string' && inline.mimeType.trim()) ||
+          (typeof inline.mime_type === 'string' && inline.mime_type.trim()) ||
+          'image/png'
+        assets.push({
+          kind: 'image',
+          mime_type: mimeType,
+          b64_json: data,
+        })
+      }
+    }
+
+    if (assets.length === 0) {
+      const detail = texts.join('\n').trim()
+      throw new Error(detail || 'Upstream returned no image output')
+    }
+    if (texts.length > 0) {
+      assets[0].revised_prompt = texts.join('\n')
+    }
+    return assets
+  }
+
+  const settled = await Promise.allSettled(
+    Array.from({ length: requestCount }, () => runOnce())
+  )
+  const combined: StudioMediaAsset[] = []
+  let firstError: unknown
+  for (const result of settled) {
+    if (result.status === 'fulfilled') {
+      combined.push(...result.value)
+    } else if (firstError === undefined) {
+      firstError = result.reason
+    }
+  }
+  if (combined.length === 0) {
+    throw firstError instanceof Error
+      ? firstError
+      : new Error('Upstream returned no image output')
+  }
+  return combined
+}
+
 export async function submitStudioImageGeneration(params: {
   apiKey: string
   model: string
@@ -435,6 +638,18 @@ export async function submitStudioImageGeneration(params: {
   references: StudioReferenceAsset[]
 }): Promise<StudioMediaAsset[]> {
   const authHeader = `Bearer ${normalizeBearerKey(params.apiKey)}`
+  if (isGeminiNativeImageModel(params.model)) {
+    return submitGeminiNativeImageGeneration({
+      authHeader,
+      model: params.model,
+      prompt: params.prompt,
+      size: params.size,
+      quality: params.quality,
+      count: params.count,
+      references: params.references,
+    })
+  }
+
   const imageFiles = params.references.filter(
     (ref) => ref.slot === 'image' && Boolean(ref.file)
   )
