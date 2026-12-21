@@ -275,6 +275,7 @@ func TestDynamicCircuitClassification(t *testing.T) {
 		{"previous response missing", types.NewOpenAIError(errors.New("Previous response with id 'resp_123' not found"), "upstream", 404), 0, 0},
 		{"file not found", types.NewOpenAIError(errors.New("No such file: file-abc"), "upstream", 404), 0, 0},
 		{"permission", types.NewOpenAIError(errors.New("no model access"), "permission_denied", 403), 4, 3},
+		{"endpoint dispatch forbidden", types.NewOpenAIError(errors.New("This group does not allow /v1/messages dispatch"), "unknown_error", 403), 0, 0},
 		{"rate limit", types.NewOpenAIError(errors.New("rate limit"), "rate_limit", 429), 3, 3},
 		{"out of credit", types.NewOpenAIError(errors.New("quota exhausted"), "insufficient_quota", 429), 4, 1},
 		{"local database", types.NewError(errors.New("database"), types.ErrorCodeQueryDataError), 0, 0},
@@ -514,7 +515,14 @@ func TestDynamicCircuitSafeRetry(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	c.Set("auto_ban", true)
 	RequestPolicy(c).Attempts = 1
-	_, handled := DynamicChannelRetryDecision(c, types.NewError(&net.OpError{Op: "dial", Err: errors.New("refused")}, types.ErrorCodeDoRequestFailed))
+	// HTTP 200 SSE stream failing pre-output with 502 must still allow switching channels.
+	c.Set(circuitAttemptContextKey, &channelCircuitAttempt{upstreamStatus: http.StatusOK})
+	_, handled := DynamicChannelRetryDecision(c, types.NewOpenAIError(errors.New("Upstream request failed"), "unknown_error", http.StatusBadGateway))
+	assert.False(t, handled, "HTTP 200 upstream status must not mask pre-output 502 stream error")
+	c.Set(circuitAttemptContextKey, &channelCircuitAttempt{upstreamStatus: http.StatusTooManyRequests})
+	_, handled = DynamicChannelRetryDecision(c, types.NewOpenAIError(errors.New("mapped"), "upstream", http.StatusBadRequest))
+	assert.False(t, handled, "non-2xx upstream status still overrides remapped error status")
+	_, handled = DynamicChannelRetryDecision(c, types.NewError(&net.OpError{Op: "dial", Err: errors.New("refused")}, types.ErrorCodeDoRequestFailed))
 	assert.False(t, handled)
 	c.Set("auto_ban", false)
 	_, handled = DynamicChannelRetryDecision(c, types.NewError(errors.New("unknown"), types.ErrorCodeDoRequestFailed))

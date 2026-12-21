@@ -362,6 +362,9 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 		return 3, 3
 	}
 	if status == 403 {
+		if isEndpointDispatchForbidden(message) {
+			return 0, 0
+		}
 		return 4, 3
 	}
 	if strings.Contains(message, "model_not_found") {
@@ -377,6 +380,21 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 		return 2, 2
 	}
 	return 0, 0
+}
+
+func isEndpointDispatchForbidden(message string) bool {
+	for _, token := range []string{
+		"does not allow /v1/",
+		"does not support /v1/",
+		"endpoint not allowed",
+		"unsupported endpoint",
+		"not allowed for this endpoint",
+	} {
+		if strings.Contains(message, token) {
+			return true
+		}
+	}
+	return strings.Contains(message, "dispatch") && (strings.Contains(message, "does not allow") || strings.Contains(message, "not allowed"))
 }
 
 func isUserResourceNotFound(c *gin.Context, message string) bool {
@@ -543,7 +561,7 @@ func DynamicChannelRetryDecision(c *gin.Context, err *types.NewAPIError) (Policy
 	if value, ok := c.Get(circuitAttemptContextKey); ok {
 		attempt := value.(*channelCircuitAttempt)
 		attempt.mu.Lock()
-		if attempt.upstreamStatus != 0 {
+		if attempt.upstreamStatus != 0 && (attempt.upstreamStatus < 200 || attempt.upstreamStatus >= 300) {
 			status = attempt.upstreamStatus
 		}
 		attempt.mu.Unlock()
