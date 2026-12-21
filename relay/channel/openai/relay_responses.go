@@ -122,11 +122,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 		if bufferPreOutput && !hasDeliveredOutput {
 			if info.StreamStatus.ResponseFailed() {
-				if service.CanRetryPreOutputStream(c, info.StartTime, info.RetryIndex) {
-					upstreamErr := extractOpenAIStreamError(data)
-					if upstreamErr == nil {
-						upstreamErr = types.NewOpenAIError(errors.New("upstream responses stream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
-					}
+				upstreamErr := extractOpenAIStreamError(data)
+				if upstreamErr == nil {
+					upstreamErr = types.NewOpenAIError(errors.New("upstream responses stream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+				}
+				isClientError := upstreamErr.StatusCode >= http.StatusBadRequest &&
+					upstreamErr.StatusCode < http.StatusInternalServerError &&
+					upstreamErr.StatusCode != http.StatusUnauthorized &&
+					upstreamErr.StatusCode != http.StatusForbidden &&
+					upstreamErr.StatusCode != http.StatusNotFound &&
+					upstreamErr.StatusCode != http.StatusTooManyRequests
+				if !isClientError && service.CanRetryPreOutputStream(c, info.StartTime, info.RetryIndex) {
 					retryableErr = upstreamErr
 					pending = nil
 					sr.Stop(upstreamErr)

@@ -899,6 +899,10 @@ func isAffinityCountableFailure(c *gin.Context, err *types.NewAPIError, stream *
 			if outcome.Response == relaycommon.ResponseOutcomeIncomplete && outcome.IncompleteReason != "stream_eof" {
 				return false
 			}
+			if outcome.Response == relaycommon.ResponseOutcomeFailed {
+				classified, _ := classifyChannelCircuitFailure(c, streamOutcomeFailureError(outcome), 0)
+				return classified > 0
+			}
 			return true
 		}
 	}

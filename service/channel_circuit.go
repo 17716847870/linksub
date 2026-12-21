@@ -147,6 +147,60 @@ func PrepareLockedChannelCircuit(c *gin.Context, channel *model.Channel, modelNa
 	return PrepareChannelCircuitKey(c, channel, modelName, key, index, prefix, modelHash, limits)
 }
 
+// InferStreamErrorStatus maps protocol-level stream error types/codes to an
+// equivalent HTTP status so client-side stream rejections stay 4xx (neutral and
+// non-retryable) while upstream faults default to 502.
+func InferStreamErrorStatus(errorType, errorCode string) int {
+	switch strings.ToLower(strings.TrimSpace(errorType)) {
+	case "invalid_request_error", "content_policy_violation":
+		return http.StatusBadRequest
+	case "authentication_error":
+		return http.StatusUnauthorized
+	case "permission_error":
+		return http.StatusForbidden
+	case "not_found_error":
+		return http.StatusNotFound
+	case "rate_limit_error":
+		return http.StatusTooManyRequests
+	}
+	switch strings.ToLower(strings.TrimSpace(errorCode)) {
+	case "invalid_prompt", "context_length_exceeded", "content_policy_violation",
+		"invalid_request_error", "max_tokens_exceeded", "unsupported_value",
+		"missing_required_parameter", "invalid_type", "string_above_max_length",
+		"invalid_value", "invalid_image", "invalid_image_url", "bad_request":
+		return http.StatusBadRequest
+	case "invalid_api_key":
+		return http.StatusUnauthorized
+	case "permission_denied":
+		return http.StatusForbidden
+	case "model_not_found":
+		return http.StatusNotFound
+	case "rate_limit_exceeded", "insufficient_quota":
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
+}
+
+func streamOutcomeFailureError(outcome relaycommon.StreamOutcome) *types.NewAPIError {
+	status := outcome.ErrorStatus
+	if status == 0 {
+		status = InferStreamErrorStatus(outcome.ErrorType, outcome.ErrorCode)
+	}
+	code := types.ErrorCode(outcome.ErrorCode)
+	if code == "" {
+		if outcome.Response == relaycommon.ResponseOutcomeFailed {
+			code = types.ErrorCodeBadResponseStatusCode
+		} else {
+			code = types.ErrorCodeReadResponseBodyFailed
+		}
+	}
+	msg := "upstream stream interrupted"
+	if outcome.ErrorType != "" {
+		msg = outcome.ErrorType
+	}
+	return types.NewOpenAIError(errors.New(msg), code, status)
+}
+
 func FinishChannelCircuitStream(c *gin.Context, stream *relaycommon.StreamStatus) {
 	if stream == nil {
 		FinishChannelCircuit(c, nil, true)
@@ -163,36 +217,7 @@ func FinishChannelCircuitStream(c *gin.Context, stream *relaycommon.StreamStatus
 		FinishChannelCircuit(c, nil, true)
 		return
 	}
-	status := outcome.ErrorStatus
-	if status == 0 {
-		switch strings.ToLower(outcome.ErrorType) {
-		case "invalid_request_error", "content_policy_violation":
-			status = http.StatusBadRequest
-		case "authentication_error":
-			status = http.StatusUnauthorized
-		case "permission_error":
-			status = http.StatusForbidden
-		case "not_found_error":
-			status = http.StatusNotFound
-		case "rate_limit_error":
-			status = http.StatusTooManyRequests
-		default:
-			status = http.StatusBadGateway
-		}
-	}
-	code := types.ErrorCode(outcome.ErrorCode)
-	if code == "" {
-		if outcome.Response == relaycommon.ResponseOutcomeFailed {
-			code = types.ErrorCodeBadResponseStatusCode
-		} else {
-			code = types.ErrorCodeReadResponseBodyFailed
-		}
-	}
-	msg := "upstream stream interrupted"
-	if outcome.ErrorType != "" {
-		msg = outcome.ErrorType
-	}
-	FinishChannelCircuit(c, types.NewOpenAIError(errors.New(msg), code, status), false)
+	FinishChannelCircuit(c, streamOutcomeFailureError(outcome), false)
 }
 
 func PrepareChannelCircuitKey(c *gin.Context, channel *model.Channel, modelName, key string, index int, prefix, modelHash string, limits circuitLimits) bool {

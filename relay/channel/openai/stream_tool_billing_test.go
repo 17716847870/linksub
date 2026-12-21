@@ -262,4 +262,54 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		assert.False(t, c.Writer.Written())
 		assert.True(t, info.StreamStatus.ResponseFailed())
 	})
+
+	t.Run("client error response.failed flushes original SSE without retrying", func(t *testing.T) {
+		common.RetryTimes = 2
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeResponses,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			RetryIndex:      0,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+		clientFailed := "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}` + "\n\n" +
+			"event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"invalid_prompt","message":"prompt rejected"}}}` + "\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(clientFailed)),
+		}
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Zero(t, usage.TotalTokens)
+		assert.Contains(t, rec.Body.String(), "response.created")
+		assert.Contains(t, rec.Body.String(), "invalid_prompt")
+	})
+
+	t.Run("extractOpenAIStreamError maps client errors to 400 and substantive handles extensions", func(t *testing.T) {
+		err400 := extractOpenAIStreamError(`{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}`)
+		require.NotNil(t, err400)
+		assert.Equal(t, http.StatusBadRequest, err400.StatusCode)
+
+		err429 := extractOpenAIStreamError(`{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`)
+		require.NotNil(t, err429)
+		assert.Equal(t, http.StatusTooManyRequests, err429.StatusCode)
+
+		chatInfo := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions}
+		assert.False(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"role":"assistant","content":""}}]}`))
+		assert.False(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"content":"\n"}}]}`))
+		assert.True(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"function_call":{"name":"f"}}}]}`))
+		assert.True(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"refusal":"cannot comply"}}]}`))
+		assert.True(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"audio":{"data":"abc"}}}]}`))
+	})
 }

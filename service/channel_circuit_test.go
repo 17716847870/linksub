@@ -652,6 +652,19 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 
 		state = channelCircuits.execute(attempt.keys, circuitCommand{Op: "view"}).States[2]
 		assert.Equal(t, 1, state.Streak, "invalid_request_error inside stream must not increment circuit failure streak")
+		assert.False(t, isAffinityCountableFailure(c2, nil, clientErr), "client error inside stream must not count toward affinity unbind")
+
+		promptErr := relaycommon.NewStreamStatus()
+		promptErr.RequireTerminal()
+		promptErr.MarkFailed("invalid_prompt", "", 0)
+		promptErr.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+		assert.False(t, isAffinityCountableFailure(c2, nil, promptErr), "invalid_prompt without error type must not count toward affinity unbind")
+
+		serverErr := relaycommon.NewStreamStatus()
+		serverErr.RequireTerminal()
+		serverErr.MarkFailed("server_error", "", 0)
+		serverErr.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+		assert.True(t, isAffinityCountableFailure(c2, nil, serverErr), "upstream server_error inside stream must count toward affinity unbind")
 	})
 
 	t.Run("ClearChannelCircuit and status_time clear open cooldown", func(t *testing.T) {

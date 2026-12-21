@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -128,7 +129,11 @@ func extractOpenAIStreamError(data string) *types.NewAPIError {
 		if oaiErr.Message == "" {
 			oaiErr.Message = "upstream stream error"
 		}
-		return types.WithOpenAIError(oaiErr, http.StatusBadGateway)
+		codeStr := ""
+		if oaiErr.Code != nil {
+			codeStr = fmt.Sprint(oaiErr.Code)
+		}
+		return types.WithOpenAIError(oaiErr, service.InferStreamErrorStatus(oaiErr.Type, codeStr))
 	}
 	if payload.Type == "error" || payload.Type == "response.failed" || payload.Type == "response.error" {
 		if payload.Response != nil {
@@ -140,14 +145,23 @@ func extractOpenAIStreamError(data string) *types.NewAPIError {
 				if copied.Message == "" {
 					copied.Message = "upstream stream error"
 				}
-				return types.WithOpenAIError(copied, http.StatusBadGateway)
+				codeStr := ""
+				if copied.Code != nil {
+					codeStr = fmt.Sprint(copied.Code)
+				}
+				return types.WithOpenAIError(copied, service.InferStreamErrorStatus(copied.Type, codeStr))
 			}
 		}
 		msg := strings.TrimSpace(payload.Message)
 		if msg == "" {
 			msg = fmt.Sprintf("upstream stream error: %s", payload.Type)
 		}
-		return types.NewOpenAIError(errors.New(msg), types.ErrorCodeBadResponse, http.StatusBadGateway)
+		status := service.InferStreamErrorStatus("", payload.Code)
+		code := types.ErrorCode(payload.Code)
+		if code == "" {
+			code = types.ErrorCodeBadResponse
+		}
+		return types.NewOpenAIError(errors.New(msg), code, status)
 	}
 	return nil
 }
@@ -169,7 +183,18 @@ func isSubstantiveOpenAIChunk(info *relaycommon.RelayInfo, data string) bool {
 		}
 		return false
 	default:
-		var streamResp dto.ChatCompletionsStreamResponse
+		var streamResp struct {
+			Usage   *dto.Usage `json:"usage"`
+			Choices []struct {
+				FinishReason *string `json:"finish_reason"`
+				Delta        struct {
+					dto.ChatCompletionsStreamResponseChoiceDelta
+					FunctionCall json.RawMessage `json:"function_call"`
+					Refusal      string          `json:"refusal"`
+					Audio        json.RawMessage `json:"audio"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
 		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
 			return false
 		}
@@ -181,6 +206,9 @@ func isSubstantiveOpenAIChunk(info *relaycommon.RelayInfo, data string) bool {
 				strings.TrimSpace(choice.Delta.GetReasoningContent()) != "" ||
 				len(choice.Delta.ToolCalls) > 0 ||
 				len(choice.Delta.Annotations) > 0 ||
+				choice.Delta.Refusal != "" ||
+				(len(choice.Delta.FunctionCall) > 0 && string(choice.Delta.FunctionCall) != "null") ||
+				(len(choice.Delta.Audio) > 0 && string(choice.Delta.Audio) != "null") ||
 				(choice.FinishReason != nil && *choice.FinishReason != "") {
 				return true
 			}
