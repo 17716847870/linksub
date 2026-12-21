@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -264,11 +265,15 @@ func TestDynamicCircuitClassification(t *testing.T) {
 	}{
 		{"bad input", types.NewOpenAIError(errors.New("invalid input"), "invalid_request", 400), 0, 0},
 		{"policy rejection", types.NewOpenAIError(errors.New("blocked"), "content_policy_violation", 403), 0, 0},
+		{"chinese content audit", types.NewOpenAIError(errors.New("内容审计命中风险规则，请调整输入后重试"), "upstream", 403), 0, 0},
+		{"moderation rejection", types.NewOpenAIError(errors.New("request failed moderation check"), "upstream", 403), 0, 0},
 		{"cancelled", types.NewError(context.Canceled, types.ErrorCodeDoRequestFailed), 0, 0},
 		{"network", types.NewError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed), 2, 0},
 		{"server error", types.NewOpenAIError(errors.New("unavailable"), "upstream", 503), 2, 2},
 		{"auth", types.NewOpenAIError(errors.New("invalid credential"), "upstream", 401), 4, 1},
 		{"model missing", types.NewOpenAIError(errors.New("model missing"), "model_not_found", 404), 4, 2},
+		{"previous response missing", types.NewOpenAIError(errors.New("Previous response with id 'resp_123' not found"), "upstream", 404), 0, 0},
+		{"file not found", types.NewOpenAIError(errors.New("No such file: file-abc"), "upstream", 404), 0, 0},
 		{"permission", types.NewOpenAIError(errors.New("no model access"), "permission_denied", 403), 4, 3},
 		{"rate limit", types.NewOpenAIError(errors.New("rate limit"), "rate_limit", 429), 3, 3},
 		{"out of credit", types.NewOpenAIError(errors.New("quota exhausted"), "insufficient_quota", 429), 4, 1},
@@ -473,17 +478,19 @@ func TestDynamicCircuitRetryAfterAndDeduplication(t *testing.T) {
 func TestDynamicCircuitSafeRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		status      int
+		err         *types.NewAPIError
 		attempts    int
 		written     bool
 		old         bool
 		wantHandled bool
 	}{
-		{"rate limit can switch", 429, 1, false, false, false},
-		{"second attempt stops", 429, 2, false, false, true},
-		{"stream already started", 429, 1, true, false, true},
-		{"unknown upstream execution", 503, 1, false, false, true},
-		{"deadline budget", 429, 1, false, true, true},
+		{"rate limit can switch", types.NewOpenAIError(errors.New("upstream"), "upstream", 429), 1, false, false, false},
+		{"gateway error can switch before output", types.NewOpenAIError(errors.New("upstream"), "upstream", 503), 1, false, false, false},
+		{"empty pre-output stream can switch", types.NewOpenAIError(errors.New("empty stream"), types.ErrorCodeEmptyResponse, 502), 1, false, false, false},
+		{"second attempt stops", types.NewOpenAIError(errors.New("upstream"), "upstream", 429), 2, false, false, true},
+		{"stream already started", types.NewOpenAIError(errors.New("upstream"), "upstream", 429), 1, true, false, true},
+		{"non-dial transport error stops", types.NewOpenAIError(errors.New("connection reset"), types.ErrorCodeDoRequestFailed, 500), 1, false, false, true},
+		{"deadline budget", types.NewOpenAIError(errors.New("upstream"), "upstream", 429), 1, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -494,9 +501,9 @@ func TestDynamicCircuitSafeRetry(t *testing.T) {
 				c.Writer.WriteHeaderNow()
 			}
 			if tc.old {
-				common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-16*time.Second))
+				common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-(PreOutputStreamRetryBudget + time.Second)))
 			}
-			decision, handled := DynamicChannelRetryDecision(c, types.NewOpenAIError(errors.New("upstream"), "upstream", tc.status))
+			decision, handled := DynamicChannelRetryDecision(c, tc.err)
 			assert.Equal(t, tc.wantHandled, handled)
 			if handled {
 				assert.Equal(t, "stop", decision.Action)
@@ -543,4 +550,210 @@ func TestDynamicCircuitNeutralAndMappedErrors(t *testing.T) {
 	on = 0
 	assert.True(t, PrepareChannelCircuit(second, channel, "alias-b"), "channel switch immediately bypasses a cooldown")
 	AbandonChannelCircuit(second)
+}
+
+func TestDynamicCircuitAuditRegressions(t *testing.T) {
+	oldRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		channelCircuitBackground.Wait()
+		common.RedisEnabled = oldRedis
+		channelCircuits = circuitMemory{}
+	})
+
+	t.Run("retry-after is capped by max cooldown", func(t *testing.T) {
+		var mem circuitMemory
+		keys := []string{"k:ch", "k:key", "k:model", "k:km"}
+		cmd := circuitCommand{
+			Op:         "complete",
+			Token:      "req",
+			Now:        1_000_000,
+			Outcomes:   []int{0, 0, 0, 3},
+			Count:      []bool{true, true, true, true},
+			Samples:    []int{0, 0, 0, 0},
+			RetryAfter: 86_400_000,
+			Jitter:     20,
+			Limits:     circuitLimits{Window: 60000, Threshold: 5, MinSamples: 20, Rate: 50, Base: 30000, Max: 600000},
+		}
+		res := mem.execute(keys, cmd)
+		require.Len(t, res.Events, 1)
+		assert.Equal(t, int64(1_600_000), res.Events[0].Until)
+	})
+
+	t.Run("half-open probe failing on another scope backs off", func(t *testing.T) {
+		var mem circuitMemory
+		keys := []string{"h:ch", "h:key", "h:model", "h:km"}
+		limits := circuitLimits{Window: 60000, Threshold: 2, MinSamples: 20, Rate: 50, Base: 30000, Max: 600000}
+		failModel := circuitCommand{Op: "complete", Token: "init", Now: 1_000_000, Outcomes: []int{0, 0, 2, 0}, Count: []bool{true, true, true, true}, Samples: []int{0, 0, 0, 0}, Jitter: 20, Limits: limits}
+		mem.execute(keys, failModel)
+		mem.execute(keys, failModel)
+
+		acquire := circuitCommand{Op: "acquire", Token: "probe-1", Now: 1_030_000, Samples: []int{0, 0, 0, 0}, Limits: limits}
+		require.True(t, mem.execute(keys, acquire).Allowed)
+
+		// Probe fails on channel scope (e.g. dial error) instead of model scope.
+		failChannel := circuitCommand{Op: "complete", Token: "probe-1", Now: 1_030_500, Outcomes: []int{2, 0, 0, 0}, Count: []bool{true, false, false, false}, Jitter: 20, Limits: limits}
+		mem.execute(keys, failChannel)
+
+		view := mem.execute(keys, circuitCommand{Op: "view", Now: 1_030_500})
+		assert.Equal(t, "open", view.States[2].Phase)
+		assert.GreaterOrEqual(t, view.States[2].Until, int64(1_030_500+30000))
+	})
+
+	t.Run("warmup capacity does not overwrite channel-wide blocked scope", func(t *testing.T) {
+		var mem circuitMemory
+		keys := []string{"w:ch", "w:key", "w:model", "w:km"}
+		mem.states = map[string]*circuitState{
+			"w:ch":  {Phase: "open", Until: 2_000_000, Buckets: map[int64]circuitBucket{}},
+			"w:key": {Phase: "warmup", Warm: 1_000_000, Active: map[string]int64{"active-1": 2_000_000}, Buckets: map[int64]circuitBucket{}},
+		}
+		res := mem.execute(keys, circuitCommand{Op: "acquire", Token: "req", Now: 1_005_000, Samples: []int{0, 0, 0, 0}})
+		assert.False(t, res.Allowed)
+		assert.Equal(t, 0, res.Blocked)
+	})
+
+	t.Run("resource GET 404 stays neutral", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses/resp_missing", nil)
+		outcome, scope := classifyChannelCircuitFailure(c, types.NewOpenAIError(errors.New("not found"), "upstream", 404), 404)
+		assert.Equal(t, 0, outcome)
+		assert.Equal(t, 0, scope)
+	})
+
+	t.Run("FinishChannelCircuitStream records truncated streams and keeps client stream errors neutral", func(t *testing.T) {
+		channelCircuits = circuitMemory{}
+		on := 1
+		ch := &model.Channel{Id: 900101, Status: common.ChannelStatusEnabled, AutoBan: &on, Key: "sk-stream", Name: "stream-test"}
+
+		// 1. Mid-stream EOF truncation must count as failure, not success.
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(c1, ch, "gpt-test"))
+		truncated := relaycommon.NewStreamStatus()
+		truncated.RequireTerminal()
+		truncated.MarkIncomplete("stream_eof")
+		truncated.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		FinishChannelCircuitStream(c1, truncated)
+
+		val, _ := c1.Get(circuitAttemptContextKey)
+		attempt := val.(*channelCircuitAttempt)
+		state := channelCircuits.execute(attempt.keys, circuitCommand{Op: "view"}).States[2]
+		assert.Equal(t, 1, state.Streak, "stream_eof truncation must increment model failure streak")
+
+		// 2. Protocol-level invalid_request_error in response.failed without HTTP status must stay neutral.
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		require.True(t, PrepareChannelCircuit(c2, ch, "gpt-test"))
+		clientErr := relaycommon.NewStreamStatus()
+		clientErr.RequireTerminal()
+		clientErr.MarkFailed("context_length_exceeded", "invalid_request_error", 0)
+		clientErr.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+		FinishChannelCircuitStream(c2, clientErr)
+
+		state = channelCircuits.execute(attempt.keys, circuitCommand{Op: "view"}).States[2]
+		assert.Equal(t, 1, state.Streak, "invalid_request_error inside stream must not increment circuit failure streak")
+	})
+
+	t.Run("ClearChannelCircuit and status_time clear open cooldown", func(t *testing.T) {
+		channelCircuits = circuitMemory{}
+		on := 1
+		ch := &model.Channel{Id: 900102, Status: common.ChannelStatusEnabled, AutoBan: &on, Key: "sk-clear", Name: "clear-test"}
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(c1, ch, "gpt-test"))
+		FinishChannelCircuit(c1, types.NewOpenAIError(errors.New("unauthorized"), "upstream", 401), false)
+
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.False(t, PrepareChannelCircuit(c2, ch, "gpt-test"))
+
+		ClearChannelCircuit(ch.Id)
+		assert.True(t, PrepareChannelCircuit(c2, ch, "gpt-test"))
+		AbandonChannelCircuit(c2)
+	})
+
+	t.Run("multi-key status mutation is race-free during PrepareChannelCircuit", func(t *testing.T) {
+		channelCircuits = circuitMemory{}
+		on := 1
+		ch := &model.Channel{
+			Id:      900103,
+			Status:  common.ChannelStatusEnabled,
+			AutoBan: &on,
+			Key:     "k1\nk2\nk3",
+			Name:    "multikey-race",
+			ChannelInfo: model.ChannelInfo{
+				IsMultiKey:         true,
+				MultiKeySize:       3,
+				MultiKeyMode:       constant.MultiKeyModeRandom,
+				MultiKeyStatusList: map[int]int{},
+			},
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			lock := model.GetChannelPollingLock(ch.Id)
+			for i := range 50 {
+				lock.Lock()
+				if i%2 == 0 {
+					ch.ChannelInfo.MultiKeyStatusList[1] = common.ChannelStatusAutoDisabled
+				} else {
+					delete(ch.ChannelInfo.MultiKeyStatusList, 1)
+				}
+				lock.Unlock()
+			}
+		})
+		wg.Go(func() {
+			for range 50 {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				if PrepareChannelCircuit(c, ch, "gpt-test") {
+					AbandonChannelCircuit(c)
+				}
+			}
+		})
+		wg.Wait()
+	})
+
+	t.Run("auto group preserves cursor when skipping circuit-open channel", func(t *testing.T) {
+		channelCircuits = circuitMemory{}
+		db := setupChannelSelectAutoGroupsTest(t)
+		t.Cleanup(channelCircuitBackground.Wait)
+		const modelName = "auto-circuit-model"
+		on := 1
+		highPrio, lowPrio := int64(10), int64(0)
+		weight := uint(100)
+		vipOpen := &model.Channel{Id: 3101, Type: constant.ChannelTypeOpenAI, Key: "k-open", Status: common.ChannelStatusEnabled, Name: "vip-open", Weight: &weight, Models: modelName, Group: "vip", Priority: &highPrio, AutoBan: &on}
+		vipHealthy := &model.Channel{Id: 3102, Type: constant.ChannelTypeOpenAI, Key: "k-ok", Status: common.ChannelStatusEnabled, Name: "vip-ok", Weight: &weight, Models: modelName, Group: "vip", Priority: &lowPrio, AutoBan: &on}
+		defChannel := &model.Channel{Id: 3103, Type: constant.ChannelTypeOpenAI, Key: "k-def", Status: common.ChannelStatusEnabled, Name: "def-ok", Weight: &weight, Models: modelName, Group: "default", Priority: &highPrio, AutoBan: &on}
+		for _, ch := range []*model.Channel{vipOpen, vipHealthy, defChannel} {
+			require.NoError(t, db.Create(ch).Error)
+			require.NoError(t, db.Create(&model.Ability{Group: ch.Group, Model: modelName, ChannelId: ch.Id, Enabled: true, Priority: ch.Priority, Weight: weight}).Error)
+		}
+		model.InitChannelCache()
+
+		// Trip vipOpen's circuit.
+		tripCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		tripCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(tripCtx, vipOpen, modelName))
+		FinishChannelCircuit(tripCtx, types.NewOpenAIError(errors.New("unauthorized"), "upstream", 401), false)
+
+		// With RetryTimes=0 and crossGroupRetry=true, skipping vipOpen must stay in "vip" and pick vipHealthy instead of jumping to "default".
+		reqCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		reqCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		common.SetContextKey(reqCtx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(reqCtx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+		common.SetContextKey(reqCtx, constant.ContextKeyTokenCrossGroupRetry, true)
+		retry := 0
+		selected, selectedGroup, err := CacheGetRandomSatisfiedChannel(&RetryParam{
+			Ctx:         reqCtx,
+			TokenGroup:  "auto",
+			ModelName:   modelName,
+			RequestPath: "/v1/chat/completions",
+			Retry:       &retry,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, vipHealthy.Id, selected.Id)
+		assert.Equal(t, "vip", selectedGroup)
+		AbandonChannelCircuit(reqCtx)
+	})
 }

@@ -94,8 +94,8 @@ func TestSharedEndpointRebindsToSelectedLegacyProvider(t *testing.T) {
 	})
 	c.Set("expected_task_plugin_key", candidates[0].Plugin.Meta.Key)
 
-	geminiChannel := &model.Channel{Id: 1, Type: constant.ChannelTypeGemini}
-	vertexChannel := &model.Channel{Id: 2, Type: constant.ChannelTypeVertexAi}
+	geminiChannel := &model.Channel{Id: 1, Type: constant.ChannelTypeGemini, Status: common.ChannelStatusEnabled}
+	vertexChannel := &model.Channel{Id: 2, Type: constant.ChannelTypeVertexAi, Status: common.ChannelStatusEnabled}
 	assert.True(t, channelMatchesExpectedTaskPlugin(c, geminiChannel, candidates[0].Plugin.Meta.Key))
 	assert.True(t, channelMatchesExpectedTaskPlugin(c, vertexChannel, candidates[0].Plugin.Meta.Key))
 	assert.False(t, channelMatchesExpectedTaskPlugin(c, &model.Channel{Type: constant.ChannelTypeKling}, candidates[0].Plugin.Meta.Key))
@@ -302,7 +302,7 @@ func TestSharedEndpointRebindsToSelectedType61Plugin(t *testing.T) {
 	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{Generation: generation, Plugin: candidates[0].Plugin})
 	c.Set(jsplugin.ContextKeyPinnedEndpoint, jsplugin.PinnedEndpoint{Generation: generation, Plugin: candidates[0].Plugin, Protocol: candidates[0].Protocol, Operation: candidates[0].Operation, Model: "task-model", Candidates: candidates})
 	c.Set("expected_task_plugin_key", "alpha")
-	channel := &model.Channel{Id: 2, Type: constant.ChannelTypeTaskPlugin}
+	channel := &model.Channel{Id: 2, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled}
 	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "unrelated"})
 	assert.False(t, channelMatchesExpectedTaskPlugin(c, channel, "alpha"))
 	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "beta"})
@@ -335,7 +335,7 @@ export function parseTaskResult() { return {}; }
 	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{Generation: generation, Plugin: candidates[0].Plugin})
 	c.Set(jsplugin.ContextKeyPinnedRoute, jsplugin.PinnedRoute{Generation: generation, Plugin: candidates[0].Plugin, Route: candidates[0].Route, Candidates: candidates})
 	c.Set("expected_task_plugin_key", "route-alpha")
-	channel := &model.Channel{Id: 3, Type: constant.ChannelTypeTaskPlugin}
+	channel := &model.Channel{Id: 3, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled}
 	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "unrelated"})
 	assert.False(t, channelMatchesExpectedTaskPlugin(c, channel, "route-alpha"))
 	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "route-beta"})
@@ -383,7 +383,7 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 		return c
 	}
 
-	channel := &model.Channel{Id: 3, Type: constant.ChannelTypeNewAPI}
+	channel := &model.Channel{Id: 3, Type: constant.ChannelTypeNewAPI, Status: common.ChannelStatusEnabled}
 	channel.SetSetting(dto.ChannelSettings{TaskExtendPluginKeys: []string{"unrelated"}})
 	assert.False(t, channelMatchesExpectedTaskPlugin(pin("alpha"), channel, "alpha"))
 

@@ -11,10 +11,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -492,4 +494,109 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
+}
+
+func TestChannelTestBypassesDisabledStatusAndDynamicCircuit(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	withSelfUseModeEnabled(t)
+	service.InitHttpClient()
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Option{}))
+
+	oldMemCache := common.MemoryCacheEnabled
+	oldLogConsume := common.LogConsumeEnabled
+	common.MemoryCacheEnabled = false
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = oldMemCache
+		common.LogConsumeEnabled = oldLogConsume
+	})
+
+	user := &model.User{
+		Username: "channel-tester",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+		Role:     common.RoleRootUser,
+	}
+	require.NoError(t, db.Create(user).Error)
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	autoBanOn := 1
+	baseURL := upstream.URL
+	newChannel := func(name string, status int) *model.Channel {
+		ch := &model.Channel{
+			Type:    constant.ChannelTypeOpenAI,
+			Name:    name,
+			Key:     "sk-test-channel-key",
+			BaseURL: &baseURL,
+			Models:  "gpt-4o-mini",
+			Group:   "default",
+			Status:  status,
+			AutoBan: &autoBanOn,
+		}
+		require.NoError(t, db.Create(ch).Error)
+		return ch
+	}
+
+	t.Run("disabled channels can still be tested while normal traffic stays blocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+		}{
+			{name: "manually disabled", status: common.ChannelStatusManuallyDisabled},
+			{name: "auto disabled", status: common.ChannelStatusAutoDisabled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ch := newChannel("disabled-"+tc.name, tc.status)
+
+				// Normal user traffic must still be blocked by circuit preparation.
+				normalCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				normalCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				_, _, blockedErr := service.SelectedChannelCircuitKey(normalCtx, ch, "gpt-4o-mini")
+				require.NotNil(t, blockedErr)
+				assert.Equal(t, http.StatusServiceUnavailable, blockedErr.StatusCode)
+
+				hitsBefore := upstreamHits.Load()
+				res := testChannel(context.Background(), ch, user.Id, "gpt-4o-mini", "", false)
+				require.NoError(t, res.localErr)
+				require.Nil(t, res.newAPIError)
+				assert.Equal(t, hitsBefore+1, upstreamHits.Load())
+			})
+		}
+	})
+
+	t.Run("enabled channel in open dynamic circuit can be tested without lifting cooldown", func(t *testing.T) {
+		ch := newChannel("circuit-open", common.ChannelStatusEnabled)
+
+		// Trip the dynamic circuit with a 429 rate-limit failure on normal traffic.
+		tripCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		tripCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, service.PrepareChannelCircuit(tripCtx, ch, "gpt-4o-mini"))
+		service.FinishChannelCircuit(tripCtx, kittypes.NewOpenAIError(fmt.Errorf("rate limited"), "upstream", http.StatusTooManyRequests), false)
+
+		// Verify normal traffic is now blocked by the open circuit.
+		checkCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		checkCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.False(t, service.PrepareChannelCircuit(checkCtx, ch, "gpt-4o-mini"))
+
+		// Manual/health channel test must bypass the circuit and hit upstream.
+		hitsBefore := upstreamHits.Load()
+		res := testChannel(context.Background(), ch, user.Id, "gpt-4o-mini", "", false)
+		require.NoError(t, res.localErr)
+		require.Nil(t, res.newAPIError)
+		assert.Equal(t, hitsBefore+1, upstreamHits.Load())
+
+		// The observational channel test must not clear or bypass the circuit for real traffic.
+		afterCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		afterCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		assert.False(t, service.PrepareChannelCircuit(afterCtx, ch, "gpt-4o-mini"))
+	})
 }

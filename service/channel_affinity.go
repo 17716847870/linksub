@@ -1,9 +1,11 @@
 package service
 
 import (
+	"fmt"
 	"hash/fnv"
 	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,8 +13,10 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/cachex"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -30,6 +34,8 @@ const (
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
+	channelAffinityFailureCountNamespace    = "new-api:channel_affinity_fail_count:v1"
+	channelAffinityCooldownNamespace        = "new-api:channel_affinity_cooldown:v1"
 )
 
 var (
@@ -39,11 +45,20 @@ var (
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
 
+	channelAffinityFailureCountOnce  sync.Once
+	channelAffinityFailureCountCache *cachex.HybridCache[int]
+
+	channelAffinityCooldownOnce  sync.Once
+	channelAffinityCooldownCache *cachex.HybridCache[map[int]int64]
+
+	channelAffinityFailureLocks [64]sync.Mutex
+
 	channelAffinityRegexCache sync.Map // map[string]*regexp.Regexp
 )
 
 type channelAffinityMeta struct {
 	CacheKey       string
+	CacheKeySuffix string
 	TTLSeconds     int
 	RuleName       string
 	SkipRetry      bool
@@ -108,6 +123,64 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 		})
 	})
 	return channelAffinityCache
+}
+
+func getChannelAffinityFailureCountCache() *cachex.HybridCache[int] {
+	channelAffinityFailureCountOnce.Do(func() {
+		setting := operation_setting.GetChannelAffinitySetting()
+		capacity := setting.MaxEntries
+		if capacity <= 0 {
+			capacity = 100_000
+		}
+		channelAffinityFailureCountCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+			Namespace: cachex.Namespace(channelAffinityFailureCountNamespace),
+			Redis:     common.RDB,
+			RedisEnabled: func() bool {
+				return common.RedisEnabled && common.RDB != nil
+			},
+			RedisCodec: cachex.IntCodec{},
+			Memory: func() *hot.HotCache[string, int] {
+				return hot.NewHotCache[string, int](hot.LRU, capacity).
+					WithTTL(15 * time.Minute).
+					WithJanitor().
+					Build()
+			},
+		})
+	})
+	return channelAffinityFailureCountCache
+}
+
+func getChannelAffinityCooldownCache() *cachex.HybridCache[map[int]int64] {
+	channelAffinityCooldownOnce.Do(func() {
+		setting := operation_setting.GetChannelAffinitySetting()
+		capacity := setting.MaxEntries
+		if capacity <= 0 {
+			capacity = 100_000
+		}
+		channelAffinityCooldownCache = cachex.NewHybridCache[map[int]int64](cachex.HybridCacheConfig[map[int]int64]{
+			Namespace: cachex.Namespace(channelAffinityCooldownNamespace),
+			Redis:     common.RDB,
+			RedisEnabled: func() bool {
+				return common.RedisEnabled && common.RDB != nil
+			},
+			RedisCodec: cachex.JSONCodec[map[int]int64]{},
+			Memory: func() *hot.HotCache[string, map[int]int64] {
+				return hot.NewHotCache[string, map[int]int64](hot.LRU, capacity).
+					WithTTL(15 * time.Minute).
+					WithJanitor().
+					Build()
+			},
+		})
+	})
+	return channelAffinityCooldownCache
+}
+
+func lockChannelAffinityFailure(key string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	mu := &channelAffinityFailureLocks[h.Sum32()%uint32(len(channelAffinityFailureLocks))]
+	mu.Lock()
+	return mu
 }
 
 func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
@@ -209,6 +282,8 @@ func ClearChannelAffinityCacheAll() int {
 			common.SysError(common.LogText("channel affinity cache delete many failed: err=%v", err))
 		}
 	}
+	_ = getChannelAffinityFailureCountCache().Purge()
+	_ = getChannelAffinityCooldownCache().Purge()
 	return len(keys)
 }
 
@@ -244,6 +319,8 @@ func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	_, _ = getChannelAffinityFailureCountCache().DeleteByPrefix(ruleName)
+	_, _ = getChannelAffinityCooldownCache().DeleteByPrefix(ruleName)
 	return deleted, nil
 }
 
@@ -598,6 +675,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		state.RuleName = rule.Name
 		setChannelAffinityContext(c, channelAffinityMeta{
 			CacheKey:       cacheKeyFull,
+			CacheKeySuffix: cacheKeySuffix,
 			TTLSeconds:     ttlSeconds,
 			RuleName:       rule.Name,
 			SkipRetry:      state.SessionMode == "strict",
@@ -752,10 +830,256 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
 	}
+	ClearChannelAffinityFailure(c, channelID)
+	if setting.FallbackTTLSeconds > 0 && setting.FallbackTTLSeconds < ttlSeconds && (common.MemoryCacheEnabled || model.DB != nil) {
+		selectedGroup := RequestPolicy(c).SelectedGroup
+		if selectedGroup == "" {
+			selectedGroup = common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
+		}
+		modelName := ""
+		if meta, hasMeta := getChannelAffinityMeta(c); hasMeta {
+			if selectedGroup == "" {
+				selectedGroup = meta.UsingGroup
+			}
+			modelName = meta.ModelName
+		}
+		if modelName == "" {
+			modelName = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+		}
+		if selectedGroup != "" && modelName != "" {
+			if ch, err := model.CacheGetChannel(channelID); err == nil && ch != nil {
+				if maxPriority, ok := model.GetMaxEnabledPriority(selectedGroup, modelName); ok && ch.GetPriority() < maxPriority {
+					ttlSeconds = setting.FallbackTTLSeconds
+					RequestPolicy(c).AddEvent(PolicyEvent{
+						ChannelID: channelID,
+						Decision:  PolicyDecision{Action: "affinity", Reason: "affinity_fallback_ttl", Source: "session_rule"},
+					})
+					if c != nil {
+						if anyInfo, exists := c.Get(ginKeyChannelAffinityLogInfo); exists {
+							if infoMap, ok := anyInfo.(map[string]any); ok {
+								infoMap["fallback_ttl_seconds"] = ttlSeconds
+								c.Set(ginKeyChannelAffinityLogInfo, infoMap)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	cache := getChannelAffinityCache()
 	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {
 		common.SysError(common.LogText("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
 	}
+}
+
+func affinityFailureSuffix(c *gin.Context) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	if meta, ok := getChannelAffinityMeta(c); ok && meta.CacheKeySuffix != "" {
+		return meta.CacheKeySuffix, true
+	}
+	cacheKey, _, ok := getChannelAffinityContext(c)
+	if !ok || cacheKey == "" {
+		return "", false
+	}
+	return strings.TrimPrefix(cacheKey, channelAffinityCacheNamespace+":"), true
+}
+
+func isAffinityCountableFailure(c *gin.Context, err *types.NewAPIError, stream *relaycommon.StreamStatus) bool {
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		return false
+	}
+	if stream != nil {
+		outcome := stream.OutcomeSnapshot()
+		if outcome.EndReason == relaycommon.StreamEndReasonClientGone || outcome.Response == relaycommon.ResponseOutcomeCancelled {
+			return false
+		}
+		if !stream.IsSuccessful() {
+			if outcome.Response == relaycommon.ResponseOutcomeIncomplete && outcome.IncompleteReason != "stream_eof" {
+				return false
+			}
+			return true
+		}
+	}
+	if err != nil {
+		outcome, _ := classifyChannelCircuitFailure(c, err, 0)
+		return outcome > 0
+	}
+	return false
+}
+
+// GetChannelAffinityCooldownExcluded returns active per-session cooled-down
+// channel IDs for the current request's matched affinity rule.
+func GetChannelAffinityCooldownExcluded(c *gin.Context) []int {
+	if c == nil {
+		return nil
+	}
+	setting := operation_setting.GetChannelAffinitySetting()
+	if setting == nil || !setting.Enabled || setting.FailureCooldownSeconds <= 0 {
+		return nil
+	}
+	mode := RequestPolicy(c).SessionMode
+	if mode == "off" || mode == "strict" {
+		return nil
+	}
+	suffix, ok := affinityFailureSuffix(c)
+	if !ok {
+		return nil
+	}
+	mu := lockChannelAffinityFailure(suffix)
+	defer mu.Unlock()
+
+	entries, found, err := getChannelAffinityCooldownCache().Get(suffix)
+	if err != nil || !found || len(entries) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	excluded := make([]int, 0, len(entries))
+	for chID, exp := range entries {
+		if chID > 0 && exp > now {
+			excluded = append(excluded, chID)
+		}
+	}
+	slices.Sort(excluded)
+	return excluded
+}
+
+// IsChannelInAffinityCooldown reports whether channelID is currently cooled down
+// for the request's matched session affinity key.
+func IsChannelInAffinityCooldown(c *gin.Context, channelID int) bool {
+	if channelID <= 0 {
+		return false
+	}
+	return slices.Contains(GetChannelAffinityCooldownExcluded(c), channelID)
+}
+
+// RecordChannelAffinityFailure tracks consecutive upstream failures for the
+// session's current channel and unbinds + cools it down once the configured
+// threshold is reached.
+func RecordChannelAffinityFailure(c *gin.Context, channelID int, apiErr *types.NewAPIError, stream *relaycommon.StreamStatus) {
+	if c == nil || channelID <= 0 {
+		return
+	}
+	setting := operation_setting.GetChannelAffinitySetting()
+	if setting == nil || !setting.Enabled || setting.FailureUnbindThreshold <= 0 {
+		return
+	}
+	mode := RequestPolicy(c).SessionMode
+	if mode == "off" || mode == "strict" {
+		return
+	}
+	if !isAffinityCountableFailure(c, apiErr, stream) {
+		return
+	}
+	suffix, ok := affinityFailureSuffix(c)
+	if !ok {
+		return
+	}
+
+	mu := lockChannelAffinityFailure(suffix)
+	defer mu.Unlock()
+
+	failKey := fmt.Sprintf("%s:ch:%d", suffix, channelID)
+	failCache := getChannelAffinityFailureCountCache()
+	count, _, _ := failCache.Get(failKey)
+	count++
+
+	RequestPolicy(c).AddEvent(PolicyEvent{
+		ChannelID: channelID,
+		Decision:  PolicyDecision{Action: "affinity_failure", Reason: "affinity_failure_recorded", Source: "session_rule"},
+	})
+
+	if count < setting.FailureUnbindThreshold {
+		failTTL := max(15*time.Minute, time.Duration(setting.FailureCooldownSeconds*2)*time.Second)
+		if err := failCache.SetWithTTL(failKey, count, failTTL); err != nil {
+			common.SysError(common.LogText("channel affinity failure count set failed: key=%s, err=%v", failKey, err))
+		}
+		return
+	}
+
+	_, _ = failCache.DeleteMany([]string{failKey})
+	if boundID, found, err := getChannelAffinityCache().Get(suffix); err == nil && found && boundID == channelID {
+		ClearCurrentChannelAffinityCache(c)
+	}
+	if setting.FailureCooldownSeconds > 0 {
+		now := time.Now().Unix()
+		expireAt := now + int64(setting.FailureCooldownSeconds)
+		cooldownCache := getChannelAffinityCooldownCache()
+		entries, found, _ := cooldownCache.Get(suffix)
+		next := make(map[int]int64, len(entries)+1)
+		maxExp := expireAt
+		if found {
+			for id, exp := range entries {
+				if exp > now {
+					next[id] = exp
+					if exp > maxExp {
+						maxExp = exp
+					}
+				}
+			}
+		}
+		next[channelID] = expireAt
+		ttl := time.Duration(max(maxExp-now, int64(setting.FailureCooldownSeconds))) * time.Second
+		if err := cooldownCache.SetWithTTL(suffix, next, ttl); err != nil {
+			common.SysError(common.LogText("channel affinity cooldown set failed: key=%s, err=%v", suffix, err))
+		}
+	}
+
+	RequestPolicy(c).AddEvent(PolicyEvent{
+		ChannelID: channelID,
+		Decision:  PolicyDecision{Action: "unbind", Reason: "affinity_unbound_on_failure", Source: "session_rule"},
+	})
+	if anyInfo, exists := c.Get(ginKeyChannelAffinityLogInfo); exists {
+		if infoMap, ok := anyInfo.(map[string]any); ok {
+			infoMap["unbound_on_failure"] = true
+			c.Set(ginKeyChannelAffinityLogInfo, infoMap)
+		}
+	}
+}
+
+// ClearChannelAffinityFailure resets failure counters and clears cooldown for
+// channelID on the current session after a successful request.
+func ClearChannelAffinityFailure(c *gin.Context, channelID int) {
+	if c == nil || channelID <= 0 {
+		return
+	}
+	suffix, ok := affinityFailureSuffix(c)
+	if !ok {
+		return
+	}
+	mu := lockChannelAffinityFailure(suffix)
+	defer mu.Unlock()
+
+	failKey := fmt.Sprintf("%s:ch:%d", suffix, channelID)
+	_, _ = getChannelAffinityFailureCountCache().DeleteMany([]string{failKey})
+
+	cooldownCache := getChannelAffinityCooldownCache()
+	entries, found, err := cooldownCache.Get(suffix)
+	if err != nil || !found || len(entries) == 0 {
+		return
+	}
+	if _, exists := entries[channelID]; !exists {
+		return
+	}
+	now := time.Now().Unix()
+	next := make(map[int]int64, len(entries))
+	var maxExp int64
+	for id, exp := range entries {
+		if id == channelID || exp <= now {
+			continue
+		}
+		next[id] = exp
+		if exp > maxExp {
+			maxExp = exp
+		}
+	}
+	if len(next) == 0 {
+		_, _ = cooldownCache.DeleteMany([]string{suffix})
+		return
+	}
+	ttl := time.Duration(max(maxExp-now, 1)) * time.Second
+	_ = cooldownCache.SetWithTTL(suffix, next, ttl)
 }
 
 type ChannelAffinityUsageCacheStats struct {

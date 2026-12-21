@@ -118,28 +118,112 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	constraints := GetChannelConstraints(param.Ctx)
 	original := constraints.Filters
 	defer func() { constraints.Filters = original }()
-	excluded := []int{}
-	for range 1000 {
-		constraints.Filters = slices.Clone(original)
-		if len(excluded) > 0 {
-			constraints.Filters = append(constraints.Filters, dto.ChannelFilter{Kind: dto.FilterDynamicProtection, ExcludedChannelIDs: excluded})
+
+	// Snapshot mutable auto-group and retry cursor state so rejected candidates
+	// (circuit-open skips) or fallback passes (session cooldown / soft-exclusion
+	// fallback) never advance past healthy channels in the current group.
+	isAutoGroup := param.TokenGroup == "auto"
+	var (
+		autoGroupVal, autoGroupIndexVal, autoGroupRetryIndexVal, affinityOffsetVal          any
+		autoGroupExists, autoGroupIndexExists, autoGroupRetryIndexExists, affinityOffExists bool
+		origHasRetry                                                                        bool
+		origRetry                                                                           int
+		origResetNextTry                                                                    bool
+	)
+	if isAutoGroup {
+		autoGroupVal, autoGroupExists = common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroup)
+		autoGroupIndexVal, autoGroupIndexExists = common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex)
+		autoGroupRetryIndexVal, autoGroupRetryIndexExists = common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex)
+		if param.Ctx != nil {
+			affinityOffsetVal, affinityOffExists = param.Ctx.Get(ginKeyChannelAffinityRetryOffset)
 		}
-		channel, group, err := selectRandomChannelCandidate(param)
-		if err != nil || channel == nil {
-			if err == nil && len(excluded) > 0 {
-				err = ErrDynamicChannelsUnavailable
-			}
-			return channel, group, err
-		}
-		if PrepareChannelCircuit(param.Ctx, channel, param.ModelName) {
-			return channel, group, nil
-		}
-		if constraints.SuppressesRetry() {
-			return nil, group, ErrDynamicChannelsUnavailable
-		}
-		excluded = append(excluded, channel.Id)
+		origHasRetry = param.Retry != nil
+		origRetry = param.GetRetry()
+		origResetNextTry = param.resetNextTry
 	}
-	return nil, param.TokenGroup, nil
+	restoreSelectionState := func() {
+		if !isAutoGroup {
+			return
+		}
+		if param.Ctx != nil {
+			restoreKey := func(key string, val any, exists bool) {
+				if exists {
+					param.Ctx.Set(key, val)
+				} else if param.Ctx.Keys != nil {
+					delete(param.Ctx.Keys, key)
+				}
+			}
+			restoreKey(string(constant.ContextKeyAutoGroup), autoGroupVal, autoGroupExists)
+			restoreKey(string(constant.ContextKeyAutoGroupIndex), autoGroupIndexVal, autoGroupIndexExists)
+			restoreKey(string(constant.ContextKeyAutoGroupRetryIndex), autoGroupRetryIndexVal, autoGroupRetryIndexExists)
+			restoreKey(ginKeyChannelAffinityRetryOffset, affinityOffsetVal, affinityOffExists)
+		}
+		if origHasRetry {
+			param.SetRetry(origRetry)
+		} else {
+			param.Retry = nil
+		}
+		param.resetNextTry = origResetNextTry
+	}
+
+	needRestore := false
+	selectWithFilters := func(baseFilters []dto.ChannelFilter, baseExcluded []int) (*model.Channel, string, error) {
+		excluded := slices.Clone(baseExcluded)
+		circuitBlocked := false
+		for range 1000 {
+			if needRestore {
+				restoreSelectionState()
+			}
+			needRestore = isAutoGroup
+			constraints.Filters = slices.Clone(baseFilters)
+			if len(excluded) > 0 {
+				constraints.Filters = append(constraints.Filters, dto.ChannelFilter{Kind: dto.FilterDynamicProtection, ExcludedChannelIDs: excluded})
+			}
+			channel, group, err := selectRandomChannelCandidate(param)
+			if err != nil || channel == nil {
+				if err == nil && circuitBlocked {
+					err = ErrDynamicChannelsUnavailable
+				}
+				return channel, group, err
+			}
+			if PrepareChannelCircuit(param.Ctx, channel, param.ModelName) {
+				return channel, group, nil
+			}
+			if constraints.SuppressesRetry() {
+				return nil, group, ErrDynamicChannelsUnavailable
+			}
+			circuitBlocked = true
+			excluded = append(excluded, channel.Id)
+		}
+		return nil, param.TokenGroup, nil
+	}
+
+	if !constraints.SuppressesRetry() {
+		if cooldownExcluded := GetChannelAffinityCooldownExcluded(param.Ctx); len(cooldownExcluded) > 0 {
+			channel, group, err := selectWithFilters(original, cooldownExcluded)
+			if err == nil && channel != nil {
+				return channel, group, nil
+			}
+			// Every eligible channel is in session cooldown or blocked; fall back
+			// without the session-only cooldown filter so we never fail with a
+			// spurious 503 when an otherwise usable channel exists.
+		}
+	}
+	channel, group, err := selectWithFilters(original, nil)
+	if err == nil && channel == nil && !constraints.SuppressesRetry() &&
+		slices.ContainsFunc(original, func(f dto.ChannelFilter) bool { return f.Kind == dto.FilterDynamicProtection }) {
+		// All eligible channels were soft-excluded after an earlier attempt in
+		// this request (e.g. single-channel group). Retry without the soft
+		// exclusion while still enforcing PrepareChannelCircuit on every candidate.
+		hardFilters := make([]dto.ChannelFilter, 0, len(original))
+		for _, f := range original {
+			if f.Kind != dto.FilterDynamicProtection {
+				hardFilters = append(hardFilters, f)
+			}
+		}
+		return selectWithFilters(hardFilters, nil)
+	}
+	return channel, group, err
 }
 
 func selectRandomChannelCandidate(param *RetryParam) (*model.Channel, string, error) {
@@ -400,29 +484,36 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	if retry.GetRetry() == 0 {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
-			preferred, err := model.CacheGetChannel(preferredChannelID)
-			affinitySatisfied := false
-			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
-				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
-			}
-			if affinitySatisfied {
-				if usingGroup == "auto" {
-					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
-						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) && PrepareChannelCircuit(c, preferred, modelName) {
-							selectGroup = g
-							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
-							channel = preferred
-							affinityUsable = true
-							MarkChannelAffinityUsed(c, g, preferred.Id)
-							break
+			if RequestPolicy(c).SessionMode != "strict" && IsChannelInAffinityCooldown(c, preferredChannelID) {
+				RequestPolicy(c).AddEvent(PolicyEvent{
+					ChannelID: preferredChannelID,
+					Decision:  PolicyDecision{Action: "skip", Reason: "affinity_skipped_cooldown", Source: "session_rule"},
+				})
+			} else {
+				preferred, err := model.CacheGetChannel(preferredChannelID)
+				affinitySatisfied := false
+				if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
+					affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
+				}
+				if affinitySatisfied {
+					if usingGroup == "auto" {
+						userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						for _, g := range GetRequestAutoGroups(c, userGroup) {
+							if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) && PrepareChannelCircuit(c, preferred, modelName) {
+								selectGroup = g
+								common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+								channel = preferred
+								affinityUsable = true
+								MarkChannelAffinityUsed(c, g, preferred.Id)
+								break
+							}
 						}
+					} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) && PrepareChannelCircuit(c, preferred, modelName) {
+						channel = preferred
+						selectGroup = usingGroup
+						affinityUsable = true
+						MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
 					}
-				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) && PrepareChannelCircuit(c, preferred, modelName) {
-					channel = preferred
-					selectGroup = usingGroup
-					affinityUsable = true
-					MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
 				}
 			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {

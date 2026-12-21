@@ -32,6 +32,9 @@ const options = {
   'channel_affinity_setting.keep_on_channel_disabled': 'false',
   'channel_affinity_setting.max_entries': '100000',
   'channel_affinity_setting.default_ttl_seconds': '3600',
+  'channel_affinity_setting.failure_unbind_threshold': '2',
+  'channel_affinity_setting.failure_cooldown_seconds': '300',
+  'channel_affinity_setting.fallback_ttl_seconds': '600',
   'channel_affinity_setting.rules': JSON.stringify([
     {
       name: 'Session rule',
@@ -161,6 +164,21 @@ it('opens global affinity settings and the complete rules table without switchin
       name: 'Default session lifetime (seconds)',
     })
   ).toBeVisible()
+  expect(
+    screen.getByRole('spinbutton', {
+      name: 'Failure unbind threshold',
+    })
+  ).toHaveValue(2)
+  expect(
+    screen.getByRole('spinbutton', {
+      name: 'Failure cooldown (seconds)',
+    })
+  ).toHaveValue(300)
+  expect(
+    screen.getByRole('spinbutton', {
+      name: 'Fallback session lifetime (seconds)',
+    })
+  ).toHaveValue(600)
   expect(
     screen.getByRole('switch', {
       name: 'Update the session binding after a successful switch',
@@ -1032,3 +1050,34 @@ it.each([
     expect(api.patch).not.toHaveBeenCalled()
   }
 )
+
+it('saves updated failure unbind threshold, cooldown, and fallback TTL in the policy delta', async () => {
+  show()
+  await screen.findByRole('table')
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Affinity cache settings' })
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Failure unbind threshold' }),
+    { target: { value: '3' } }
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', { name: 'Failure cooldown (seconds)' }),
+    { target: { value: '180' } }
+  )
+  fireEvent.change(
+    screen.getByRole('spinbutton', {
+      name: 'Fallback session lifetime (seconds)',
+    }),
+    { target: { value: '900' } }
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+  expect(vi.mocked(api.patch).mock.calls[0][1]).toEqual({
+    options: {
+      'channel_affinity_setting.failure_unbind_threshold': '3',
+      'channel_affinity_setting.failure_cooldown_seconds': '180',
+      'channel_affinity_setting.fallback_ttl_seconds': '900',
+    },
+  })
+})

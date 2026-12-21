@@ -21,8 +21,21 @@ type ResponsesUsageAccumulator struct {
 	outputText     strings.Builder
 	imageCounter   relaycommon.ImageGenerationCallCounter
 	imageCommitted bool
+	hasOutputItem  bool
 	started        bool
 	finished       bool
+}
+
+// HasOutput reports whether any generated output, tool item, or usage was observed.
+func (a *ResponsesUsageAccumulator) HasOutput() bool {
+	if a == nil {
+		return false
+	}
+	return a.hasOutputItem ||
+		strings.TrimSpace(a.outputText.String()) != "" ||
+		a.usage.CompletionTokens > 0 ||
+		a.usage.PromptTokens > 0 ||
+		a.usage.TotalTokens > 0
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
@@ -71,6 +84,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		// output tokens, so all of them feed the missing-usage estimate.
 		a.outputText.WriteString(event.Delta)
 	case dto.ResponsesOutputTypeItemDone:
+		a.hasOutputItem = true
 		if event.Item == nil {
 			return
 		}

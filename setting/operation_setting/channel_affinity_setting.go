@@ -33,12 +33,15 @@ type ChannelAffinityRule struct {
 type ChannelAffinitySetting struct {
 	Enabled bool `json:"enabled"`
 	// Default for rules with SessionMode "inherit". Empty defaults to "prefer".
-	SessionMode           string                `json:"session_mode"`
-	SwitchOnSuccess       bool                  `json:"switch_on_success"`
-	KeepOnChannelDisabled bool                  `json:"keep_on_channel_disabled"`
-	MaxEntries            int                   `json:"max_entries"`
-	DefaultTTLSeconds     int                   `json:"default_ttl_seconds"`
-	Rules                 []ChannelAffinityRule `json:"rules"`
+	SessionMode            string                `json:"session_mode"`
+	SwitchOnSuccess        bool                  `json:"switch_on_success"`
+	KeepOnChannelDisabled  bool                  `json:"keep_on_channel_disabled"`
+	MaxEntries             int                   `json:"max_entries"`
+	DefaultTTLSeconds      int                   `json:"default_ttl_seconds"`
+	FailureUnbindThreshold int                   `json:"failure_unbind_threshold"`
+	FailureCooldownSeconds int                   `json:"failure_cooldown_seconds"`
+	FallbackTTLSeconds     int                   `json:"fallback_ttl_seconds"`
+	Rules                  []ChannelAffinityRule `json:"rules"`
 }
 
 // Keep Codex CLI passthrough aligned with upstream. Codex uses lower-case
@@ -115,11 +118,14 @@ func buildCodexPassHeaderTemplate() map[string]any {
 }
 
 var channelAffinitySetting = ChannelAffinitySetting{
-	Enabled:               true,
-	SwitchOnSuccess:       true,
-	KeepOnChannelDisabled: false,
-	MaxEntries:            100_000,
-	DefaultTTLSeconds:     3600,
+	Enabled:                true,
+	SwitchOnSuccess:        true,
+	KeepOnChannelDisabled:  false,
+	MaxEntries:             100_000,
+	DefaultTTLSeconds:      3600,
+	FailureUnbindThreshold: 2,
+	FailureCooldownSeconds: 300,
+	FallbackTTLSeconds:     600,
 	Rules: []ChannelAffinityRule{
 		{
 			Name:       "codex cli trace",

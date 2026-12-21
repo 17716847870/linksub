@@ -46,6 +46,14 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Status matches the retry rules')
     case 'session_rule_matched':
       return t('Session rule matched')
+    case 'affinity_failure_recorded':
+      return t('Session failure recorded')
+    case 'affinity_unbound_on_failure':
+      return t('Session binding cleared after repeated failures')
+    case 'affinity_skipped_cooldown':
+      return t('Session skipped channel during cooldown')
+    case 'affinity_fallback_ttl':
+      return t('Fallback channel uses shorter session lifetime')
     case 'channel_selected':
       return t('Channel selected')
     case 'request_completed':

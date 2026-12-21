@@ -1,9 +1,19 @@
 package openai
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,4 +45,221 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	filtered := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
 	observeStreamChoices(filtered, `{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`, map[string]struct{}{}, &names)
 	assert.True(t, filtered.PerformanceBusinessRejection)
+}
+
+func TestOaiStreamHandlerErrorsAndPreOutputBuffering(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	tests := []struct {
+		name           string
+		sse            string
+		wantErr        bool
+		wantErrCode    types.ErrorCode
+		wantWritten    bool
+		wantSuccessful bool
+		wantFailed     bool
+		wantContain    []string
+	}{
+		{
+			name: "in-stream error after role chunk stays unwritten for retry or refund",
+			sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"data: {\"error\":{\"message\":\"Upstream request failed\",\"type\":\"server_error\"}}\n\n",
+			wantErr:        true,
+			wantWritten:    false,
+			wantSuccessful: false,
+			wantFailed:     true,
+		},
+		{
+			name: "premature bare eof with only role and whitespace returns empty error",
+			sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \"}}]}\n\n",
+			wantErr:        true,
+			wantErrCode:    types.ErrorCodeEmptyResponse,
+			wantWritten:    false,
+			wantSuccessful: false,
+			wantFailed:     true,
+		},
+		{
+			name: "in-stream error after real content settles delivered output and marks failed",
+			sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}]}\n\n" +
+				"data: {\"error\":{\"message\":\"upstream crashed\",\"type\":\"server_error\"}}\n\n",
+			wantErr:        false,
+			wantWritten:    true,
+			wantSuccessful: false,
+			wantFailed:     true,
+			wantContain:    []string{`"role":"assistant"`, `"content":"Hello"`, "upstream crashed"},
+		},
+		{
+			name: "premature bare eof after real content marks incomplete and preserves text",
+			sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+			wantErr:        false,
+			wantWritten:    true,
+			wantSuccessful: false,
+			wantFailed:     false,
+			wantContain:    []string{`"role":"assistant"`, `"content":"Hello"`},
+		},
+		{
+			name: "normal stream flushes buffered role chunk together with content",
+			sse: "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantErr:        false,
+			wantWritten:    true,
+			wantSuccessful: true,
+			wantFailed:     false,
+			wantContain:    []string{`"role":"assistant"`, `"content":"Hi"`, "[DONE]"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "gpt-6.3-astra",
+				RelayMode:       relayconstant.RelayModeChatCompletions,
+				RelayFormat:     types.RelayFormatOpenAI,
+				IsStream:        true,
+				DisablePing:     true,
+				StartTime:       time.Now(),
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+			}
+			info.SetEstimatePromptTokens(100)
+
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(tc.sse)),
+			}
+
+			usage, apiErr := OaiStreamHandler(c, info, resp)
+			if tc.wantErr {
+				require.NotNil(t, apiErr)
+				assert.Nil(t, usage)
+				if tc.wantErrCode != "" {
+					assert.Equal(t, tc.wantErrCode, apiErr.GetErrorCode())
+				}
+			} else {
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+			}
+			assert.Equal(t, tc.wantWritten, c.Writer.Written())
+			assert.Equal(t, tc.wantSuccessful, info.StreamStatus.IsSuccessful())
+			assert.Equal(t, tc.wantFailed, info.StreamStatus.ResponseFailed())
+			for _, want := range tc.wantContain {
+				assert.Contains(t, rec.Body.String(), want)
+			}
+		})
+	}
+}
+
+func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout, oldRetries := constant.StreamingTimeout, common.RetryTimes
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+		common.RetryTimes = oldRetries
+	})
+
+	createdThenFailed := "event: response.created\n" +
+		`data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}` + "\n\n" +
+		"event: response.failed\n" +
+		`data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"upstream failed"}}}` + "\n\n"
+
+	t.Run("retryable pre-output response.failed stays unwritten for transparent switch", func(t *testing.T) {
+		common.RetryTimes = 2
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeResponses,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			RetryIndex:      0,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(createdThenFailed)),
+		}
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.False(t, c.Writer.Written())
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("expired retry budget flushes failed event and charges zero prompt tokens", func(t *testing.T) {
+		common.RetryTimes = 2
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeResponses,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now().Add(-35 * time.Second),
+			RetryIndex:      0,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(createdThenFailed)),
+		}
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Zero(t, usage.TotalTokens)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, rec.Body.String(), "upstream failed")
+	})
+
+	t.Run("bare empty eof after response.created marks failed and returns empty error", func(t *testing.T) {
+		common.RetryTimes = 2
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeResponses,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			RetryIndex:      0,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+		body := "event: response.created\n" +
+			`data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}` + "\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+		assert.False(t, c.Writer.Written())
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
 }

@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,6 +68,15 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	return usage, nil
 }
 
+func isResponsesPreOutputEvent(eventType string) bool {
+	switch eventType {
+	case "response.created", "response.in_progress", "response.queued":
+		return true
+	default:
+		return false
+	}
+}
+
 func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, common.LogText("invalid response or response body"))
@@ -76,6 +86,24 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	bufferPreOutput := service.CanRetryPreOutputStream(c, info.StartTime, info.RetryIndex)
+	type pendingResponsesEvent struct {
+		event dto.ResponsesStreamResponse
+		data  string
+	}
+	var pending []pendingResponsesEvent
+	hasDeliveredOutput := false
+	var retryableErr *types.NewAPIError
+
+	flushPending := func() error {
+		for _, item := range pending {
+			if err := helper.ResponseChunkData(c, item.event, item.data); err != nil {
+				return err
+			}
+		}
+		pending = nil
+		return nil
+	}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -91,6 +119,41 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 		data = helper.MaskUpstreamErrorPayloadString(c, data)
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+
+		if bufferPreOutput && !hasDeliveredOutput {
+			if info.StreamStatus.ResponseFailed() {
+				if service.CanRetryPreOutputStream(c, info.StartTime, info.RetryIndex) {
+					upstreamErr := extractOpenAIStreamError(data)
+					if upstreamErr == nil {
+						upstreamErr = types.NewOpenAIError(errors.New("upstream responses stream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+					}
+					retryableErr = upstreamErr
+					pending = nil
+					sr.Stop(upstreamErr)
+					return
+				}
+				hasDeliveredOutput = true
+				if err := flushPending(); err != nil {
+					sr.Stop(err)
+					return
+				}
+				if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+					sr.Stop(err)
+					return
+				}
+				return
+			}
+			if isResponsesPreOutputEvent(streamResponse.Type) && len(pending) < maxPreOutputBufferedFrames {
+				pending = append(pending, pendingResponsesEvent{event: streamResponse, data: data})
+				return
+			}
+			hasDeliveredOutput = true
+			if err := flushPending(); err != nil {
+				sr.Stop(err)
+				return
+			}
+		}
+
 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
@@ -103,6 +166,25 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
+	if retryableErr != nil {
+		return nil, retryableErr
+	}
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF &&
+		info.StreamStatus.ResponseOutcome() == "" &&
+		!accumulator.HasOutput() {
+		info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+		if !hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
+			return nil, types.NewOpenAIError(errors.New("upstream closed responses stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		}
+	}
+	if (info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr) &&
+		!hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
+		errMsg := "upstream responses stream interrupted"
+		if info.StreamStatus.EndError != nil {
+			errMsg = info.StreamStatus.EndError.Error()
+		}
+		return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+	}
 	return accumulator.Finish(), nil
 }
 

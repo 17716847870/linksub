@@ -109,7 +109,7 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	for key, value := range raw {
 		if field, ok := strings.CutPrefix(key, "channel_affinity_setting."); ok {
 			switch field {
-			case "enabled", "session_mode", "switch_on_success", "keep_on_channel_disabled", "max_entries", "default_ttl_seconds", "rules":
+			case "enabled", "session_mode", "switch_on_success", "keep_on_channel_disabled", "max_entries", "default_ttl_seconds", "failure_unbind_threshold", "failure_cooldown_seconds", "fallback_ttl_seconds", "rules":
 			default:
 				return nil, fmt.Errorf("unknown affinity option: %s", key)
 			}
@@ -132,6 +132,15 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	}
 	if err := common.Unmarshal(encoded, &snapshot.Affinity); err != nil {
 		return nil, err
+	}
+	if snapshot.Affinity.FailureUnbindThreshold < 0 || snapshot.Affinity.FailureUnbindThreshold > 100 {
+		return nil, fmt.Errorf("Failure unbind threshold must be between 0 and 100")
+	}
+	if snapshot.Affinity.FailureCooldownSeconds < 0 || snapshot.Affinity.FailureCooldownSeconds > 86400 {
+		return nil, fmt.Errorf("Failure cooldown must be between 0 and 86400 seconds")
+	}
+	if snapshot.Affinity.FallbackTTLSeconds < 0 || snapshot.Affinity.FallbackTTLSeconds > 604800 {
+		return nil, fmt.Errorf("Fallback session lifetime must be between 0 and 604800 seconds")
 	}
 	snapshot.RetryTimes, err = strconv.Atoi(raw["RetryTimes"])
 	if err != nil || snapshot.RetryTimes < 0 || snapshot.RetryTimes == math.MaxInt {

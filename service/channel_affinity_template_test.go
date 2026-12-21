@@ -16,8 +16,11 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func buildChannelAffinityTemplateContextForTest(meta channelAffinityMeta) *gin.Context {
@@ -463,5 +466,220 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestChannelAffinityFailureUnbindAndCooldown(t *testing.T) {
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous := *setting
+	oldRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		*setting = previous
+		common.RedisEnabled = oldRedis
+		ClearChannelAffinityCacheAll()
+	})
+	ClearChannelAffinityCacheAll()
+
+	rule := operation_setting.ChannelAffinityRule{
+		Name:            "ds-harness",
+		ModelRegex:      []string{"^gpt-6\\.3-astra$"},
+		KeySources:      []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session-ID"}},
+		SessionMode:     "prefer",
+		IncludeRuleName: true,
+	}
+	*setting = operation_setting.ChannelAffinitySetting{
+		Enabled:                true,
+		DefaultTTLSeconds:      3600,
+		MaxEntries:             1000,
+		FailureUnbindThreshold: 2,
+		FailureCooldownSeconds: 300,
+		FallbackTTLSeconds:     600,
+		Rules:                  []operation_setting.ChannelAffinityRule{rule},
+	}
+
+	newReqCtx := func(sessionID string) *gin.Context {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx.Request.Header.Set("X-Session-ID", sessionID)
+		return ctx
+	}
+
+	seed := newReqCtx("sess-unbind")
+	_, _ = GetPreferredChannelByAffinity(seed, "gpt-6.3-astra", "default")
+	RecordChannelAffinity(seed, 159)
+
+	// Non-upstream rejections (Chinese moderation 403, client_gone) do not count.
+	nonUpstream := newReqCtx("sess-unbind")
+	chID, found := GetPreferredChannelByAffinity(nonUpstream, "gpt-6.3-astra", "default")
+	require.True(t, found)
+	assert.Equal(t, 159, chID)
+	RecordChannelAffinityFailure(nonUpstream, 159, types.NewOpenAIError(errors.New("内容审计命中风险规则"), "upstream", http.StatusForbidden), nil)
+	clientGone := relaycommon.NewStreamStatus()
+	clientGone.SetEndReason(relaycommon.StreamEndReasonClientGone, errors.New("canceled"))
+	RecordChannelAffinityFailure(nonUpstream, 159, nil, clientGone)
+	assert.False(t, IsChannelInAffinityCooldown(nonUpstream, 159))
+
+	// First upstream failure preserves binding (protects cache on single blip).
+	firstFail := newReqCtx("sess-unbind")
+	chID, found = GetPreferredChannelByAffinity(firstFail, "gpt-6.3-astra", "default")
+	require.True(t, found)
+	assert.Equal(t, 159, chID)
+	failedStream := relaycommon.NewStreamStatus()
+	failedStream.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	failedStream.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+	RecordChannelAffinityFailure(firstFail, 159, nil, failedStream)
+	chID, found = GetPreferredChannelByAffinity(newReqCtx("sess-unbind"), "gpt-6.3-astra", "default")
+	require.True(t, found, "first failure keeps affinity binding to preserve cache")
+	assert.Equal(t, 159, chID)
+	assert.False(t, IsChannelInAffinityCooldown(firstFail, 159))
+
+	// A success resets the consecutive failure counter.
+	recoverCtx := newReqCtx("sess-unbind")
+	_, _ = GetPreferredChannelByAffinity(recoverCtx, "gpt-6.3-astra", "default")
+	RecordChannelAffinity(recoverCtx, 159)
+
+	// After reset, one failure still keeps binding; second consecutive failure unbinds + cools down.
+	fail1 := newReqCtx("sess-unbind")
+	_, _ = GetPreferredChannelByAffinity(fail1, "gpt-6.3-astra", "default")
+	RecordChannelAffinityFailure(fail1, 159, types.NewOpenAIError(errors.New("bad gateway"), "upstream", http.StatusBadGateway), nil)
+	_, found = GetPreferredChannelByAffinity(newReqCtx("sess-unbind"), "gpt-6.3-astra", "default")
+	require.True(t, found)
+
+	fail2 := newReqCtx("sess-unbind")
+	_, _ = GetPreferredChannelByAffinity(fail2, "gpt-6.3-astra", "default")
+	RecordChannelAffinityFailure(fail2, 159, nil, failedStream)
+	_, found = GetPreferredChannelByAffinity(newReqCtx("sess-unbind"), "gpt-6.3-astra", "default")
+	assert.False(t, found, "second consecutive failure clears affinity binding")
+	assert.True(t, IsChannelInAffinityCooldown(fail2, 159))
+	assert.Equal(t, []int{159}, GetChannelAffinityCooldownExcluded(fail2))
+
+	// Strict session mode never unbinds or cools down.
+	strictRule := rule
+	strictRule.Name = "strict-rule"
+	strictRule.SessionMode = "strict"
+	setting.Rules = []operation_setting.ChannelAffinityRule{strictRule}
+	strictSeed := newReqCtx("sess-strict")
+	_, _ = GetPreferredChannelByAffinity(strictSeed, "gpt-6.3-astra", "default")
+	RecordChannelAffinity(strictSeed, 159)
+	for range 3 {
+		strictFail := newReqCtx("sess-strict")
+		_, _ = GetPreferredChannelByAffinity(strictFail, "gpt-6.3-astra", "default")
+		RecordChannelAffinityFailure(strictFail, 159, nil, failedStream)
+	}
+	chID, found = GetPreferredChannelByAffinity(newReqCtx("sess-strict"), "gpt-6.3-astra", "default")
+	require.True(t, found)
+	assert.Equal(t, 159, chID)
+	assert.False(t, IsChannelInAffinityCooldown(newReqCtx("sess-strict"), 159))
+}
+
+func TestChannelAffinityCooldownSelectionAndFallbackTTL(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "affinity_test_"}})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+
+	oldDB, oldCache, oldRedis := model.DB, common.MemoryCacheEnabled, common.RedisEnabled
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous := *setting
+	model.DB = db
+	common.RedisEnabled = false
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	t.Cleanup(func() {
+		ClearChannelAffinityCacheAll()
+		*setting = previous
+		model.DB = oldDB
+		common.MemoryCacheEnabled = oldCache
+		common.RedisEnabled = oldRedis
+		require.NoError(t, sqlDB.Close())
+	})
+
+	highPrio, lowPrio := int64(10), int64(0)
+	primary := &model.Channel{Id: 182, Name: "primary", Type: 1, Key: "k1", Status: common.ChannelStatusEnabled, Priority: &highPrio, Models: "gpt-6.3-astra", Group: "default"}
+	backup := &model.Channel{Id: 159, Name: "backup", Type: 1, Key: "k2", Status: common.ChannelStatusEnabled, Priority: &lowPrio, Models: "gpt-6.3-astra", Group: "default"}
+	require.NoError(t, primary.Insert())
+	require.NoError(t, backup.Insert())
+
+	rule := operation_setting.ChannelAffinityRule{
+		Name:            "ds-harness",
+		ModelRegex:      []string{"^gpt-6\\.3-astra$"},
+		KeySources:      []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session-ID"}},
+		SessionMode:     "prefer",
+		IncludeRuleName: true,
+	}
+	*setting = operation_setting.ChannelAffinitySetting{
+		Enabled:                true,
+		DefaultTTLSeconds:      3600,
+		MaxEntries:             1000,
+		FailureUnbindThreshold: 2,
+		FailureCooldownSeconds: 300,
+		FallbackTTLSeconds:     600,
+		Rules:                  []operation_setting.ChannelAffinityRule{rule},
+	}
+
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%t", cached), func(t *testing.T) {
+			ClearChannelAffinityCacheAll()
+			common.MemoryCacheEnabled = cached
+			if cached {
+				model.InitChannelCache()
+			}
+
+			newReqCtx := func(sessionID string) *gin.Context {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				ctx.Request.Header.Set("X-Session-ID", sessionID)
+				return ctx
+			}
+
+			// Binding to lower-priority channel records fallback TTL event.
+			fallbackCtx := newReqCtx("sess-fallback")
+			_, _ = GetPreferredChannelByAffinity(fallbackCtx, "gpt-6.3-astra", "default")
+			RequestPolicy(fallbackCtx).SelectedGroup = "default"
+			RecordChannelAffinity(fallbackCtx, backup.Id)
+			events := RequestPolicy(fallbackCtx).Events()
+			hasFallbackEvent := false
+			for _, e := range events {
+				if e.Decision.Reason == "affinity_fallback_ttl" {
+					hasFallbackEvent = true
+					break
+				}
+			}
+			assert.True(t, hasFallbackEvent, "lower-priority binding uses fallback TTL")
+
+			// Binding to highest-priority channel keeps regular TTL (no fallback event).
+			primaryCtx := newReqCtx("sess-primary")
+			_, _ = GetPreferredChannelByAffinity(primaryCtx, "gpt-6.3-astra", "default")
+			RequestPolicy(primaryCtx).SelectedGroup = "default"
+			RecordChannelAffinity(primaryCtx, primary.Id)
+			for _, e := range RequestPolicy(primaryCtx).Events() {
+				assert.NotEqual(t, "affinity_fallback_ttl", e.Decision.Reason)
+			}
+
+			// After 2 consecutive failures on primary, session cooldown skips primary and selects backup.
+			failErr := types.NewOpenAIError(errors.New("bad gateway"), "upstream", http.StatusBadGateway)
+			for range 2 {
+				fc := newReqCtx("sess-primary")
+				_, _ = GetPreferredChannelByAffinity(fc, "gpt-6.3-astra", "default")
+				RecordChannelAffinityFailure(fc, primary.Id, failErr, nil)
+			}
+			selectCtx := newReqCtx("sess-primary")
+			selected, _, selErr := SelectChannelForRequest(selectCtx, "gpt-6.3-astra", &RetryParam{Ctx: selectCtx, TokenGroup: "default", ModelName: "gpt-6.3-astra", Retry: common.GetPointer(0)})
+			require.Nil(t, selErr)
+			require.NotNil(t, selected)
+			assert.Equal(t, backup.Id, selected.Id, "session cooldown skips cooled-down primary and selects backup")
+
+			// If backup also enters session cooldown, selection falls back gracefully instead of returning 503.
+			for range 2 {
+				fc := newReqCtx("sess-primary")
+				_, _ = GetPreferredChannelByAffinity(fc, "gpt-6.3-astra", "default")
+				RecordChannelAffinityFailure(fc, backup.Id, failErr, nil)
+			}
+			fallbackSelect := newReqCtx("sess-primary")
+			selected, _, selErr = SelectChannelForRequest(fallbackSelect, "gpt-6.3-astra", &RetryParam{Ctx: fallbackSelect, TokenGroup: "default", ModelName: "gpt-6.3-astra", Retry: common.GetPointer(0)})
+			require.Nil(t, selErr)
+			require.NotNil(t, selected, "all-cooled-down session gracefully falls back instead of failing with 503")
+		})
 	}
 }

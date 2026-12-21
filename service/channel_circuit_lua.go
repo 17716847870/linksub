@@ -21,7 +21,7 @@ if cmd.op=='acquire' then
    s.active=s.active or {};local active=0
    for token,lease in pairs(s.active) do if lease<=now then s.active[token]=nil else active=active+1 end end
    local capacity=1;if now-s.warm>=30000 then capacity=2 end
-   if active>=capacity then result.allowed=false;result.blocked=i-1 end
+   if active>=capacity then result.allowed=false;if result.blocked==-1 or i==1 or i==3 then result.blocked=i-1 end end
    local percent=10;if now-s.warm>=30000 then percent=50 end
    if cmd.samples[i]>=percent then result.allowed=false;if result.blocked==-1 or i==1 or i==3 then result.blocked=i-1 end end
   end
@@ -32,6 +32,8 @@ if cmd.op=='acquire' then
   if s.phase=='warmup' then s.active[cmd.token]=now+60000;result.probe=true end
  end
 else
+ local any_failure=false
+ if cmd.op=='complete' then for _,o in ipairs(cmd.outcomes) do if o>=2 then any_failure=true;break end end end
  for i,s in ipairs(states) do
   local owns=s.phase=='half_open' and s.probe==cmd.token
   if cmd.op=='renew' then
@@ -41,6 +43,7 @@ else
    if s.active then s.active[cmd.token]=nil end
    local outcome=0;if cmd.op=='complete' then outcome=cmd.outcomes[i] end
    if owns then s.probe='';s.lease=0 end
+   if owns and outcome==0 and any_failure then outcome=2 end
    if outcome==0 then
     if owns then s["until"]=now+1000 end
    elseif s.phase~='open' and not(s.phase=='half_open' and not owns) then
@@ -71,7 +74,7 @@ else
       for n=2,s.level do delay=math.min(delay*2,cmd.limits.max) end
       delay=math.min(cmd.limits.max,math.floor(delay*(80+cmd.jitter)/100))
       if outcome==4 then delay=math.max(delay,cmd.limits.max) end
-      if outcome==3 then delay=math.max(delay,cmd.retry_after) end
+      if outcome==3 then delay=math.min(cmd.limits.max,math.max(delay,cmd.retry_after)) end
       s.active={};s.phase='open';s["until"]=now+math.max(delay,1000);s.successes=0;s.streak=0;s.buckets={}
       if s.notified==0 or now-s.notified>=1800000 then
        s.notified=now;table.insert(result.events,{index=i-1,phase='open',["until"]=s["until"]})

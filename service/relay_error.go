@@ -13,6 +13,35 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const PreOutputStreamRetryBudget = 30 * time.Second
+
+// CanRetryPreOutputStream reports whether an upstream stream that has not yet
+// written any response bytes to the client can safely switch channels and retry.
+func CanRetryPreOutputStream(c *gin.Context, startedAt time.Time, retryIndex int) bool {
+	if c == nil || c.Request == nil || c.Request.Context().Err() != nil {
+		return false
+	}
+	if common.GetContextKeyBool(c, constant.ContextKeyIsChannelTest) {
+		return false
+	}
+	if c.Writer != nil && c.Writer.Written() {
+		return false
+	}
+	if common.RetryTimes-retryIndex <= 0 {
+		return false
+	}
+	if ShouldSkipRetryAfterChannelAffinityFailure(c) || GetChannelConstraints(c).SuppressesRetry() {
+		return false
+	}
+	if !startedAt.IsZero() && time.Since(startedAt) > PreOutputStreamRetryBudget {
+		return false
+	}
+	if model.CurrentRequestPolicy().DynamicChannelProtectionEnabled && c.GetBool("auto_ban") && RequestPolicy(c).Attempts >= 2 {
+		return false
+	}
+	return true
+}
+
 // DecideRelayRetry is the single retry decision for relay attempts. The reason
 // is recorded in the request policy decision events of the log details.
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {

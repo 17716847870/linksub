@@ -117,4 +117,14 @@ const (
 	MsgChannelUpstreamUpdateRemovedModels   = "channel.upstream_update_removed_models"
 	MsgChannelUpstreamUpdateFailedChannels  = "channel.upstream_update_failed_channels"
 	MsgChannelUpstreamUpdateMoreOmitted     = "channel.upstream_update_more_omitted"
+
+	MsgChannelCircuitOpenedSubject     = "channel.circuit.opened.subject"
+	MsgChannelCircuitOpenedContent     = "channel.circuit.opened.content"
+	MsgChannelCircuitRecoveringSubject = "channel.circuit.recovering.subject"
+	MsgChannelCircuitRecoveringContent = "channel.circuit.recovering.content"
+	MsgChannelCircuitScopeChannel      = "channel.circuit.scope.channel"
+	MsgChannelCircuitScopeKey          = "channel.circuit.scope.key"
+	MsgChannelCircuitScopeModel        = "channel.circuit.scope.model"
+	MsgChannelCircuitScopeKeyModel     = "channel.circuit.scope.key_model"
+	MsgChannelCircuitUnavailable       = "channel.circuit.unavailable"
 )

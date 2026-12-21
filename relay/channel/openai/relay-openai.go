@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -20,6 +22,8 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
+
+const maxPreOutputBufferedFrames = 4
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
 	if data == "" {
@@ -102,6 +106,105 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	return helper.ObjectData(c, lastStreamResponse)
 }
 
+func extractOpenAIStreamError(data string) *types.NewAPIError {
+	if data == "" || (!strings.Contains(data, `"error"`) && !strings.Contains(data, `"response.failed"`) && !strings.Contains(data, `"response.error"`)) {
+		return nil
+	}
+	var payload struct {
+		Type     string                       `json:"type"`
+		Code     string                       `json:"code"`
+		Message  string                       `json:"message"`
+		Error    *types.OpenAIError           `json:"error"`
+		Response *dto.OpenAIResponsesResponse `json:"response"`
+	}
+	if err := common.UnmarshalJsonStr(data, &payload); err != nil {
+		return nil
+	}
+	if payload.Error != nil && (payload.Error.Type != "" || payload.Error.Message != "" || payload.Error.Code != nil) {
+		oaiErr := *payload.Error
+		if oaiErr.Type == "" {
+			oaiErr.Type = "upstream_error"
+		}
+		if oaiErr.Message == "" {
+			oaiErr.Message = "upstream stream error"
+		}
+		return types.WithOpenAIError(oaiErr, http.StatusBadGateway)
+	}
+	if payload.Type == "error" || payload.Type == "response.failed" || payload.Type == "response.error" {
+		if payload.Response != nil {
+			if oaiErr := payload.Response.GetOpenAIError(); oaiErr != nil && (oaiErr.Type != "" || oaiErr.Message != "" || oaiErr.Code != nil) {
+				copied := *oaiErr
+				if copied.Type == "" {
+					copied.Type = "upstream_error"
+				}
+				if copied.Message == "" {
+					copied.Message = "upstream stream error"
+				}
+				return types.WithOpenAIError(copied, http.StatusBadGateway)
+			}
+		}
+		msg := strings.TrimSpace(payload.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("upstream stream error: %s", payload.Type)
+		}
+		return types.NewOpenAIError(errors.New(msg), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
+	return nil
+}
+
+func isSubstantiveOpenAIChunk(info *relaycommon.RelayInfo, data string) bool {
+	if data == "" {
+		return false
+	}
+	switch info.RelayMode {
+	case relayconstant.RelayModeCompletions:
+		var streamResp dto.CompletionsStreamResponse
+		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
+			return false
+		}
+		for _, choice := range streamResp.Choices {
+			if strings.TrimSpace(choice.Text) != "" || choice.FinishReason != "" {
+				return true
+			}
+		}
+		return false
+	default:
+		var streamResp dto.ChatCompletionsStreamResponse
+		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
+			return false
+		}
+		if service.ValidUsage(streamResp.Usage) {
+			return true
+		}
+		for _, choice := range streamResp.Choices {
+			if strings.TrimSpace(choice.Delta.GetContentString()) != "" ||
+				strings.TrimSpace(choice.Delta.GetReasoningContent()) != "" ||
+				len(choice.Delta.ToolCalls) > 0 ||
+				len(choice.Delta.Annotations) > 0 ||
+				(choice.FinishReason != nil && *choice.FinishReason != "") {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func writeMidStreamOpenAIError(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) {
+	if c == nil || info == nil || streamErr == nil {
+		return
+	}
+	upstreamURLs := common.UpstreamAddresses(c)
+	switch info.RelayFormat {
+	case types.RelayFormatClaude:
+		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: streamErr.ToClaudeError(upstreamURLs...)})
+	default:
+		_ = helper.ObjectData(c, gin.H{"error": streamErr.ToOpenAIError(upstreamURLs...)})
+		if info.RelayFormat == types.RelayFormatOpenAI {
+			helper.Done(c)
+		}
+	}
+}
+
 func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, common.LogText("invalid response or response body"))
@@ -122,35 +225,106 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
+	var preOutputBuffer []string
+	hasSubstantiveOutput := false
+	hasFlushedToClient := false
+	var streamErr *types.NewAPIError
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
-				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
+	flushFrame := func(frame string, sr *helper.StreamResult) {
+		if frame == "" {
+			return
+		}
+		hasFlushedToClient = true
+		if err := HandleStreamFormat(c, info, frame, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
+			if sr != nil {
 				sr.Error(err)
 			}
 		}
-		if len(data) > 0 {
-			if lastStreamData != "" {
-				secondLastStreamData = lastStreamData
-			}
+	}
 
-			lastStreamData = data
-			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
-				sr.Error(err)
+	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if len(data) == 0 {
+			return
+		}
+		if upstreamErr := extractOpenAIStreamError(data); upstreamErr != nil {
+			streamErr = upstreamErr
+			info.StreamStatus.MarkFailed(string(upstreamErr.GetErrorCode()), upstreamErr.ToOpenAIError().Type, upstreamErr.StatusCode)
+			sr.Stop(upstreamErr)
+			return
+		}
+
+		substantive := hasSubstantiveOutput || isSubstantiveOpenAIChunk(info, data)
+		if !hasSubstantiveOutput && substantive {
+			hasSubstantiveOutput = true
+			for _, buffered := range preOutputBuffer {
+				flushFrame(buffered, sr)
 			}
+			preOutputBuffer = nil
+			if lastStreamData != "" {
+				flushFrame(lastStreamData, sr)
+			}
+		} else if hasSubstantiveOutput {
+			if lastStreamData != "" {
+				flushFrame(lastStreamData, sr)
+			}
+		} else if lastStreamData != "" {
+			preOutputBuffer = append(preOutputBuffer, lastStreamData)
+			if len(preOutputBuffer) >= maxPreOutputBufferedFrames {
+				flushFrame(preOutputBuffer[0], sr)
+				preOutputBuffer = preOutputBuffer[1:]
+			}
+		}
+
+		if lastStreamData != "" {
+			secondLastStreamData = lastStreamData
+		}
+		lastStreamData = data
+		observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+		if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
+			logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
+			sr.Error(err)
 		}
 	})
 
 	info.StreamStatus.RequireTerminal()
 
+	if streamErr != nil {
+		if !hasFlushedToClient && (c.Writer == nil || !c.Writer.Written()) {
+			return nil, streamErr
+		}
+		if lastStreamData != "" {
+			_ = handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+				&containStreamUsage, info, new(bool))
+		}
+		if !containStreamUsage {
+			usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			usage.CompletionTokens += toolCount * 7
+		}
+		applyUsagePostProcessing(info, usage, common.StringToByteSlice(lastStreamData))
+		for _, name := range streamFunctionCallNames {
+			info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+		}
+		writeMidStreamOpenAIError(c, info, streamErr)
+		return usage, nil
+	}
+
+	if (info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr) &&
+		!hasFlushedToClient && (c.Writer == nil || !c.Writer.Written()) {
+		errMsg := "upstream stream interrupted"
+		if info.StreamStatus.EndError != nil {
+			errMsg = info.StreamStatus.EndError.Error()
+		}
+		return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+	}
+
 	// 处理最后的响应
 	shouldSendLastResp := true
-	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-		&containStreamUsage, info, &shouldSendLastResp); err != nil {
-		logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	if lastStreamData != "" {
+		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+			&containStreamUsage, info, &shouldSendLastResp); err != nil {
+			logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+		}
 	}
 
 	// 部分兼容网关把完整的累计usage附在倒数第二个事件上，随后发送一个空的最后事件。
@@ -176,8 +350,28 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	prematureEOF := info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF &&
+		info.StreamStatus.ResponseOutcome() == "" &&
+		!containStreamUsage
+	if prematureEOF && !hasSubstantiveOutput {
+		emptyErr := types.NewOpenAIError(errors.New("upstream closed stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+		if !hasFlushedToClient && (c.Writer == nil || !c.Writer.Written()) {
+			return nil, emptyErr
+		}
+		writeMidStreamOpenAIError(c, info, emptyErr)
+		return &dto.Usage{}, nil
+	}
+	if prematureEOF {
+		info.StreamStatus.MarkIncomplete("stream_eof")
+	}
+
+	for _, buffered := range preOutputBuffer {
+		flushFrame(buffered, nil)
+	}
+
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp {
+		if shouldSendLastResp && lastStreamData != "" {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}

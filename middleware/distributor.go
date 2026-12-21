@@ -102,7 +102,7 @@ func Distribute() func(c *gin.Context) {
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned && len(model.GetUserGroupChannels(c.GetInt("id"))) == 0 {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
-					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
+					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches && service.PrepareChannelCircuit(c, selected.Channel, modelRequest.Model) {
 						channel = selected.Channel
 					}
 				}
@@ -143,7 +143,10 @@ func Distribute() func(c *gin.Context) {
 		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
-			service.RecordChannelAffinity(c, channel.Id)
+			policy := service.RequestPolicy(c)
+			if !policy.OutcomeRecorded || policy.Successful {
+				service.RecordChannelAffinity(c, channel.Id)
+			}
 		}
 	}
 }

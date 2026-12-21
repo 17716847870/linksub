@@ -1450,6 +1450,8 @@ func UpdateChannelStatus(c *gin.Context) {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
 			closeActiveChannelWebSockets([]int{id})
+		} else {
+			service.ClearChannelCircuit(id)
 		}
 	}
 	recordManageAudit(c, "channel.status_update", map[string]any{
@@ -1477,6 +1479,8 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 			changedCount++
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)
+			} else {
+				service.ClearChannelCircuit(id)
 			}
 		}
 	}

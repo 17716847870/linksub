@@ -215,6 +215,19 @@ func (s *StreamStatus) IsNormalEnd() bool {
 		s.EndReason == StreamEndReasonHandlerStop
 }
 
+// IsSuccessful reports whether the stream finished normally without errors
+// or an unsuccessful protocol outcome.
+func (s *StreamStatus) IsSuccessful() bool {
+	if s == nil {
+		return true
+	}
+	outcome := s.OutcomeSnapshot()
+	if !s.IsNormalEnd() || outcome.HasErrors {
+		return false
+	}
+	return outcome.Response == ResponseOutcomeUnknown || outcome.Response == ResponseOutcomeCompleted
+}
+
 func (s *StreamStatus) Summary() string {
 	if s == nil {
 		return "StreamStatus<nil>"

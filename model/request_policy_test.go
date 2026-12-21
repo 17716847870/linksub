@@ -95,6 +95,26 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			snapshot := CurrentRequestPolicy()
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "unknown"}))
 			assert.Same(t, snapshot, CurrentRequestPolicy())
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{
+				"channel_affinity_setting.failure_unbind_threshold": "3",
+				"channel_affinity_setting.failure_cooldown_seconds": "180",
+				"channel_affinity_setting.fallback_ttl_seconds":     "900",
+			}))
+			assert.Equal(t, 3, CurrentRequestPolicy().Affinity.FailureUnbindThreshold)
+			assert.Equal(t, 180, CurrentRequestPolicy().Affinity.FailureCooldownSeconds)
+			assert.Equal(t, 900, CurrentRequestPolicy().Affinity.FallbackTTLSeconds)
+			snapshot = CurrentRequestPolicy()
+			for _, invalid := range [][2]string{
+				{"channel_affinity_setting.failure_unbind_threshold", "-1"},
+				{"channel_affinity_setting.failure_unbind_threshold", "101"},
+				{"channel_affinity_setting.failure_cooldown_seconds", "-1"},
+				{"channel_affinity_setting.failure_cooldown_seconds", "86401"},
+				{"channel_affinity_setting.fallback_ttl_seconds", "-1"},
+				{"channel_affinity_setting.fallback_ttl_seconds", "604801"},
+			} {
+				assert.Error(t, UpdateRequestPolicyOptions(map[string]string{invalid[0]: invalid[1]}))
+				assert.Same(t, snapshot, CurrentRequestPolicy())
+			}
 			for _, value := range []string{"-1", "1.5", "bad", strconv.Itoa(math.MaxInt)} {
 				assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"RetryTimes": value}))
 				assert.Same(t, snapshot, CurrentRequestPolicy())

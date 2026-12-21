@@ -230,6 +230,63 @@ func CacheGetChannel(id int) (*Channel, error) {
 	return c, nil
 }
 
+// GetMaxEnabledPriority returns the highest priority among enabled channels
+// serving modelName in group, supporting both the memory cache and DB paths.
+func GetMaxEnabledPriority(group, modelName string) (int64, bool) {
+	if group == "" || modelName == "" {
+		return 0, false
+	}
+	if common.MemoryCacheEnabled {
+		channelSyncLock.RLock()
+		defer channelSyncLock.RUnlock()
+
+		ids := group2model2channels[group][modelName]
+		if len(ids) == 0 {
+			if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+				ids = group2model2channels[group][normalized]
+			}
+		}
+		var maxPriority int64
+		found := false
+		for _, id := range ids {
+			ch, ok := channelsIDM[id]
+			if !ok || ch == nil || ch.Status != common.ChannelStatusEnabled {
+				continue
+			}
+			p := ch.GetPriority()
+			if !found || p > maxPriority {
+				maxPriority = p
+				found = true
+			}
+		}
+		return maxPriority, found
+	}
+
+	if DB == nil {
+		return 0, false
+	}
+	lookup := func(name string) (int64, bool) {
+		var abilities []Ability
+		if err := DB.Where(map[string]any{"group": group, "model": name, "enabled": true}).
+			Order("priority DESC").
+			Limit(1).
+			Find(&abilities).Error; err != nil || len(abilities) == 0 {
+			return 0, false
+		}
+		if abilities[0].Priority == nil {
+			return 0, true
+		}
+		return *abilities[0].Priority, true
+	}
+	if p, ok := lookup(modelName); ok {
+		return p, true
+	}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		return lookup(normalized)
+	}
+	return 0, false
+}
+
 func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	if !common.MemoryCacheEnabled {
 		channel, err := GetChannelById(id, true)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -54,6 +55,10 @@ func DynamicChannelProtectionEnabled(channel *model.Channel) bool {
 }
 
 func PrepareChannelCircuit(c *gin.Context, channel *model.Channel, modelName string) bool {
+	if c != nil && common.GetContextKeyBool(c, constant.ContextKeyIsChannelTest) {
+		AbandonChannelCircuit(c)
+		return true
+	}
 	if channel != nil && channel.Status != common.ChannelStatusEnabled {
 		return false
 	}
@@ -83,14 +88,20 @@ func PrepareChannelCircuit(c *gin.Context, channel *model.Channel, modelName str
 		return false
 	}
 	keys := channel.GetKeys()
+	var keyStatus map[int]int
 	if !channel.ChannelInfo.IsMultiKey {
 		keys = []string{key}
 		index = 0
+	} else {
+		lock := model.GetChannelPollingLock(channel.Id)
+		lock.Lock()
+		keyStatus = maps.Clone(channel.ChannelInfo.MultiKeyStatusList)
+		lock.Unlock()
 	}
 	prefix, modelHash, limits := channelCircuitIdentity(channel, modelName)
 	for offset := range len(keys) {
 		selected := (index + offset) % len(keys)
-		if status, exists := channel.ChannelInfo.MultiKeyStatusList[selected]; channel.ChannelInfo.IsMultiKey && exists && status != common.ChannelStatusEnabled {
+		if status, exists := keyStatus[selected]; channel.ChannelInfo.IsMultiKey && exists && status != common.ChannelStatusEnabled {
 			continue
 		}
 		if PrepareChannelCircuitKey(c, channel, modelName, keys[selected], selected, prefix, modelHash, limits) {
@@ -107,7 +118,7 @@ func PrepareChannelCircuit(c *gin.Context, channel *model.Channel, modelName str
 func channelCircuitIdentity(channel *model.Channel, modelName string) (string, string, circuitLimits) {
 	policy := model.CurrentRequestPolicy()
 	limits := circuitLimits{Window: int64(policy.ChannelFailureWindowSeconds) * 1000, Threshold: policy.ChannelFailureThreshold, MinSamples: policy.ChannelFailureMinSamples, Rate: policy.ChannelFailureRatePercent, Base: int64(policy.ChannelCircuitBaseCooldownSeconds) * 1000, Max: int64(policy.ChannelCircuitMaxCooldownSeconds) * 1000}
-	fingerprint := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%v|%s|%v", channel.Type, channel.GetBaseURL(), channel.Key, limits, channel.GetSetting().Proxy, channel.GetHeaderOverride())))
+	fingerprint := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%v|%s|%v|%s", channel.Type, channel.GetBaseURL(), channel.Key, limits, channel.GetSetting().Proxy, channel.GetHeaderOverride(), channel.OtherInfo)))
 	prefix := fmt.Sprintf("channel_circuit:v1:{%d}:%x:", channel.Id, fingerprint[:12])
 	healthModel := modelName
 	var mapping map[string]string
@@ -124,6 +135,10 @@ func channelCircuitIdentity(channel *model.Channel, modelName string) (string, s
 }
 
 func PrepareLockedChannelCircuit(c *gin.Context, channel *model.Channel, modelName, key string, index int) bool {
+	if c != nil && common.GetContextKeyBool(c, constant.ContextKeyIsChannelTest) {
+		AbandonChannelCircuit(c)
+		return true
+	}
 	if !DynamicChannelProtectionEnabled(channel) {
 		return true
 	}
@@ -142,19 +157,42 @@ func FinishChannelCircuitStream(c *gin.Context, stream *relaycommon.StreamStatus
 		AbandonChannelCircuit(c)
 		return
 	}
-	if stream.IsNormalEnd() && !outcome.HasErrors && outcome.Response != relaycommon.ResponseOutcomeFailed {
+	truncated := outcome.IncompleteReason == "stream_eof" ||
+		(outcome.ExpectsTerminal && outcome.Response == relaycommon.ResponseOutcomeUnknown && outcome.EndReason != relaycommon.StreamEndReasonDone)
+	if stream.IsNormalEnd() && !outcome.HasErrors && outcome.Response != relaycommon.ResponseOutcomeFailed && !truncated {
 		FinishChannelCircuit(c, nil, true)
 		return
 	}
 	status := outcome.ErrorStatus
 	if status == 0 {
-		status = http.StatusBadGateway
+		switch strings.ToLower(outcome.ErrorType) {
+		case "invalid_request_error", "content_policy_violation":
+			status = http.StatusBadRequest
+		case "authentication_error":
+			status = http.StatusUnauthorized
+		case "permission_error":
+			status = http.StatusForbidden
+		case "not_found_error":
+			status = http.StatusNotFound
+		case "rate_limit_error":
+			status = http.StatusTooManyRequests
+		default:
+			status = http.StatusBadGateway
+		}
 	}
 	code := types.ErrorCode(outcome.ErrorCode)
 	if code == "" {
-		code = types.ErrorCodeReadResponseBodyFailed
+		if outcome.Response == relaycommon.ResponseOutcomeFailed {
+			code = types.ErrorCodeBadResponseStatusCode
+		} else {
+			code = types.ErrorCodeReadResponseBodyFailed
+		}
 	}
-	FinishChannelCircuit(c, types.NewOpenAIError(errors.New("upstream stream interrupted"), code, status), false)
+	msg := "upstream stream interrupted"
+	if outcome.ErrorType != "" {
+		msg = outcome.ErrorType
+	}
+	FinishChannelCircuit(c, types.NewOpenAIError(errors.New(msg), code, status), false)
 }
 
 func PrepareChannelCircuitKey(c *gin.Context, channel *model.Channel, modelName, key string, index int, prefix, modelHash string, limits circuitLimits) bool {
@@ -277,7 +315,19 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 		status = err.StatusCode
 	}
 	message := strings.ToLower(err.Error() + " " + string(err.GetErrorCode()))
-	if strings.Contains(message, "content_policy") || strings.Contains(message, "content filter") || strings.Contains(message, "safety policy") || strings.Contains(message, "prompt_blocked") || err.GetErrorCode() == types.ErrorCodePromptBlocked || err.GetErrorCode() == types.ErrorCodeSensitiveWordsDetected {
+	if err.GetErrorCode() == types.ErrorCodePromptBlocked ||
+		err.GetErrorCode() == types.ErrorCodeSensitiveWordsDetected ||
+		strings.Contains(message, "content_policy") ||
+		strings.Contains(message, "content filter") ||
+		strings.Contains(message, "safety policy") ||
+		strings.Contains(message, "prompt_blocked") ||
+		strings.Contains(message, "moderation") ||
+		strings.Contains(message, "内容审计") ||
+		strings.Contains(message, "风险规则") ||
+		strings.Contains(message, "安全策略") ||
+		strings.Contains(message, "内容安全") ||
+		strings.Contains(message, "敏感词") ||
+		strings.Contains(message, "命中风控") {
 		return 0, 0
 	}
 	if status == 401 || strings.Contains(message, "insufficient_quota") || strings.Contains(message, "exceeded your current quota") || strings.Contains(message, "credit balance is too low") || strings.Contains(message, "account has been disabled") || strings.Contains(message, "organization has been disabled") {
@@ -289,13 +339,72 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 	if status == 403 {
 		return 4, 3
 	}
-	if status == 404 || strings.Contains(message, "model_not_found") {
+	if strings.Contains(message, "model_not_found") {
+		return 4, 2
+	}
+	if status == 404 {
+		if isUserResourceNotFound(c, message) {
+			return 0, 0
+		}
 		return 4, 2
 	}
 	if status >= 500 && status <= 599 {
 		return 2, 2
 	}
 	return 0, 0
+}
+
+func isUserResourceNotFound(c *gin.Context, message string) bool {
+	for _, token := range []string{
+		"previous response",
+		"previous_response",
+		"response with id",
+		"no response found",
+		"response not found",
+		"response_not_found",
+		"no such file",
+		"file not found",
+		"file_not_found",
+		"no such batch",
+		"batch not found",
+		"no such thread",
+		"thread not found",
+		"no such assistant",
+		"assistant not found",
+		"no such vector",
+		"vector store",
+		"vector_store",
+		"no such run",
+		"no such message",
+		"fine_tuning",
+		"no such job",
+		"task not found",
+		"video not found",
+		"container not found",
+		"conversation not found",
+		"item not found",
+	} {
+		if strings.Contains(message, token) {
+			return true
+		}
+	}
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	path := c.Request.URL.Path
+	for _, prefix := range []string{
+		"/v1/files/",
+		"/v1/batches/",
+		"/v1/threads/",
+		"/v1/assistants/",
+		"/v1/vector_stores/",
+		"/v1/fine_tuning/",
+	} {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return c.Request.Method != http.MethodPost && strings.HasPrefix(path, "/v1/responses/")
 }
 
 func FinishChannelCircuit(c *gin.Context, err *types.NewAPIError, success bool) {
@@ -379,7 +488,7 @@ func DynamicChannelRetryDecision(c *gin.Context, err *types.NewAPIError) (Policy
 	}
 	stop := PolicyDecision{Action: "stop", Reason: "unsafe_or_exhausted_dynamic_retry", Source: "dynamic_protection"}
 	started := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
-	if !started.IsZero() && time.Since(started) > 15*time.Second {
+	if !started.IsZero() && time.Since(started) > PreOutputStreamRetryBudget {
 		return stop, true
 	}
 	if RequestPolicy(c).Attempts >= 2 || c.Writer != nil && c.Writer.Written() {
@@ -398,6 +507,13 @@ func DynamicChannelRetryDecision(c *gin.Context, err *types.NewAPIError) (Policy
 	if errors.As(err, &op) && op.Op == "dial" {
 		return PolicyDecision{}, false
 	}
+	if err.GetErrorCode() == types.ErrorCodeDoRequestFailed {
+		return stop, true
+	}
+	switch err.GetErrorCode() {
+	case types.ErrorCodeEmptyResponse, types.ErrorCodeReadResponseBodyFailed, types.ErrorCodeBadResponse:
+		return PolicyDecision{}, false
+	}
 	status := err.StatusCode
 	if value, ok := c.Get(circuitAttemptContextKey); ok {
 		attempt := value.(*channelCircuitAttempt)
@@ -407,7 +523,9 @@ func DynamicChannelRetryDecision(c *gin.Context, err *types.NewAPIError) (Policy
 		}
 		attempt.mu.Unlock()
 	}
-	if status == 401 || status == 403 || status == 404 || status == 429 {
+	if status == 401 || status == 403 || status == 404 || status == 429 ||
+		status == 500 || status == 502 || status == 503 || status == 504 ||
+		(status >= 520 && status <= 529) {
 		return PolicyDecision{}, false
 	}
 	return stop, true

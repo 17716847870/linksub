@@ -3,7 +3,10 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -138,7 +141,9 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 				}
 				if len(state.Active) >= capacity {
 					result.Allowed = false
-					result.Blocked = i
+					if result.Blocked == -1 || i == 0 || i == 2 {
+						result.Blocked = i
+					}
 				}
 				percent := 10
 				if now-state.Warm >= 30000 {
@@ -168,6 +173,7 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 			}
 		}
 	} else {
+		anyFailure := cmd.Op == "complete" && slices.ContainsFunc(cmd.Outcomes, func(o int) bool { return o >= 2 })
 		for i, state := range states {
 			owns := state.Phase == "half_open" && state.Probe == cmd.Token
 			if cmd.Op == "renew" {
@@ -187,6 +193,9 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 			if owns {
 				state.Probe = ""
 				state.Lease = 0
+			}
+			if owns && outcome == 0 && anyFailure {
+				outcome = 2
 			}
 			if outcome == 0 {
 				if owns {
@@ -252,7 +261,7 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 					delay = max(delay, cmd.Limits.Max)
 				}
 				if outcome == 3 {
-					delay = max(delay, cmd.RetryAfter)
+					delay = min(cmd.Limits.Max, max(delay, cmd.RetryAfter))
 				}
 				state.Active = map[string]int64{}
 				state.Phase = "open"
@@ -296,4 +305,25 @@ func executeChannelCircuits(keys []string, cmd circuitCommand) circuitResult {
 		}
 	}
 	return channelCircuits.execute(keys, cmd)
+}
+
+func (store *circuitMemory) clearChannel(channelID int) {
+	if channelID <= 0 {
+		return
+	}
+	prefix := fmt.Sprintf("channel_circuit:v1:{%d}:", channelID)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for key := range store.states {
+		if strings.HasPrefix(key, prefix) {
+			delete(store.states, key)
+		}
+	}
+}
+
+// ClearChannelCircuit removes process-local dynamic circuit state for a
+// channel (for example after an administrator explicitly re-enables it).
+// Redis-backed clusters also rotate the circuit namespace via channel.OtherInfo.
+func ClearChannelCircuit(channelID int) {
+	channelCircuits.clearChannel(channelID)
 }

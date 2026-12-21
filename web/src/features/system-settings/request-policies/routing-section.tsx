@@ -12,6 +12,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -298,7 +299,41 @@ function AffinitySettings() {
                     name: 'channel_affinity_setting.default_ttl_seconds',
                     label: t('Default session lifetime (seconds)'),
                   },
-                ] as const
+                  {
+                    name: 'channel_affinity_setting.failure_unbind_threshold',
+                    label: t('Failure unbind threshold'),
+                    description: t(
+                      'Consecutive upstream failures before clearing the session binding (0 disables).'
+                    ),
+                    max: 100,
+                  },
+                  {
+                    name: 'channel_affinity_setting.failure_cooldown_seconds',
+                    label: t('Failure cooldown (seconds)'),
+                    description: t(
+                      'How long the session avoids a channel after unbinding (0 disables).'
+                    ),
+                    max: 86400,
+                  },
+                  {
+                    name: 'channel_affinity_setting.fallback_ttl_seconds',
+                    label: t('Fallback session lifetime (seconds)'),
+                    description: t(
+                      'Shorter lifetime used when bound to a lower-priority channel (0 uses default).'
+                    ),
+                    max: 604800,
+                  },
+                ] as ReadonlyArray<{
+                  name:
+                    | 'channel_affinity_setting.max_entries'
+                    | 'channel_affinity_setting.default_ttl_seconds'
+                    | 'channel_affinity_setting.failure_unbind_threshold'
+                    | 'channel_affinity_setting.failure_cooldown_seconds'
+                    | 'channel_affinity_setting.fallback_ttl_seconds'
+                  label: string
+                  description?: string
+                  max?: number
+                }>
               ).map((item) => (
                 <FormField
                   key={item.name}
@@ -311,10 +346,14 @@ function AffinitySettings() {
                         <Input
                           type='number'
                           min={0}
+                          max={item.max}
                           step={1}
                           {...safeNumberFieldProps(field)}
                         />
                       </FormControl>
+                      {item.description ? (
+                        <FormDescription>{item.description}</FormDescription>
+                      ) : null}
                       <FormMessage />
                     </FormItem>
                   )}

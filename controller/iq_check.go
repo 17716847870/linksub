@@ -504,6 +504,7 @@ func invokeChannelForIQCheck(ctx context.Context, channel *model.Channel, testUs
 		group, _ := model.GetUserGroup(testUserID, false)
 		c.Set("group", group)
 	}
+	common.SetContextKey(c, constant.ContextKeyIsChannelTest, true)
 
 	if setupErr := middleware.SetupContextForSelectedChannel(c, channel, modelName); setupErr != nil {
 		return "", setupErr

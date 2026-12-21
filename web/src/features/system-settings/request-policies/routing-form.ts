@@ -19,6 +19,9 @@ export function createRoutingPolicySchema(t: TFunction) {
       keep_on_channel_disabled: z.boolean(),
       max_entries: z.number().int().min(0),
       default_ttl_seconds: z.number().int().min(0),
+      failure_unbind_threshold: z.number().int().min(0).max(100),
+      failure_cooldown_seconds: z.number().int().min(0).max(86400),
+      fallback_ttl_seconds: z.number().int().min(0).max(604800),
       rules: z.string().superRefine((value, context) => {
         try {
           const rules: unknown = JSON.parse(value)
@@ -60,6 +63,15 @@ export function routingPolicyFormValues(
       max_entries: Number(options['channel_affinity_setting.max_entries']),
       default_ttl_seconds: Number(
         options['channel_affinity_setting.default_ttl_seconds']
+      ),
+      failure_unbind_threshold: Number(
+        options['channel_affinity_setting.failure_unbind_threshold'] ?? 2
+      ),
+      failure_cooldown_seconds: Number(
+        options['channel_affinity_setting.failure_cooldown_seconds'] ?? 300
+      ),
+      fallback_ttl_seconds: Number(
+        options['channel_affinity_setting.fallback_ttl_seconds'] ?? 600
       ),
       rules: options['channel_affinity_setting.rules'] || '[]',
     },
