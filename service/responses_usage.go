@@ -112,7 +112,9 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	}
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
-			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+			if !a.info.StreamStatus.ResponseFailed() || strings.TrimSpace(output) != "" {
+				a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+			}
 		}
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream

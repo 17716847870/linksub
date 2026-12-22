@@ -200,13 +200,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return nil, types.NewOpenAIError(errors.New("upstream closed responses stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
 		}
 	}
-	if (info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr) &&
-		!hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
 		errMsg := "upstream responses stream interrupted"
 		if info.StreamStatus.EndError != nil {
 			errMsg = info.StreamStatus.EndError.Error()
 		}
-		return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		if info.StreamStatus.ResponseOutcome() == "" && !accumulator.HasOutput() {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
+		}
+		if !hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
+			return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
 	}
 	return accumulator.Finish(), nil
 }

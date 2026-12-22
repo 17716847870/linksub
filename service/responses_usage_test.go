@@ -313,6 +313,14 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 			},
 		},
 		{
+			name: "explicit failure after whitespace-only delta bills nothing",
+			events: []dto.ResponsesStreamResponse{
+				{Type: "response.created", Response: inProgress},
+				{Type: "response.output_text.delta", Delta: " \n "},
+				{Type: "response.failed", Response: &dto.OpenAIResponsesResponse{Status: []byte(`"failed"`)}},
+			},
+		},
+		{
 			name: "flat error event bills nothing",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},

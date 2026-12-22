@@ -352,6 +352,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			_ = handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 				&containStreamUsage, info, new(bool))
 		}
+		if !hasSubstantiveOutput && !containStreamUsage {
+			writeMidStreamOpenAIError(c, info, streamErr)
+			return &dto.Usage{}, nil
+		}
 		if !containStreamUsage {
 			usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 			usage.CompletionTokens += toolCount * 7
@@ -364,13 +368,20 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		return usage, nil
 	}
 
-	if (info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr) &&
-		!hasFlushedToClient && (c.Writer == nil || !c.Writer.Written()) {
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
 		errMsg := "upstream stream interrupted"
 		if info.StreamStatus.EndError != nil {
 			errMsg = info.StreamStatus.EndError.Error()
 		}
-		return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		interruptErr := types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		if !hasFlushedToClient && (c.Writer == nil || !c.Writer.Written()) {
+			return nil, interruptErr
+		}
+		if !hasSubstantiveOutput {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
+			writeMidStreamOpenAIError(c, info, interruptErr)
+			return &dto.Usage{}, nil
+		}
 	}
 
 	// 处理最后的响应
