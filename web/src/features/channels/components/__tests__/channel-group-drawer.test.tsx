@@ -178,6 +178,7 @@ it('creates a multi-group upstream channel with shared base URL and per-group fe
         shared: expect.objectContaining({
           type: 59,
           base_url: 'https://upstream-a.example',
+          auto_ban: 0,
         }),
         items: [
           expect.objectContaining({

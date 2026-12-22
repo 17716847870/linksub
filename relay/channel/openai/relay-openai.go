@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -253,9 +254,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
+	bufferPreOutput := service.CanRetryPreOutputStream(c, info.StartTime, info.RetryIndex)
 	var preOutputBuffer []string
 	hasSubstantiveOutput := false
 	hasFlushedToClient := false
+	lastStreamDataFlushed := false
 	var streamErr *types.NewAPIError
 
 	flushFrame := func(frame string, sr *helper.StreamResult) {
@@ -271,7 +274,30 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	flushAfter := time.Duration(0)
+	var onFlush func(sr *helper.StreamResult)
+	if bufferPreOutput {
+		flushAfter = service.PreOutputStreamRetryRemaining(info.StartTime)
+		onFlush = func(sr *helper.StreamResult) {
+			bufferPreOutput = false
+			if hasSubstantiveOutput {
+				return
+			}
+			for _, buffered := range preOutputBuffer {
+				flushFrame(buffered, sr)
+				if sr.IsStopped() {
+					return
+				}
+			}
+			preOutputBuffer = nil
+			if info.RelayFormat == types.RelayFormatOpenAI && lastStreamData != "" && !lastStreamDataFlushed {
+				flushFrame(lastStreamData, sr)
+				lastStreamDataFlushed = true
+			}
+		}
+	}
+
+	helper.StreamScannerHandlerWithFlush(c, resp, info, flushAfter, onFlush, func(data string, sr *helper.StreamResult) {
 		if len(data) == 0 {
 			return
 		}
@@ -289,14 +315,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				flushFrame(buffered, sr)
 			}
 			preOutputBuffer = nil
-			if lastStreamData != "" {
+			if lastStreamData != "" && !lastStreamDataFlushed {
 				flushFrame(lastStreamData, sr)
 			}
-		} else if hasSubstantiveOutput {
-			if lastStreamData != "" {
+		} else if hasSubstantiveOutput || !bufferPreOutput {
+			if lastStreamData != "" && !lastStreamDataFlushed {
 				flushFrame(lastStreamData, sr)
 			}
-		} else if lastStreamData != "" {
+		} else if lastStreamData != "" && !lastStreamDataFlushed {
 			preOutputBuffer = append(preOutputBuffer, lastStreamData)
 			if len(preOutputBuffer) >= maxPreOutputBufferedFrames {
 				flushFrame(preOutputBuffer[0], sr)
@@ -308,6 +334,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			secondLastStreamData = lastStreamData
 		}
 		lastStreamData = data
+		lastStreamDataFlushed = false
 		observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
 		if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 			logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
@@ -399,7 +426,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp && lastStreamData != "" {
+		if shouldSendLastResp && lastStreamData != "" && !lastStreamDataFlushed {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}

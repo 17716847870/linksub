@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -105,7 +106,23 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	flushAfter := time.Duration(0)
+	var onFlush func(sr *helper.StreamResult)
+	if bufferPreOutput {
+		flushAfter = service.PreOutputStreamRetryRemaining(info.StartTime)
+		onFlush = func(sr *helper.StreamResult) {
+			bufferPreOutput = false
+			if hasDeliveredOutput || len(pending) == 0 {
+				return
+			}
+			hasDeliveredOutput = true
+			if err := flushPending(); err != nil {
+				sr.Stop(err)
+			}
+		}
+	}
+
+	helper.StreamScannerHandlerWithFlush(c, resp, info, flushAfter, onFlush, func(data string, sr *helper.StreamResult) {
 
 		// 检查当前数据是否包含 completed 状态和 usage 信息
 		var streamResponse dto.ResponsesStreamResponse

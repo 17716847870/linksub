@@ -295,7 +295,7 @@ func saveChannelGroup(c *gin.Context, isCreate bool) {
 		req.Shared.OpenAIOrganization = &trimmedOrg
 	}
 	if req.Shared.AutoBan == nil {
-		defaultAutoBan := 1
+		defaultAutoBan := 0
 		req.Shared.AutoBan = &defaultAutoBan
 	}
 

@@ -118,6 +118,17 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+	StreamScannerHandlerWithFlush(c, resp, info, 0, nil, dataHandler)
+}
+
+func StreamScannerHandlerWithFlush(
+	c *gin.Context,
+	resp *http.Response,
+	info *relaycommon.RelayInfo,
+	flushAfter time.Duration,
+	onFlush func(sr *StreamResult),
+	dataHandler func(data string, sr *StreamResult),
+) {
 
 	if resp == nil || dataHandler == nil {
 		return
@@ -257,15 +268,47 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
-		for data := range dataChan {
-			sr.reset()
-			func() {
-				writeMutex.Lock()
-				defer writeMutex.Unlock()
-				dataHandler(data, sr)
-			}()
-			if sr.IsStopped() {
-				return
+		var flushTimer *time.Timer
+		var flushCh <-chan time.Time
+		if flushAfter > 0 && onFlush != nil {
+			flushTimer = time.NewTimer(flushAfter)
+			defer flushTimer.Stop()
+			flushCh = flushTimer.C
+		}
+		for {
+			select {
+			case data, ok := <-dataChan:
+				if !ok {
+					return
+				}
+				sr.reset()
+				func() {
+					writeMutex.Lock()
+					defer writeMutex.Unlock()
+					dataHandler(data, sr)
+				}()
+				if sr.IsStopped() {
+					return
+				}
+			case <-flushCh:
+				flushCh = nil
+				if ctx.Err() != nil || (c.Request != nil && c.Request.Context().Err() != nil) {
+					continue
+				}
+				select {
+				case <-stopChan:
+					continue
+				default:
+				}
+				sr.reset()
+				func() {
+					writeMutex.Lock()
+					defer writeMutex.Unlock()
+					onFlush(sr)
+				}()
+				if sr.IsStopped() {
+					return
+				}
 			}
 		}
 	})

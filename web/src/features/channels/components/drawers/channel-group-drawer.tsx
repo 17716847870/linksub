@@ -193,7 +193,7 @@ function createDefaultSharedDraft(): SharedDraft {
   return {
     type: 1,
     baseUrl: '',
-    autoBan: true,
+    autoBan: false,
     proxy: '',
     httpProtocol: 'auto',
     tlsInsecureSkipVerify: false,
@@ -263,7 +263,7 @@ function sharedToDraft(shared?: ChannelGroupShared): SharedDraft {
   return {
     type: shared.type || 1,
     baseUrl: shared.base_url || '',
-    autoBan: (shared.auto_ban ?? 1) === 1,
+    autoBan: (shared.auto_ban ?? 0) === 1,
     proxy: parsedSettings.proxy || '',
     httpProtocol: parsedSettings.http_protocol || 'auto',
     tlsInsecureSkipVerify: Boolean(parsedSettings.tls_insecure_skip_verify),

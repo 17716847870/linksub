@@ -135,7 +135,7 @@ beforeEach(() => {
   editingChannel = channelSchema.parse({
     id: 42,
     name: 'Existing channel',
-    auto_ban: 1,
+    auto_ban: 0,
     type: 1,
     key: '',
     status: 1,
@@ -1368,7 +1368,7 @@ test('quick options show only applicable shortcuts when the provider changes', a
   expect(quick.getAllByRole('switch')).toHaveLength(2)
   expect(
     quick.getByRole('switch', { name: 'Dynamic protection' })
-  ).toBeChecked()
+  ).not.toBeChecked()
   expect(
     quick.getByRole('switch', { name: 'Detect model updates' })
   ).not.toBeChecked()
@@ -1547,7 +1547,7 @@ test('a failed detail request blocks updating until retry loads the saved channe
 })
 
 test('restoring routing defaults clears the configured indicator for both the block and category', async () => {
-  editingChannel = { ...editingChannel, auto_ban: 0 }
+  editingChannel = { ...editingChannel, auto_ban: 1 }
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')

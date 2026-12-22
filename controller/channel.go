@@ -900,6 +900,10 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
+	if addChannelRequest.Channel.AutoBan == nil {
+		defaultAutoBan := 0
+		addChannelRequest.Channel.AutoBan = &defaultAutoBan
+	}
 	addChannelRequest.Channel.CreatedTime = common.GetTimestamp()
 	keys := make([]string, 0)
 	inputIndices := make([]int, 0)
@@ -1777,6 +1781,10 @@ func CopyChannel(c *gin.Context) {
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	if clone.AutoBan == nil {
+		defaultAutoBan := 0
+		clone.AutoBan = &defaultAutoBan
+	}
 	if resetBalance {
 		clone.Balance = 0
 		clone.BalanceUpdatedTime = 0

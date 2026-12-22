@@ -403,7 +403,7 @@ export const DEFAULT_CHANNEL_VALUES = {
   status: CHANNEL_STATUS.ENABLED,
   priority: 0,
   weight: 0,
-  auto_ban: 1,
+  auto_ban: 0,
   remark: '',
 } as const
 

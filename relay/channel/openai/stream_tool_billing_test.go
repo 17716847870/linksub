@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,11 +49,26 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 	assert.True(t, filtered.PerformanceBusinessRejection)
 }
 
+type flushNotifyRecorder struct {
+	*httptest.ResponseRecorder
+	flushed chan struct{}
+	once    sync.Once
+}
+
+func (r *flushNotifyRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	r.once.Do(func() { close(r.flushed) })
+}
+
 func TestOaiStreamHandlerErrorsAndPreOutputBuffering(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	oldTimeout := constant.StreamingTimeout
+	oldTimeout, oldRetries := constant.StreamingTimeout, common.RetryTimes
 	constant.StreamingTimeout = 30
-	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	common.RetryTimes = 2
+	t.Cleanup(func() {
+		constant.StreamingTimeout = oldTimeout
+		common.RetryTimes = oldRetries
+	})
 
 	tests := []struct {
 		name           string
@@ -159,6 +176,92 @@ func TestOaiStreamHandlerErrorsAndPreOutputBuffering(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("non-retryable attempt skips multi-frame pre-output buffering", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RelayFormat:     types.RelayFormatOpenAI,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			RetryIndex:      common.RetryTimes,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+
+		sse := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+			"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \"}}]}\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}
+
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.True(t, c.Writer.Written())
+		assert.Contains(t, rec.Body.String(), `"role":"assistant"`)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("buffered chat frames flush automatically when retry budget expires", func(t *testing.T) {
+		rec := &flushNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RelayFormat:     types.RelayFormatOpenAI,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now().Add(-(service.PreOutputStreamRetryBudget - 30*time.Millisecond)),
+			RetryIndex:      0,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+
+		pr, pw := io.Pipe()
+		writerErr := make(chan error, 1)
+		go func() {
+			if _, err := io.WriteString(pw, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"); err != nil {
+				writerErr <- err
+				_ = pw.Close()
+				return
+			}
+			select {
+			case <-rec.flushed:
+			case <-time.After(2 * time.Second):
+				writerErr <- io.ErrShortWrite
+				_ = pw.Close()
+				return
+			}
+			_, err := io.WriteString(pw,
+				"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n"+
+					"data: [DONE]\n\n")
+			writerErr <- err
+			_ = pw.Close()
+		}()
+
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       pr,
+		}
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.NoError(t, <-writerErr)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.True(t, info.StreamStatus.IsSuccessful())
+		assert.Equal(t, 1, strings.Count(rec.Body.String(), `"role":"assistant"`))
+		assert.Contains(t, rec.Body.String(), `"content":"Hello"`)
+	})
 }
 
 func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
@@ -311,5 +414,62 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		assert.True(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"function_call":{"name":"f"}}}]}`))
 		assert.True(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"refusal":"cannot comply"}}]}`))
 		assert.True(t, isSubstantiveOpenAIChunk(chatInfo, `{"choices":[{"delta":{"audio":{"data":"abc"}}}]}`))
+	})
+
+	t.Run("buffered responses pre-output events flush automatically when retry budget expires", func(t *testing.T) {
+		common.RetryTimes = 2
+		rec := &flushNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeResponses,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now().Add(-(service.PreOutputStreamRetryBudget - 30*time.Millisecond)),
+			RetryIndex:      0,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(100)
+
+		pr, pw := io.Pipe()
+		writerErr := make(chan error, 1)
+		go func() {
+			if _, err := io.WriteString(pw,
+				"event: response.created\n"+
+					`data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`+"\n\n"); err != nil {
+				writerErr <- err
+				_ = pw.Close()
+				return
+			}
+			select {
+			case <-rec.flushed:
+			case <-time.After(2 * time.Second):
+				writerErr <- io.ErrShortWrite
+				_ = pw.Close()
+				return
+			}
+			_, err := io.WriteString(pw,
+				"event: response.output_text.delta\n"+
+					`data: {"type":"response.output_text.delta","delta":"hello"}`+"\n\n"+
+					"event: response.completed\n"+
+					`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}`+"\n\n")
+			writerErr <- err
+			_ = pw.Close()
+		}()
+
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       pr,
+		}
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.NoError(t, <-writerErr)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.True(t, info.StreamStatus.IsSuccessful())
+		assert.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"response.created"`))
+		assert.Contains(t, rec.Body.String(), `"delta":"hello"`)
 	})
 }

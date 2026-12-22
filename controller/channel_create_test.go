@@ -136,6 +136,7 @@ func TestAddChannelReturnsCreatedIDs(t *testing.T) {
 				assert.Equal(t, channel.Id, result.Data.IDs[i])
 				assert.Equal(t, tc.wantKeys[i], channel.Key)
 				assert.Equal(t, tc.mode == "multi_to_single", channel.ChannelInfo.IsMultiKey)
+				assert.False(t, channel.GetAutoBan(), "newly created channels must default dynamic channel protection to off")
 			}
 			require.NotNil(t, result.Data.Results, "empty creations must return an empty results array")
 			require.Len(t, result.Data.Results, len(tc.wantInputIndices))

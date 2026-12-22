@@ -15,6 +15,19 @@ import (
 
 const PreOutputStreamRetryBudget = 30 * time.Second
 
+// PreOutputStreamRetryRemaining reports how much of the pre-output transparent
+// retry window remains for startedAt. A zero startedAt uses the full budget.
+func PreOutputStreamRetryRemaining(startedAt time.Time) time.Duration {
+	if startedAt.IsZero() {
+		return PreOutputStreamRetryBudget
+	}
+	remaining := PreOutputStreamRetryBudget - time.Since(startedAt)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 // CanRetryPreOutputStream reports whether an upstream stream that has not yet
 // written any response bytes to the client can safely switch channels and retry.
 func CanRetryPreOutputStream(c *gin.Context, startedAt time.Time, retryIndex int) bool {

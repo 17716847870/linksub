@@ -143,8 +143,8 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
   options.push({
     key: 'auto-ban',
     label: t('Dynamic protection'),
-    description: <ChannelHealthSource autoBan={(autoBan ?? 1) === 1} />,
-    checked: (autoBan ?? 1) === 1,
+    description: <ChannelHealthSource autoBan={(autoBan ?? 0) === 1} />,
+    checked: (autoBan ?? 0) === 1,
     onCheckedChange: (value) =>
       form.setValue('auto_ban', value ? 1 : 0, {
         shouldDirty: true,
