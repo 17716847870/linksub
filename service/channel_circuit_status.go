@@ -115,25 +115,14 @@ func InspectChannelCircuits(channels []*model.Channel) *ChannelCircuitOverview {
 	rawStates, backend := snapshotChannelCircuitStates(prefixes)
 	statesByChannel := make(map[int]map[string]*circuitState)
 	for key, state := range rawStates {
-		rest, ok := strings.CutPrefix(key, "channel_circuit:v1:")
+		prefix, suffix, ok := splitCircuitKeyPrefix(key)
 		if !ok {
 			continue
 		}
-		firstColon := strings.IndexByte(rest, ':')
-		if firstColon <= 0 {
-			continue
-		}
-		secondColon := strings.IndexByte(rest[firstColon+1:], ':')
-		if secondColon <= 0 {
-			continue
-		}
-		prefixEnd := len("channel_circuit:v1:") + firstColon + 1 + secondColon + 1
-		prefix := key[:prefixEnd]
 		chID, ok := prefixes[prefix]
 		if !ok {
 			continue
 		}
-		suffix := key[prefixEnd:]
 		if statesByChannel[chID] == nil {
 			statesByChannel[chID] = make(map[string]*circuitState)
 		}
@@ -279,7 +268,7 @@ func buildChannelCircuitStatus(
 		Priority:         ch.GetPriority(),
 		Weight:           ch.GetWeight(),
 		Groups:           groups,
-		Tag:              ch.GetTag(),
+		Tag:              strings.TrimSpace(ch.GetTag()),
 		MultiKey:         ch.ChannelInfo.IsMultiKey,
 		MultiKeySize:     ch.ChannelInfo.MultiKeySize,
 		ModelCount:       len(models),
@@ -291,6 +280,9 @@ func buildChannelCircuitStatus(
 		keyByHash, enabledKeyHashes := buildChannelKeyHashMap(ch)
 		channelWideOpen := false
 		openKeyHashes := make(map[string]bool)
+		channelSuccesses := 0
+		sumWindowFailed := 0
+		maxScopeTotal := 0
 
 		for suffix, state := range scopeStates {
 			if state == nil {
@@ -302,9 +294,10 @@ func buildChannelCircuitStatus(
 			}
 			entry := evaluateCircuitScopeStatus(scope, keyHash, modelHash, state, now, limits, modelByHash, keyByHash)
 			if scope == "channel" {
-				status.WindowTotal = entry.WindowTotal
-				status.WindowFailed = entry.WindowFailed
+				channelSuccesses = max(entry.WindowTotal-entry.WindowFailed, 0)
 			}
+			sumWindowFailed += entry.WindowFailed
+			maxScopeTotal = max(maxScopeTotal, entry.WindowTotal)
 			if entry.Streak > status.MaxStreak {
 				status.MaxStreak = entry.Streak
 			}
@@ -319,7 +312,7 @@ func buildChannelCircuitStatus(
 			switch entry.Phase {
 			case "open":
 				status.OpenScopeCount++
-				if entry.UntilMs > now && (status.NextRetryAtMs == 0 || entry.UntilMs < status.NextRetryAtMs) {
+				if protectionActive && entry.UntilMs > now && (status.NextRetryAtMs == 0 || entry.UntilMs < status.NextRetryAtMs) {
 					status.NextRetryAtMs = entry.UntilMs
 					status.NextRetryInMs = entry.UntilMs - now
 				}
@@ -334,6 +327,9 @@ func buildChannelCircuitStatus(
 				status.RecoveringCount++
 			}
 		}
+
+		status.WindowFailed = sumWindowFailed
+		status.WindowTotal = max(channelSuccesses+sumWindowFailed, maxScopeTotal)
 
 		if !channelWideOpen && len(enabledKeyHashes) > 0 && len(openKeyHashes) >= len(enabledKeyHashes) {
 			allKeysOpen := true

@@ -98,16 +98,16 @@ export function GroupCircuitCard(props: GroupCircuitCardProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const group = props.group
-  const impactedCount =
-    group.open_count + group.partial_count + group.probe_ready_count
+  const coolingDownCount = group.open_count + group.partial_count
+  let borderClass: string | undefined
+  if (coolingDownCount > 0) {
+    borderClass = 'border-destructive/35'
+  } else if (group.probe_ready_count > 0) {
+    borderClass = 'border-warning/40'
+  }
 
   return (
-    <Card
-      className={cn(
-        'gap-0 overflow-hidden py-0',
-        impactedCount > 0 && 'border-destructive/35'
-      )}
-    >
+    <Card className={cn('gap-0 overflow-hidden py-0', borderClass)}>
       <Collapsible open={props.expanded} onOpenChange={props.onExpandedChange}>
         <div className='bg-muted/30 flex items-center justify-between gap-3 border-b px-4 py-3'>
           <h2 className='flex min-w-0 flex-1 items-center'>
@@ -213,7 +213,7 @@ export function GroupCircuitCard(props: GroupCircuitCardProps) {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead scope='col' className='w-[240px] pl-4'>
+                  <TableHead scope='col' className='min-w-[260px] pl-4'>
                     {t('Channel')}
                   </TableHead>
                   <TableHead scope='col' className='w-[115px]'>
@@ -245,8 +245,11 @@ export function GroupCircuitCard(props: GroupCircuitCardProps) {
                     t
                   )
                   const typeLabel = t(getChannelTypeLabel(channel.type))
+                  const channelTag = channel.tag?.trim()
                   const hasCircuitState =
-                    channel.active_scopes.length > 0 || channel.max_streak > 0
+                    channel.active_scopes.length > 0 ||
+                    channel.max_streak > 0 ||
+                    channel.window_failed > 0
                   const isResetting = props.resettingChannelId === channel.id
 
                   return (
@@ -266,6 +269,14 @@ export function GroupCircuitCard(props: GroupCircuitCardProps) {
                               <span className='text-muted-foreground text-xs tabular-nums'>
                                 #{channel.id}
                               </span>
+                              {channelTag && (
+                                <StatusBadge
+                                  label={channelTag}
+                                  autoColor={channelTag}
+                                  size='sm'
+                                  copyable={false}
+                                />
+                              )}
                               <Badge
                                 variant='outline'
                                 className='h-5 px-1.5 text-xs tabular-nums'

@@ -88,6 +88,7 @@ function createSampleOverview(
             priority: 10,
             weight: 1,
             groups: ['gpt-welfare'],
+            tag: 'tasksetly',
             multi_key: true,
             multi_key_size: 3,
             model_count: 4,
@@ -130,6 +131,7 @@ function createSampleOverview(
             priority: 10,
             weight: 1,
             groups: ['gpt-welfare'],
+            tag: 'xinwang',
             multi_key: false,
             multi_key_size: 0,
             model_count: 2,
@@ -138,7 +140,7 @@ function createSampleOverview(
             probe_ready_count: 0,
             recovering_count: 0,
             window_total: 8,
-            window_failed: 0,
+            window_failed: 2,
             max_streak: 0,
             max_level: 0,
             next_retry_at_ms: 0,
@@ -392,8 +394,16 @@ describe('ChannelProtectionPage', () => {
     expect(await screen.findByText('Welfare-OpenAI-A')).toBeInTheDocument()
     expect(screen.getByText('Welfare-OpenAI-B')).toBeInTheDocument()
     expect(screen.getByText('Default-Claude')).toBeInTheDocument()
+    expect(screen.getByText('tasksetly')).toBeInTheDocument()
+    expect(screen.getByText('xinwang')).toBeInTheDocument()
     expect(screen.getByText('Key #2 · gpt-5.4')).toBeInTheDocument()
     expect(screen.getByText('Cooldown 45s · L2')).toBeInTheDocument()
+    // Channel with window failures but zero streak can still be reset
+    expect(
+      screen.getByRole('button', {
+        name: 'Reset circuit for Welfare-OpenAI-B',
+      })
+    ).toBeInTheDocument()
 
     // Scrollable table region has keyboard focusability and group label
     const groupRegion = screen.getByRole('region', {
@@ -461,6 +471,22 @@ describe('ChannelProtectionPage', () => {
         name: 'Reset circuit for Welfare-OpenAI-A',
       })
     ).not.toBeInTheDocument()
+  })
+
+  it('falls back to all groups when initialGroup does not exist in overview', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        message: '',
+        data: createSampleOverview(),
+      },
+    })
+
+    await renderPage('removed-group')
+
+    expect(await screen.findByText('Welfare-OpenAI-A')).toBeInTheDocument()
+    expect(screen.getByText('Default-Claude')).toBeInTheDocument()
+    expect(screen.getByLabelText('Filter by group')).toHaveValue('all')
   })
 
   it('renders error state when status request fails', async () => {

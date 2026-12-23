@@ -796,7 +796,8 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 
 		on, off := 1, 0
 		highPrio, lowPrio := int64(10), int64(0)
-		chOpen := &model.Channel{Id: 4101, Type: constant.ChannelTypeOpenAI, Name: "alpha-open", Key: "sk-secret-open", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra,gpt-6.1-sol", Group: "vip,shared", Priority: &highPrio, AutoBan: &on}
+		tagWithCR := "tasksetly\r"
+		chOpen := &model.Channel{Id: 4101, Type: constant.ChannelTypeOpenAI, Name: "alpha-open", Key: "sk-secret-open", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra,gpt-6.1-sol", Group: "vip,shared", Tag: &tagWithCR, Priority: &highPrio, AutoBan: &on}
 		chPartial := &model.Channel{Id: 4102, Type: constant.ChannelTypeOpenAI, Name: "alpha-partial", Key: "sk-secret-p1\nsk-secret-p2", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra,gpt-6.1-sol", Group: "vip", Priority: &lowPrio, AutoBan: &on, ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModeRandom}}
 		chHealthy := &model.Channel{Id: 4103, Type: constant.ChannelTypeOpenAI, Name: "alpha-ok", Key: "sk-secret-ok", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra", Group: "vip", Priority: &lowPrio, AutoBan: &on}
 		chUnprotected := &model.Channel{Id: 4104, Type: constant.ChannelTypeOpenAI, Name: "beta-off", Key: "sk-secret-off", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra", Group: "beta", Priority: &lowPrio, AutoBan: &off}
@@ -814,11 +815,15 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		require.True(t, PrepareChannelCircuit(c2, chPartial, "gpt-6.1-sol"))
 		FinishChannelCircuit(c2, types.NewOpenAIError(errors.New("rate limited"), "upstream", http.StatusTooManyRequests), false)
 
-		// Record one healthy call on chHealthy so its window stats are populated.
+		// Record one healthy call and one model-level 502 failure on chHealthy so window stats aggregate across scopes.
 		c3, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c3.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		require.True(t, PrepareChannelCircuit(c3, chHealthy, "gpt-6.3-astra"))
 		FinishChannelCircuit(c3, nil, true)
+		c4, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c4.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(c4, chHealthy, "gpt-6.3-astra"))
+		FinishChannelCircuit(c4, types.NewOpenAIError(errors.New("bad gateway"), "upstream", http.StatusBadGateway), false)
 
 		overview := InspectChannelCircuits([]*model.Channel{chUnprotected, chDisabled, chHealthy, chPartial, chOpen})
 		require.NotNil(t, overview)
@@ -844,6 +849,7 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.Equal(t, 1, vip.HealthyCount)
 		require.Len(t, vip.Channels, 3)
 		assert.Equal(t, chOpen.Id, vip.Channels[0].ID)
+		assert.Equal(t, "tasksetly", vip.Channels[0].Tag)
 		assert.Equal(t, "open", vip.Channels[0].HealthState)
 		assert.Greater(t, vip.Channels[0].NextRetryInMs, int64(0))
 		assert.Equal(t, chPartial.Id, vip.Channels[1].ID)
@@ -859,8 +865,18 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.True(t, sawModel, "model hash must decode back to gpt-6.1-sol")
 		assert.Equal(t, chHealthy.Id, vip.Channels[2].ID)
 		assert.Equal(t, "healthy", vip.Channels[2].HealthState)
-		assert.Equal(t, 1, vip.Channels[2].WindowTotal)
-		assert.Equal(t, 0, vip.Channels[2].WindowFailed)
+		assert.Equal(t, 2, vip.Channels[2].WindowTotal)
+		assert.Equal(t, 1, vip.Channels[2].WindowFailed)
+		assert.Equal(t, 1, vip.Channels[2].MaxStreak)
+
+		// Turning off protection on a tripped channel must not advertise NextRetryInMs.
+		chOpenDisabled := *chOpen
+		chOpenDisabled.AutoBan = &off
+		unprotectedView := InspectChannelCircuits([]*model.Channel{&chOpenDisabled})
+		require.Len(t, unprotectedView.Groups, 2)
+		assert.Equal(t, "unprotected", unprotectedView.Groups[0].Channels[0].HealthState)
+		assert.Zero(t, unprotectedView.Groups[0].Channels[0].NextRetryAtMs)
+		assert.Zero(t, unprotectedView.Groups[0].Channels[0].NextRetryInMs)
 
 		// Verify memory clear.
 		ClearChannelCircuit(chOpen.Id)
@@ -908,5 +924,11 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.Equal(t, "redis", afterRedisReset.StorageBackend)
 		assert.Equal(t, "healthy", afterRedisReset.Groups[0].Channels[0].HealthState)
 		assert.Empty(t, afterRedisReset.Groups[0].Channels[0].ActiveScopes)
+
+		// Read-only Redis inspect failures must fall back to memory without tripping the live relay Redis circuit.
+		mini.Close()
+		fallbackView := InspectChannelCircuits([]*model.Channel{chOpen})
+		assert.Equal(t, "memory", fallbackView.StorageBackend)
+		assert.Zero(t, circuitRedisUnavailableUntil.Load())
 	})
 }

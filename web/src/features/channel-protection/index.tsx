@@ -133,15 +133,29 @@ export function ChannelProtectionPage(props: ChannelProtectionPageProps) {
   })
 
   const overview = statusQuery.data
+  const effectiveSelectedGroup = useMemo(() => {
+    if (selectedGroup === 'all') return 'all'
+    if (!overview) return selectedGroup
+    return overview.groups.some((group) => group.group === selectedGroup)
+      ? selectedGroup
+      : 'all'
+  }, [overview, selectedGroup])
+
   const filteredGroups = useMemo(() => {
     if (!overview) return []
     return filterCircuitGroups(overview.groups, {
       query: searchQuery,
-      group: selectedGroup,
+      group: effectiveSelectedGroup,
       health: healthFilter,
       protectedOnly,
     })
-  }, [overview, searchQuery, selectedGroup, healthFilter, protectedOnly])
+  }, [
+    overview,
+    searchQuery,
+    effectiveSelectedGroup,
+    healthFilter,
+    protectedOnly,
+  ])
 
   const allExpanded =
     filteredGroups.length > 0 &&
@@ -360,7 +374,7 @@ export function ChannelProtectionPage(props: ChannelProtectionPageProps) {
           <NativeSelect
             id='circuit-group-filter'
             aria-label={t('Filter by group')}
-            value={selectedGroup}
+            value={effectiveSelectedGroup}
             onChange={(e) => setSelectedGroup(e.target.value)}
             className='w-auto min-w-[150px]'
           >
