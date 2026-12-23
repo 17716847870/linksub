@@ -115,11 +115,24 @@ func PrepareChannelCircuit(c *gin.Context, channel *model.Channel, modelName str
 	return false
 }
 
-func channelCircuitIdentity(channel *model.Channel, modelName string) (string, string, circuitLimits) {
+func currentChannelCircuitLimits() circuitLimits {
 	policy := model.CurrentRequestPolicy()
-	limits := circuitLimits{Window: int64(policy.ChannelFailureWindowSeconds) * 1000, Threshold: policy.ChannelFailureThreshold, MinSamples: policy.ChannelFailureMinSamples, Rate: policy.ChannelFailureRatePercent, Base: int64(policy.ChannelCircuitBaseCooldownSeconds) * 1000, Max: int64(policy.ChannelCircuitMaxCooldownSeconds) * 1000}
+	return circuitLimits{
+		Window:     int64(policy.ChannelFailureWindowSeconds) * 1000,
+		Threshold:  policy.ChannelFailureThreshold,
+		MinSamples: policy.ChannelFailureMinSamples,
+		Rate:       policy.ChannelFailureRatePercent,
+		Base:       int64(policy.ChannelCircuitBaseCooldownSeconds) * 1000,
+		Max:        int64(policy.ChannelCircuitMaxCooldownSeconds) * 1000,
+	}
+}
+
+func channelCircuitPrefix(channel *model.Channel, limits circuitLimits) string {
 	fingerprint := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%v|%s|%v|%s", channel.Type, channel.GetBaseURL(), channel.Key, limits, channel.GetSetting().Proxy, channel.GetHeaderOverride(), channel.OtherInfo)))
-	prefix := fmt.Sprintf("channel_circuit:v1:{%d}:%x:", channel.Id, fingerprint[:12])
+	return fmt.Sprintf("channel_circuit:v1:{%d}:%x:", channel.Id, fingerprint[:12])
+}
+
+func channelCircuitModelHash(channel *model.Channel, modelName string) string {
 	healthModel := modelName
 	var mapping map[string]string
 	if common.UnmarshalJsonStr(channel.GetModelMapping(), &mapping) == nil {
@@ -131,7 +144,12 @@ func channelCircuitIdentity(channel *model.Channel, modelName string) (string, s
 		healthModel = normalized
 	}
 	modelHash := sha256.Sum256([]byte(healthModel))
-	return prefix, hex.EncodeToString(modelHash[:12]), limits
+	return hex.EncodeToString(modelHash[:12])
+}
+
+func channelCircuitIdentity(channel *model.Channel, modelName string) (string, string, circuitLimits) {
+	limits := currentChannelCircuitLimits()
+	return channelCircuitPrefix(channel, limits), channelCircuitModelHash(channel, modelName), limits
 }
 
 func PrepareLockedChannelCircuit(c *gin.Context, channel *model.Channel, modelName, key string, index int) bool {

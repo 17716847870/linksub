@@ -40,6 +40,7 @@ import {
   Rocket,
   ServerCog,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Ticket,
@@ -207,6 +208,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+          },
+          {
+            title: t('Dynamic Protection'),
+            url: '/channel-protection',
+            icon: ShieldAlert,
           },
           {
             title: t('Models'),

@@ -63,6 +63,8 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/default_base_urls", permission: authz.ChannelRead, handler: controller.GetChannelDefaultBaseURLs},
 	{method: http.MethodGet, path: "/models_enabled", permission: authz.ChannelRead, handler: controller.EnabledListModels},
 	{method: http.MethodGet, path: "/ops", permission: authz.ChannelRead, handler: controller.GetChannelOps},
+	{method: http.MethodGet, path: "/circuit/status", permission: authz.ChannelRead, handler: controller.GetChannelCircuitStatus},
+	{method: http.MethodPost, path: "/:id/circuit/reset", permission: authz.ChannelOperate, handler: controller.ResetChannelCircuit},
 	{method: http.MethodGet, path: "/group", permission: authz.ChannelRead, handler: controller.GetChannelGroup},
 	{method: http.MethodPost, path: "/group", permission: authz.ChannelSensitiveWrite, handler: controller.CreateChannelGroup},
 	{method: http.MethodPut, path: "/group", permission: authz.ChannelWrite, handler: controller.UpdateChannelGroup},

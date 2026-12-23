@@ -321,9 +321,149 @@ func (store *circuitMemory) clearChannel(channelID int) {
 	}
 }
 
-// ClearChannelCircuit removes process-local dynamic circuit state for a
-// channel (for example after an administrator explicitly re-enables it).
-// Redis-backed clusters also rotate the circuit namespace via channel.OtherInfo.
+// ClearChannelCircuit removes both process-local and Redis dynamic circuit state
+// for a channel (for example after an administrator explicitly resets protection
+// or re-enables the channel).
 func ClearChannelCircuit(channelID int) {
 	channelCircuits.clearChannel(channelID)
+	clearChannelCircuitRedis(channelID)
+}
+
+func clearChannelCircuitRedis(channelID int) {
+	if channelID <= 0 || !common.RedisEnabled || common.RDB == nil || time.Now().UnixMilli() < circuitRedisUnavailableUntil.Load() {
+		return
+	}
+	pattern := fmt.Sprintf("channel_circuit:v1:{%d}:*", channelID)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var cursor uint64
+	for range 200 {
+		keys, nextCursor, err := common.RDB.Scan(ctx, cursor, pattern, 200).Result()
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				common.SysError(common.LogText("dynamic channel protection Redis clear failed: %v", err))
+			}
+			return
+		}
+		if len(keys) > 0 {
+			if err := common.RDB.Del(ctx, keys...).Err(); err != nil && !errors.Is(err, context.Canceled) {
+				common.SysError(common.LogText("dynamic channel protection Redis delete failed: %v", err))
+				return
+			}
+		}
+		if nextCursor == 0 {
+			return
+		}
+		cursor = nextCursor
+	}
+}
+
+func (store *circuitMemory) snapshotByPrefix(prefixes map[string]int) map[string]*circuitState {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	result := make(map[string]*circuitState)
+	for key, state := range store.states {
+		if state == nil {
+			continue
+		}
+		if !matchesCircuitKeyPrefix(key, prefixes) {
+			continue
+		}
+		snapshot := *state
+		snapshot.Buckets = maps.Clone(state.Buckets)
+		snapshot.Active = maps.Clone(state.Active)
+		result[key] = &snapshot
+	}
+	return result
+}
+
+func matchesCircuitKeyPrefix(key string, prefixes map[string]int) bool {
+	if len(prefixes) == 0 {
+		return false
+	}
+	// Prefix format: channel_circuit:v1:{id}:{24-hex-fingerprint}:
+	rest, ok := strings.CutPrefix(key, "channel_circuit:v1:")
+	if !ok {
+		return false
+	}
+	firstColon := strings.IndexByte(rest, ':')
+	if firstColon <= 0 {
+		return false
+	}
+	secondColon := strings.IndexByte(rest[firstColon+1:], ':')
+	if secondColon <= 0 {
+		return false
+	}
+	prefix := key[:len("channel_circuit:v1:")+firstColon+1+secondColon+1]
+	_, matched := prefixes[prefix]
+	return matched
+}
+
+func snapshotChannelCircuitStates(prefixes map[string]int) (map[string]*circuitState, string) {
+	if len(prefixes) == 0 {
+		if common.RedisEnabled && common.RDB != nil && time.Now().UnixMilli() >= circuitRedisUnavailableUntil.Load() {
+			return map[string]*circuitState{}, "redis"
+		}
+		return map[string]*circuitState{}, "memory"
+	}
+	if common.RedisEnabled && common.RDB != nil && time.Now().UnixMilli() >= circuitRedisUnavailableUntil.Load() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var matchedKeys []string
+		var cursor uint64
+		scanFailed := false
+		for range 500 {
+			keys, nextCursor, err := common.RDB.Scan(ctx, cursor, "channel_circuit:v1:*", 500).Result()
+			if err != nil {
+				scanFailed = true
+				circuitRedisUnavailableUntil.Store(time.Now().Add(5 * time.Second).UnixMilli())
+				if !errors.Is(err, context.Canceled) {
+					common.SysError(common.LogText("dynamic channel protection Redis inspect failed: %v", err))
+				}
+				break
+			}
+			for _, key := range keys {
+				if matchesCircuitKeyPrefix(key, prefixes) {
+					matchedKeys = append(matchedKeys, key)
+				}
+			}
+			if nextCursor == 0 {
+				break
+			}
+			cursor = nextCursor
+		}
+		if !scanFailed {
+			states := make(map[string]*circuitState, len(matchedKeys))
+			const chunkSize = 200
+			mgetFailed := false
+			for start := 0; start < len(matchedKeys); start += chunkSize {
+				end := min(start+chunkSize, len(matchedKeys))
+				chunk := matchedKeys[start:end]
+				values, err := common.RDB.MGet(ctx, chunk...).Result()
+				if err != nil {
+					mgetFailed = true
+					circuitRedisUnavailableUntil.Store(time.Now().Add(5 * time.Second).UnixMilli())
+					if !errors.Is(err, context.Canceled) {
+						common.SysError(common.LogText("dynamic channel protection Redis MGET failed: %v", err))
+					}
+					break
+				}
+				for i, raw := range values {
+					str, ok := raw.(string)
+					if !ok || str == "" {
+						continue
+					}
+					var parsed circuitState
+					if err := common.Unmarshal([]byte(str), &parsed); err != nil {
+						continue
+					}
+					states[chunk[i]] = &parsed
+				}
+			}
+			if !mgetFailed {
+				return states, "redis"
+			}
+		}
+	}
+	return channelCircuits.snapshotByPrefix(prefixes), "memory"
 }

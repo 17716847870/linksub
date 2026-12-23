@@ -497,6 +497,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'channel.delete_batch': 'Batch deleted {{count}} channels',
   'channel.delete_disabled': 'Deleted all disabled channels ({{count}})',
   'channel.key_view': 'Viewed channel key {{name}} (ID: {{id}})',
+  'channel.circuit_reset':
+    'Reset dynamic protection state for channel {{name}} (ID: {{id}})',
   'channel.tag_disable': 'Disabled channels with tag {{tag}}',
   'channel.tag_enable': 'Enabled channels with tag {{tag}}',
   'channel.tag_edit': 'Edited channels with tag {{tag}}',

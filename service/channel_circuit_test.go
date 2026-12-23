@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
@@ -776,5 +777,136 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.Equal(t, vipHealthy.Id, selected.Id)
 		assert.Equal(t, "vip", selectedGroup)
 		AbandonChannelCircuit(reqCtx)
+	})
+
+	t.Run("InspectChannelCircuits groups statuses, decodes models/keys, and ClearChannelCircuit resets memory and Redis", func(t *testing.T) {
+		channelCircuits = circuitMemory{}
+		prevDB := model.DB
+		model.DB = nil
+		prevRedisEnabled, prevRDB := common.RedisEnabled, common.RDB
+		common.RedisEnabled = false
+		circuitRedisUnavailableUntil.Store(0)
+		t.Cleanup(func() {
+			channelCircuitBackground.Wait()
+			common.RedisEnabled, common.RDB = prevRedisEnabled, prevRDB
+			model.DB = prevDB
+			circuitRedisUnavailableUntil.Store(0)
+			channelCircuits = circuitMemory{}
+		})
+
+		on, off := 1, 0
+		highPrio, lowPrio := int64(10), int64(0)
+		chOpen := &model.Channel{Id: 4101, Type: constant.ChannelTypeOpenAI, Name: "alpha-open", Key: "sk-secret-open", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra,gpt-6.1-sol", Group: "vip,shared", Priority: &highPrio, AutoBan: &on}
+		chPartial := &model.Channel{Id: 4102, Type: constant.ChannelTypeOpenAI, Name: "alpha-partial", Key: "sk-secret-p1\nsk-secret-p2", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra,gpt-6.1-sol", Group: "vip", Priority: &lowPrio, AutoBan: &on, ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModeRandom}}
+		chHealthy := &model.Channel{Id: 4103, Type: constant.ChannelTypeOpenAI, Name: "alpha-ok", Key: "sk-secret-ok", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra", Group: "vip", Priority: &lowPrio, AutoBan: &on}
+		chUnprotected := &model.Channel{Id: 4104, Type: constant.ChannelTypeOpenAI, Name: "beta-off", Key: "sk-secret-off", Status: common.ChannelStatusEnabled, Models: "gpt-6.3-astra", Group: "beta", Priority: &lowPrio, AutoBan: &off}
+		chDisabled := &model.Channel{Id: 4105, Type: constant.ChannelTypeOpenAI, Name: "beta-disabled", Key: "sk-secret-dis", Status: common.ChannelStatusManuallyDisabled, Models: "gpt-6.3-astra", Group: "beta", Priority: &lowPrio, AutoBan: &on}
+
+		// Trip chOpen on key scope (401 -> single-key channel => health_state "open").
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(c1, chOpen, "gpt-6.3-astra"))
+		FinishChannelCircuit(c1, types.NewOpenAIError(errors.New("bad api key"), "upstream", http.StatusUnauthorized), false)
+
+		// Trip chPartial only on model gpt-6.1-sol (429 -> model/key_model open => "partial_open").
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(c2, chPartial, "gpt-6.1-sol"))
+		FinishChannelCircuit(c2, types.NewOpenAIError(errors.New("rate limited"), "upstream", http.StatusTooManyRequests), false)
+
+		// Record one healthy call on chHealthy so its window stats are populated.
+		c3, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c3.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		require.True(t, PrepareChannelCircuit(c3, chHealthy, "gpt-6.3-astra"))
+		FinishChannelCircuit(c3, nil, true)
+
+		overview := InspectChannelCircuits([]*model.Channel{chUnprotected, chDisabled, chHealthy, chPartial, chOpen})
+		require.NotNil(t, overview)
+		assert.True(t, overview.GlobalEnabled)
+		assert.Equal(t, "memory", overview.StorageBackend)
+		assert.Equal(t, 5, overview.TotalChannels)
+		assert.Equal(t, 3, overview.ProtectedChannels)
+		assert.Equal(t, 1, overview.HealthyChannels)
+		assert.Equal(t, 2, overview.ImpactedChannels)
+		assert.Equal(t, 1, overview.UnprotectedChannels)
+		assert.Equal(t, 1, overview.DisabledChannels)
+		assert.Equal(t, 3, overview.TotalGroups)
+
+		// Impacted groups sort first ("vip" has 2 impacted, "shared" has 1 impacted, "beta" has 0).
+		require.Len(t, overview.Groups, 3)
+		assert.Equal(t, "vip", overview.Groups[0].Group)
+		assert.Equal(t, "shared", overview.Groups[1].Group)
+		assert.Equal(t, "beta", overview.Groups[2].Group)
+
+		vip := overview.Groups[0]
+		assert.Equal(t, 1, vip.OpenCount)
+		assert.Equal(t, 1, vip.PartialCount)
+		assert.Equal(t, 1, vip.HealthyCount)
+		require.Len(t, vip.Channels, 3)
+		assert.Equal(t, chOpen.Id, vip.Channels[0].ID)
+		assert.Equal(t, "open", vip.Channels[0].HealthState)
+		assert.Greater(t, vip.Channels[0].NextRetryInMs, int64(0))
+		assert.Equal(t, chPartial.Id, vip.Channels[1].ID)
+		assert.Equal(t, "partial_open", vip.Channels[1].HealthState)
+		require.NotEmpty(t, vip.Channels[1].ActiveScopes)
+		var sawModel bool
+		for _, sc := range vip.Channels[1].ActiveScopes {
+			if slices.Contains(sc.Models, "gpt-6.1-sol") {
+				sawModel = true
+			}
+			assert.NotContains(t, sc.KeyHash, "sk-secret")
+		}
+		assert.True(t, sawModel, "model hash must decode back to gpt-6.1-sol")
+		assert.Equal(t, chHealthy.Id, vip.Channels[2].ID)
+		assert.Equal(t, "healthy", vip.Channels[2].HealthState)
+		assert.Equal(t, 1, vip.Channels[2].WindowTotal)
+		assert.Equal(t, 0, vip.Channels[2].WindowFailed)
+
+		// Verify memory clear.
+		ClearChannelCircuit(chOpen.Id)
+		afterMemReset := InspectChannelCircuits([]*model.Channel{chOpen})
+		require.Len(t, afterMemReset.Groups, 2)
+		for _, grp := range afterMemReset.Groups {
+			require.Len(t, grp.Channels, 1)
+			assert.Equal(t, "healthy", grp.Channels[0].HealthState)
+			assert.Empty(t, grp.Channels[0].ActiveScopes)
+		}
+
+		// Verify Redis SCAN/MGET inspection and ClearChannelCircuit Redis deletion via miniredis.
+		mini := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		common.RDB = rdb
+		common.RedisEnabled = true
+		circuitRedisUnavailableUntil.Store(0)
+
+		limits := currentChannelCircuitLimits()
+		prefix := channelCircuitPrefix(chOpen, limits)
+		modelHash := channelCircuitModelHash(chOpen, "gpt-6.3-astra")
+		nowMs := time.Now().UnixMilli()
+		encoded, err := common.Marshal(&circuitState{
+			Phase:   "open",
+			Until:   nowMs + 120000,
+			Level:   3,
+			Updated: nowMs,
+		})
+		require.NoError(t, err)
+		require.NoError(t, rdb.Set(context.Background(), prefix+"model:"+modelHash, string(encoded), time.Hour).Err())
+		// Stale fingerprint key from an older channel config must be ignored.
+		require.NoError(t, rdb.Set(context.Background(), "channel_circuit:v1:{4101}:000000000000000000000000:channel", string(encoded), time.Hour).Err())
+
+		redisView := InspectChannelCircuits([]*model.Channel{chOpen})
+		assert.Equal(t, "redis", redisView.StorageBackend)
+		require.Len(t, redisView.Groups, 2)
+		assert.Equal(t, "partial_open", redisView.Groups[0].Channels[0].HealthState)
+		require.Len(t, redisView.Groups[0].Channels[0].ActiveScopes, 1)
+		assert.Equal(t, []string{"gpt-6.3-astra"}, redisView.Groups[0].Channels[0].ActiveScopes[0].Models)
+		assert.Equal(t, 3, redisView.Groups[0].Channels[0].ActiveScopes[0].Level)
+
+		ClearChannelCircuit(chOpen.Id)
+		afterRedisReset := InspectChannelCircuits([]*model.Channel{chOpen})
+		assert.Equal(t, "redis", afterRedisReset.StorageBackend)
+		assert.Equal(t, "healthy", afterRedisReset.Groups[0].Channels[0].HealthState)
+		assert.Empty(t, afterRedisReset.Groups[0].Channels[0].ActiveScopes)
 	})
 }

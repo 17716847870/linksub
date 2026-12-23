@@ -35,6 +35,7 @@ import { Route as RankingsIndexRouteImport } from './routes/rankings/index'
 import { Route as SetupIndexRouteImport } from './routes/setup/index'
 import { Route as authUserResetRouteImport } from './routes/(auth)/user/reset'
 import { Route as AuthenticatedAdminDashboardIndexRouteImport } from './routes/_authenticated/admin-dashboard/index'
+import { Route as AuthenticatedChannelProtectionIndexRouteImport } from './routes/_authenticated/channel-protection/index'
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
 import { Route as AuthenticatedChatRecordsIndexRouteImport } from './routes/_authenticated/chat-records/index'
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
@@ -211,6 +212,12 @@ const AuthenticatedAdminDashboardIndexRoute =
   AuthenticatedAdminDashboardIndexRouteImport.update({
     id: '/admin-dashboard/',
     path: '/admin-dashboard/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedChannelProtectionIndexRoute =
+  AuthenticatedChannelProtectionIndexRouteImport.update({
+    id: '/channel-protection/',
+    path: '/channel-protection/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedChannelsIndexRoute =
@@ -524,6 +531,7 @@ export interface FileRoutesByFullPath {
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/admin-dashboard/': typeof AuthenticatedAdminDashboardIndexRoute
+  '/channel-protection/': typeof AuthenticatedChannelProtectionIndexRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
   '/chat-records/': typeof AuthenticatedChatRecordsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
@@ -596,6 +604,7 @@ export interface FileRoutesByTo {
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/admin-dashboard': typeof AuthenticatedAdminDashboardIndexRoute
+  '/channel-protection': typeof AuthenticatedChannelProtectionIndexRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
   '/chat-records': typeof AuthenticatedChatRecordsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
@@ -672,6 +681,7 @@ export interface FileRoutesById {
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/admin-dashboard/': typeof AuthenticatedAdminDashboardIndexRoute
+  '/_authenticated/channel-protection/': typeof AuthenticatedChannelProtectionIndexRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
   '/_authenticated/chat-records/': typeof AuthenticatedChatRecordsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
@@ -747,6 +757,7 @@ export interface FileRouteTypes {
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/admin-dashboard/'
+    | '/channel-protection/'
     | '/channels/'
     | '/chat-records/'
     | '/dashboard/'
@@ -819,6 +830,7 @@ export interface FileRouteTypes {
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/admin-dashboard'
+    | '/channel-protection'
     | '/channels'
     | '/chat-records'
     | '/dashboard'
@@ -894,6 +906,7 @@ export interface FileRouteTypes {
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/admin-dashboard/'
+    | '/_authenticated/channel-protection/'
     | '/_authenticated/channels/'
     | '/_authenticated/chat-records/'
     | '/_authenticated/dashboard/'
@@ -1137,6 +1150,13 @@ declare module '@tanstack/react-router' {
       path: '/admin-dashboard'
       fullPath: '/admin-dashboard/'
       preLoaderRoute: typeof AuthenticatedAdminDashboardIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/channel-protection/': {
+      id: '/_authenticated/channel-protection/'
+      path: '/channel-protection'
+      fullPath: '/channel-protection/'
+      preLoaderRoute: typeof AuthenticatedChannelProtectionIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/channels/': {
@@ -1571,6 +1591,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedAdminDashboardIndexRoute: typeof AuthenticatedAdminDashboardIndexRoute
+  AuthenticatedChannelProtectionIndexRoute: typeof AuthenticatedChannelProtectionIndexRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
   AuthenticatedChatRecordsIndexRoute: typeof AuthenticatedChatRecordsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
@@ -1607,6 +1628,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedAdminDashboardIndexRoute: AuthenticatedAdminDashboardIndexRoute,
+  AuthenticatedChannelProtectionIndexRoute:
+    AuthenticatedChannelProtectionIndexRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
   AuthenticatedChatRecordsIndexRoute: AuthenticatedChatRecordsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
