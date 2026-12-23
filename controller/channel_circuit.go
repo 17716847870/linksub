@@ -35,7 +35,10 @@ func ResetChannelCircuit(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	service.ClearChannelCircuit(id)
+	if err := service.ClearChannelCircuit(id); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	recordManageAudit(c, "channel.circuit_reset", map[string]any{
 		"id":   id,
 		"name": channel.Name,

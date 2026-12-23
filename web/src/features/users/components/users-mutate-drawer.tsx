@@ -199,11 +199,11 @@ export function UsersMutateDrawer({
       const seenGroups = new Set<string>()
       for (const row of data.group_channel_bindings) {
         const normalizedGroup = row.group.trim()
-        if (!normalizedGroup || row.channel_id <= 0) {
+        if (!normalizedGroup || row.channels.length === 0) {
           form.setError('group_channel_bindings', {
             type: 'manual',
             message: t(
-              'Please select both a group and a channel for each rule.'
+              'Please select a group and at least one channel for each rule.'
             ),
           })
           return
@@ -216,6 +216,37 @@ export function UsersMutateDrawer({
           return
         }
         seenGroups.add(normalizedGroup)
+        const seenChannels = new Set<number>()
+        for (const item of row.channels) {
+          if (item.channel_id <= 0) {
+            form.setError('group_channel_bindings', {
+              type: 'manual',
+              message: t(
+                'Please select both a group and a channel for each rule.'
+              ),
+            })
+            return
+          }
+          if (seenChannels.has(item.channel_id)) {
+            form.setError('group_channel_bindings', {
+              type: 'manual',
+              message: t('Duplicate channel in the same group is not allowed.'),
+            })
+            return
+          }
+          if (
+            !Number.isInteger(item.weight) ||
+            item.weight < 1 ||
+            item.weight > 10000
+          ) {
+            form.setError('group_channel_bindings', {
+              type: 'manual',
+              message: t('Channel weight must be between 1 and 10000.'),
+            })
+            return
+          }
+          seenChannels.add(item.channel_id)
+        }
       }
     }
 

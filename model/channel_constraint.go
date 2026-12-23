@@ -9,6 +9,7 @@ import (
 
 var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterDynamicProtection,
+	dto.FilterUserGroupAllowlist,
 	dto.FilterRequestPath,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
@@ -93,6 +94,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 	switch filter.Kind {
 	case dto.FilterDynamicProtection:
 		return !slices.Contains(filter.ExcludedChannelIDs, ch.Id)
+	case dto.FilterUserGroupAllowlist:
+		return slices.Contains(filter.AllowedChannelIDs, ch.Id)
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true

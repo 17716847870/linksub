@@ -417,6 +417,9 @@ func migrateDB() error {
 	if err := EnsureChatRecordTableOptimizations(); err != nil {
 		return err
 	}
+	if err := EnsureUserGroupChannelSchema(DB); err != nil {
+		return fmt.Errorf("ensure user_group_channels schema: %w", err)
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err

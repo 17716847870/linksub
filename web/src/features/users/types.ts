@@ -32,6 +32,23 @@ export type UserStatus = z.infer<typeof userStatusSchema>
 export const userRoleSchema = z.number()
 export type UserRole = z.infer<typeof userRoleSchema>
 
+export const userGroupChannelBindingSchema = z.object({
+  channel_id: z.number().int().positive(),
+  weight: z.number().int().min(1).max(10000).default(1),
+})
+export type UserGroupChannelBinding = z.infer<
+  typeof userGroupChannelBindingSchema
+>
+
+export const userGroupChannelBindingsMapSchema = z.record(
+  z.string(),
+  z.union([z.number().int().positive(), z.array(userGroupChannelBindingSchema)])
+)
+export type UserGroupChannelBindingsMap = Record<
+  string,
+  UserGroupChannelBinding[]
+>
+
 export const userSchema = z.object({
   id: z.number(),
   username: z.string(),
@@ -62,7 +79,7 @@ export const userSchema = z.object({
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
-  group_channel_bindings: z.record(z.string(), z.number()).optional(),
+  group_channel_bindings: userGroupChannelBindingsMapSchema.optional(),
   login_locked: z.boolean().optional(),
   login_lockout_seconds: z.number().optional(),
 })
@@ -138,7 +155,7 @@ export interface UserFormData {
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
-  group_channel_bindings?: Record<string, number>
+  group_channel_bindings?: UserGroupChannelBindingsMap
 }
 
 export type ManageUserAction =

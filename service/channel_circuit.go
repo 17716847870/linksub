@@ -128,7 +128,7 @@ func currentChannelCircuitLimits() circuitLimits {
 }
 
 func channelCircuitPrefix(channel *model.Channel, limits circuitLimits) string {
-	fingerprint := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%v|%s|%v|%s", channel.Type, channel.GetBaseURL(), channel.Key, limits, channel.GetSetting().Proxy, channel.GetHeaderOverride(), channel.OtherInfo)))
+	fingerprint := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s|%v|%s|%v", channel.Type, channel.GetBaseURL(), channel.Key, limits, channel.GetSetting().Proxy, channel.GetHeaderOverride())))
 	return fmt.Sprintf("channel_circuit:v1:{%d}:%x:", channel.Id, fingerprint[:12])
 }
 
@@ -247,10 +247,13 @@ func PrepareChannelCircuitKey(c *gin.Context, channel *model.Channel, modelName,
 	if requestID == "" {
 		requestID = token
 	}
+	// Share one sample per request across scopes so concurrent warmups preserve
+	// the configured percentage instead of multiplying independent gates.
+	sum := sha256.Sum256([]byte(requestID))
+	sample := int(binary.BigEndian.Uint32(sum[:4]) % 100)
 	samples := make([]int, len(scopeKeys))
-	for i, scope := range scopeKeys {
-		sum := sha256.Sum256([]byte(requestID + scope))
-		samples[i] = int(binary.BigEndian.Uint32(sum[:4]) % 100)
+	for i := range scopeKeys {
+		samples[i] = sample
 	}
 	command := circuitCommand{Op: "acquire", Token: token, Samples: samples, Limits: limits, Jitter: rand.IntN(41)}
 	result := executeChannelCircuits(scopeKeys, command)
@@ -383,21 +386,66 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 		if isEndpointDispatchForbidden(message) {
 			return 0, 0
 		}
-		return 4, 3
+		if isExplicitPermissionDenied(err, message) {
+			return 4, 3
+		}
+		return 2, 3
 	}
-	if strings.Contains(message, "model_not_found") {
+	if strings.Contains(message, "model_not_found") || (err != nil && strings.ToLower(string(err.GetErrorCode())) == "model_not_found") {
 		return 4, 2
 	}
 	if status == 404 {
 		if isUserResourceNotFound(c, message) {
 			return 0, 0
 		}
-		return 4, 2
+		if isExplicitModelNotFound(err, message) {
+			return 4, 2
+		}
+		return 2, 2
 	}
 	if status >= 500 && status <= 599 {
 		return 2, 2
 	}
 	return 0, 0
+}
+
+func isExplicitPermissionDenied(err *types.NewAPIError, message string) bool {
+	if err != nil {
+		code := strings.ToLower(string(err.GetErrorCode()))
+		if code == "permission_denied" || code == "permission_error" || code == "forbidden_model" {
+			return true
+		}
+	}
+	for _, token := range []string{
+		"permission_denied",
+		"permission_error",
+		"does not have access",
+		"do not have access",
+		"no access to model",
+		"model access",
+		"access to this model",
+		"not authorized to access",
+		"unauthorized access",
+	} {
+		if strings.Contains(message, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitModelNotFound(err *types.NewAPIError, message string) bool {
+	if err != nil && strings.ToLower(string(err.GetErrorCode())) == "model_not_found" {
+		return true
+	}
+	if strings.Contains(message, "model_not_found") ||
+		strings.Contains(message, "model not found") ||
+		strings.Contains(message, "no such model") ||
+		strings.Contains(message, "unknown model") {
+		return true
+	}
+	return strings.Contains(message, "model") &&
+		(strings.Contains(message, "does not exist") || strings.Contains(message, "not exist"))
 }
 
 func isEndpointDispatchForbidden(message string) bool {
@@ -565,7 +613,8 @@ func DynamicChannelRetryDecision(c *gin.Context, err *types.NewAPIError) (Policy
 		return stop, true
 	}
 	var op *net.OpError
-	if errors.As(err, &op) && op.Op == "dial" {
+	var dnsErr *net.DNSError
+	if (errors.As(err, &op) && op.Op == "dial") || errors.As(err, &dnsErr) {
 		return PolicyDecision{}, false
 	}
 	if err.GetErrorCode() == types.ErrorCodeDoRequestFailed {
@@ -586,7 +635,7 @@ func DynamicChannelRetryDecision(c *gin.Context, err *types.NewAPIError) (Policy
 	}
 	if status == 401 || status == 403 || status == 404 || status == 429 ||
 		status == 500 || status == 502 || status == 503 || status == 504 ||
-		(status >= 520 && status <= 529) {
+		(status >= 520 && status <= 530) {
 		return PolicyDecision{}, false
 	}
 	return stop, true

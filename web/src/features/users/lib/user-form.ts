@@ -27,15 +27,22 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import type { UserFormData, User } from '../types'
+import type { UserFormData, User, UserGroupChannelBindingsMap } from '../types'
 
 // ============================================================================
 // Form Schema
 // ============================================================================
 
+export const groupChannelItemSchema = z.object({
+  channel_id: z.number().int().nonnegative(),
+  weight: z.number().int().min(1).max(10000),
+})
+
+export type GroupChannelItem = z.infer<typeof groupChannelItemSchema>
+
 export const groupChannelBindingRowSchema = z.object({
   group: z.string(),
-  channel_id: z.number().int().nonnegative(),
+  channels: z.array(groupChannelItemSchema),
 })
 
 export type GroupChannelBindingRow = z.infer<
@@ -113,11 +120,18 @@ export function transformFormDataToPayload(
     payload.group = data.group
     payload.remark = data.remark || undefined
     payload.id = userId
-    const bindings: Record<string, number> = {}
+    const bindings: UserGroupChannelBindingsMap = {}
     for (const row of data.group_channel_bindings ?? []) {
       const normalizedGroup = row.group.trim()
-      if (normalizedGroup && row.channel_id > 0) {
-        bindings[normalizedGroup] = row.channel_id
+      if (!normalizedGroup) continue
+      const items = row.channels
+        .filter((item) => item.channel_id > 0)
+        .map((item) => ({
+          channel_id: item.channel_id,
+          weight: Math.min(Math.max(Math.trunc(item.weight) || 1, 1), 10000),
+        }))
+      if (items.length > 0) {
+        bindings[normalizedGroup] = items
       }
     }
     payload.group_channel_bindings = bindings
@@ -135,9 +149,23 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
   const bindings: GroupChannelBindingRow[] = Object.entries(
     user.group_channel_bindings ?? {}
   )
-    .filter(([group, channelId]) => group.trim() !== '' && channelId > 0)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([group, channel_id]) => ({ group, channel_id }))
+    .map(([group, rawValue]) => {
+      const normalizedGroup = group.trim()
+      if (!normalizedGroup) return null
+      const rawItems = Array.isArray(rawValue)
+        ? rawValue
+        : [{ channel_id: rawValue, weight: 1 }]
+      const channels = rawItems
+        .filter((item) => item.channel_id > 0)
+        .map((item) => ({
+          channel_id: item.channel_id,
+          weight: Math.min(Math.max(Math.trunc(item.weight) || 1, 1), 10000),
+        }))
+      if (channels.length === 0) return null
+      return { group: normalizedGroup, channels }
+    })
+    .filter((entry): entry is GroupChannelBindingRow => entry !== null)
+    .sort((a, b) => a.group.localeCompare(b.group))
 
   return {
     username: user.username,

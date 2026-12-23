@@ -276,6 +276,9 @@ func TestDynamicCircuitClassification(t *testing.T) {
 		{"previous response missing", types.NewOpenAIError(errors.New("Previous response with id 'resp_123' not found"), "upstream", 404), 0, 0},
 		{"file not found", types.NewOpenAIError(errors.New("No such file: file-abc"), "upstream", 404), 0, 0},
 		{"permission", types.NewOpenAIError(errors.New("no model access"), "permission_denied", 403), 4, 3},
+		{"ambiguous 403", types.NewOpenAIError(errors.New("forbidden by upstream waf"), "upstream", 403), 2, 3},
+		{"ambiguous 404", types.NewOpenAIError(errors.New("upstream route unavailable"), "upstream", 404), 2, 2},
+		{"explicit model missing phrase", types.NewOpenAIError(errors.New("The model gpt-x does not exist"), "upstream", 404), 4, 2},
 		{"endpoint dispatch forbidden", types.NewOpenAIError(errors.New("This group does not allow /v1/messages dispatch"), "unknown_error", 403), 0, 0},
 		{"rate limit", types.NewOpenAIError(errors.New("rate limit"), "rate_limit", 429), 3, 3},
 		{"out of credit", types.NewOpenAIError(errors.New("quota exhausted"), "insufficient_quota", 429), 4, 1},
@@ -525,6 +528,10 @@ func TestDynamicCircuitSafeRetry(t *testing.T) {
 	assert.False(t, handled, "non-2xx upstream status still overrides remapped error status")
 	_, handled = DynamicChannelRetryDecision(c, types.NewError(&net.OpError{Op: "dial", Err: errors.New("refused")}, types.ErrorCodeDoRequestFailed))
 	assert.False(t, handled)
+	_, handled = DynamicChannelRetryDecision(c, types.NewError(&net.DNSError{Err: "no such host", Name: "upstream.invalid"}, types.ErrorCodeDoRequestFailed))
+	assert.False(t, handled, "pre-connect DNS failures must remain retryable")
+	_, handled = DynamicChannelRetryDecision(c, types.NewOpenAIError(errors.New("origin error"), "upstream", 530))
+	assert.False(t, handled, "Cloudflare 530 must remain retryable")
 	c.Set("auto_ban", false)
 	_, handled = DynamicChannelRetryDecision(c, types.NewError(errors.New("unknown"), types.ErrorCodeDoRequestFailed))
 	assert.False(t, handled, "channel opt-out bypasses new retry policy")
@@ -689,7 +696,7 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		require.False(t, PrepareChannelCircuit(c2, ch, "gpt-test"))
 
-		ClearChannelCircuit(ch.Id)
+		require.NoError(t, ClearChannelCircuit(ch.Id))
 		assert.True(t, PrepareChannelCircuit(c2, ch, "gpt-test"))
 		AbandonChannelCircuit(c2)
 	})
@@ -879,7 +886,7 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.Zero(t, unprotectedView.Groups[0].Channels[0].NextRetryInMs)
 
 		// Verify memory clear.
-		ClearChannelCircuit(chOpen.Id)
+		require.NoError(t, ClearChannelCircuit(chOpen.Id))
 		afterMemReset := InspectChannelCircuits([]*model.Channel{chOpen})
 		require.Len(t, afterMemReset.Groups, 2)
 		for _, grp := range afterMemReset.Groups {
@@ -919,16 +926,147 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.Equal(t, []string{"gpt-6.3-astra"}, redisView.Groups[0].Channels[0].ActiveScopes[0].Models)
 		assert.Equal(t, 3, redisView.Groups[0].Channels[0].ActiveScopes[0].Level)
 
-		ClearChannelCircuit(chOpen.Id)
+		require.NoError(t, ClearChannelCircuit(chOpen.Id))
 		afterRedisReset := InspectChannelCircuits([]*model.Channel{chOpen})
 		assert.Equal(t, "redis", afterRedisReset.StorageBackend)
 		assert.Equal(t, "healthy", afterRedisReset.Groups[0].Channels[0].HealthState)
 		assert.Empty(t, afterRedisReset.Groups[0].Channels[0].ActiveScopes)
 
-		// Read-only Redis inspect failures must fall back to memory without tripping the live relay Redis circuit.
+		// ClearChannelCircuit must still attempt Redis deletion during circuitRedisUnavailableUntil backoff.
+		require.NoError(t, rdb.Set(context.Background(), prefix+"channel", string(encoded), time.Hour).Err())
+		circuitRedisUnavailableUntil.Store(time.Now().Add(time.Minute).UnixMilli())
+		require.NoError(t, ClearChannelCircuit(chOpen.Id))
+		exists, err := rdb.Exists(context.Background(), prefix+"channel").Result()
+		require.NoError(t, err)
+		assert.Zero(t, exists)
+		circuitRedisUnavailableUntil.Store(0)
+
+		// Read-only Redis inspect failures must fall back to memory without tripping the live relay Redis circuit,
+		// and ClearChannelCircuit must return the Redis error instead of claiming success.
 		mini.Close()
 		fallbackView := InspectChannelCircuits([]*model.Channel{chOpen})
 		assert.Equal(t, "memory", fallbackView.StorageBackend)
 		assert.Zero(t, circuitRedisUnavailableUntil.Load())
+		assert.Error(t, ClearChannelCircuit(chOpen.Id))
+	})
+
+	t.Run("directional half-open backoff, exponential outcome-4 cooldown, warmup resets, prefix stability, shared sampling, and status trip stats", func(t *testing.T) {
+		mini := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		prevRedisEnabled, prevRDB := common.RedisEnabled, common.RDB
+		common.RedisEnabled = true
+		common.RDB = rdb
+		circuitRedisUnavailableUntil.Store(0)
+		t.Cleanup(func() {
+			common.RedisEnabled, common.RDB = prevRedisEnabled, prevRDB
+			circuitRedisUnavailableUntil.Store(0)
+			channelCircuits = circuitMemory{}
+		})
+
+		limits := circuitLimits{Window: 60000, Threshold: 5, MinSamples: 20, Rate: 50, Base: 30000, Max: 600000}
+		for _, backend := range []string{"memory", "redis"} {
+			t.Run(backend, func(t *testing.T) {
+				var mem circuitMemory
+				prefix := "test:dir:{" + uuid.NewString() + "}:"
+				keys := []string{prefix + "channel", prefix + "key", prefix + "model", prefix + "km"}
+				run := func(cmd circuitCommand) circuitResult {
+					if backend == "memory" {
+						return mem.execute(keys, cmd)
+					}
+					encoded, err := common.Marshal(cmd)
+					require.NoError(t, err)
+					raw, err := rdb.Eval(context.Background(), channelCircuitScript, keys, string(encoded)).Text()
+					require.NoError(t, err)
+					// miniredis/gopher-lua encodes empty Lua tables as [] instead of {} unlike Redis cjson.
+					raw = strings.ReplaceAll(strings.ReplaceAll(raw, `"active":[]`, `"active":{}`), `"buckets":[]`, `"buckets":{}`)
+					var result circuitResult
+					require.NoError(t, common.Unmarshal([]byte(raw), &result))
+					return result
+				}
+
+				// 1. Outcome 4 uses exponential backoff (base * jitter) instead of jumping straight to Max.
+				res := run(circuitCommand{Op: "complete", Token: "t1", Now: 1_000_000, Outcomes: []int{0, 4, 0, 0}, Count: []bool{false, true, false, false}, Jitter: 20, Limits: limits})
+				require.Len(t, res.Events, 1)
+				assert.Equal(t, int64(1_030_000), res.Events[0].Until)
+				view := run(circuitCommand{Op: "view", Now: 1_000_000})
+				assert.Equal(t, 1, view.States[1].TripTotal)
+				assert.Equal(t, 1, view.States[1].TripFailed)
+				assert.Equal(t, 1, view.States[1].TripStreak)
+
+				// 2. Channel half-open probe must NOT re-open when only a finer key_model/model scope fails.
+				p2 := "test:dir2:{" + uuid.NewString() + "}:"
+				k2 := []string{p2 + "channel", p2 + "key", p2 + "model", p2 + "km"}
+				run2 := func(cmd circuitCommand) circuitResult {
+					if backend == "memory" {
+						return mem.execute(k2, cmd)
+					}
+					encoded, err := common.Marshal(cmd)
+					require.NoError(t, err)
+					raw, err := rdb.Eval(context.Background(), channelCircuitScript, k2, string(encoded)).Text()
+					require.NoError(t, err)
+					raw = strings.ReplaceAll(strings.ReplaceAll(raw, `"active":[]`, `"active":{}`), `"buckets":[]`, `"buckets":{}`)
+					var result circuitResult
+					require.NoError(t, common.Unmarshal([]byte(raw), &result))
+					return result
+				}
+				run2(circuitCommand{Op: "complete", Token: "init", Now: 1_000_000, Outcomes: []int{2, 0, 0, 0}, Count: []bool{true, false, false, false}, Jitter: 20, Limits: circuitLimits{Window: 60000, Threshold: 1, MinSamples: 1, Rate: 1, Base: 30000, Max: 600000}})
+				require.True(t, run2(circuitCommand{Op: "acquire", Token: "p-ch", Now: 1_030_000, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed)
+				run2(circuitCommand{Op: "complete", Token: "p-ch", Now: 1_030_500, Outcomes: []int{0, 0, 0, 3}, Count: []bool{false, false, false, true}, Jitter: 20, Limits: limits})
+				v2 := run2(circuitCommand{Op: "view", Now: 1_030_500})
+				assert.Equal(t, "half_open", v2.States[0].Phase, "key_model 429 must not re-open channel probe")
+				assert.Equal(t, int64(1_031_500), v2.States[0].Until)
+				assert.Equal(t, 1, v2.States[0].Level)
+
+				// 3. Entering warmup resets successes and trip counters.
+				require.True(t, run2(circuitCommand{Op: "acquire", Token: "p-ok1", Now: 1_060_500, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed)
+				run2(circuitCommand{Op: "complete", Token: "p-ok1", Now: 1_060_600, Outcomes: []int{1, 1, 1, 1}, Count: []bool{false, false, false, false}, Jitter: 20, Limits: limits})
+				vkm := run2(circuitCommand{Op: "acquire", Token: "p-ok2", Now: 1_065_600, Samples: []int{0, 0, 0, 0}, Limits: limits})
+				require.True(t, vkm.Allowed)
+				run2(circuitCommand{Op: "complete", Token: "p-ok2", Now: 1_065_700, Outcomes: []int{1, 1, 1, 1}, Count: []bool{false, false, false, false}, Jitter: 20, Limits: limits})
+				v3 := run2(circuitCommand{Op: "view", Now: 1_065_700})
+				assert.Equal(t, "warmup", v3.States[0].Phase)
+				assert.Zero(t, v3.States[0].Successes)
+				assert.Zero(t, v3.States[0].TripTotal)
+			})
+		}
+
+		// Prefix stability across OtherInfo mutations and shared sample across scopes.
+		on := 1
+		ch1 := &model.Channel{Id: 4201, Type: constant.ChannelTypeOpenAI, Name: "prefix-a", Key: "sk-1", Status: common.ChannelStatusEnabled, AutoBan: &on, Group: "default", Models: "m1", OtherInfo: `{"status_reason":"a"}`}
+		ch2 := *ch1
+		ch2.OtherInfo = `{"status_reason":"b","status_time":1234}`
+		assert.Equal(t, channelCircuitPrefix(ch1, limits), channelCircuitPrefix(&ch2, limits))
+
+		common.RedisEnabled = false
+		channelCircuits = circuitMemory{}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.RequestIdKey, "shared-sample-req")
+		require.True(t, PrepareChannelCircuit(c, ch1, "m1"))
+		val, _ := c.Get(circuitAttemptContextKey)
+		samples := val.(*channelCircuitAttempt).command.Samples
+		require.Len(t, samples, 4)
+		assert.Equal(t, samples[0], samples[1])
+		assert.Equal(t, samples[0], samples[2])
+		assert.Equal(t, samples[0], samples[3])
+		AbandonChannelCircuit(c)
+
+		// InspectChannelCircuits prefers channel-scope cooldown over a shorter key_model cooldown and shows trip stats.
+		nowMs := time.Now().UnixMilli()
+		prefix := channelCircuitPrefix(ch1, currentChannelCircuitLimits())
+		modelHash := channelCircuitModelHash(ch1, "m1")
+		channelCircuits.states = map[string]*circuitState{
+			prefix + "channel": {Phase: "open", Until: nowMs + 600_000, Level: 2, TripTotal: 5, TripFailed: 5, TripStreak: 5, Updated: nowMs},
+			prefix + "key_model:abcdef0123456789abcdef01:" + modelHash: {Phase: "open", Until: nowMs + 30_000, Level: 1, TripTotal: 1, TripFailed: 1, TripStreak: 1, Updated: nowMs},
+		}
+		ov := InspectChannelCircuits([]*model.Channel{ch1})
+		require.Len(t, ov.Groups, 1)
+		status := ov.Groups[0].Channels[0]
+		assert.Equal(t, "open", status.HealthState)
+		assert.Greater(t, status.NextRetryInMs, int64(500_000), "channel-wide cooldown must govern NextRetryInMs")
+		assert.Equal(t, 6, status.WindowFailed)
+		assert.Equal(t, 6, status.WindowTotal)
+		assert.Equal(t, 5, status.MaxStreak)
 	})
 }

@@ -39,6 +39,7 @@ type ChannelFilterKind string
 
 const (
 	FilterDynamicProtection  ChannelFilterKind = "dynamic_protection"
+	FilterUserGroupAllowlist ChannelFilterKind = "user_group_allowlist"
 	FilterRequestPath        ChannelFilterKind = "request_path"
 	FilterTaskPluginEndpoint ChannelFilterKind = "task_plugin_endpoint"
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
@@ -47,6 +48,7 @@ const (
 
 type ChannelFilter struct {
 	ExcludedChannelIDs     []int
+	AllowedChannelIDs      []int
 	Kind                   ChannelFilterKind
 	RequestPath            string
 	TaskPluginKey          string
@@ -80,6 +82,19 @@ func (cc *ChannelConstraints) RemovePinsBySource(source ChannelPinSource) {
 		}
 	}
 	cc.Pins = kept
+}
+
+func (cc *ChannelConstraints) RemoveFiltersByKind(kind ChannelFilterKind) {
+	if cc == nil || len(cc.Filters) == 0 {
+		return
+	}
+	kept := cc.Filters[:0]
+	for _, filter := range cc.Filters {
+		if filter.Kind != kind {
+			kept = append(kept, filter)
+		}
+	}
+	cc.Filters = kept
 }
 
 func (cc *ChannelConstraints) AddFilter(f ChannelFilter) {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,19 +21,36 @@ type circuitBucket struct {
 	Failed int `json:"failed"`
 }
 type circuitState struct {
-	Phase     string                  `json:"phase"`
-	Until     int64                   `json:"until"`
-	Level     int                     `json:"level"`
-	Streak    int                     `json:"streak"`
-	Probe     string                  `json:"probe"`
-	Lease     int64                   `json:"lease"`
-	Successes int                     `json:"successes"`
-	Warm      int64                   `json:"warm"`
-	Notified  int64                   `json:"notified"`
-	Updated   int64                   `json:"updated"`
-	Active    map[string]int64        `json:"active"`
-	Buckets   map[int64]circuitBucket `json:"buckets"`
+	Phase      string                  `json:"phase"`
+	Until      int64                   `json:"until"`
+	Level      int                     `json:"level"`
+	Streak     int                     `json:"streak"`
+	Probe      string                  `json:"probe"`
+	Lease      int64                   `json:"lease"`
+	Successes  int                     `json:"successes"`
+	Warm       int64                   `json:"warm"`
+	Notified   int64                   `json:"notified"`
+	Updated    int64                   `json:"updated"`
+	TripTotal  int                     `json:"trip_total,omitempty"`
+	TripFailed int                     `json:"trip_failed,omitempty"`
+	TripStreak int                     `json:"trip_streak,omitempty"`
+	Active     map[string]int64        `json:"active"`
+	Buckets    map[int64]circuitBucket `json:"buckets"`
 }
+
+func circuitScopeCoveredByFailure(index int, outcomes []int) bool {
+	if len(outcomes) == 0 {
+		return false
+	}
+	if outcomes[0] >= 2 {
+		return true
+	}
+	if index == 3 && (len(outcomes) > 1 && outcomes[1] >= 2 || len(outcomes) > 2 && outcomes[2] >= 2) {
+		return true
+	}
+	return index < len(outcomes) && outcomes[index] >= 2
+}
+
 type circuitLimits struct {
 	Window     int64 `json:"window"`
 	Threshold  int   `json:"threshold"`
@@ -173,7 +189,6 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 			}
 		}
 	} else {
-		anyFailure := cmd.Op == "complete" && slices.ContainsFunc(cmd.Outcomes, func(o int) bool { return o >= 2 })
 		for i, state := range states {
 			owns := state.Phase == "half_open" && state.Probe == cmd.Token
 			if cmd.Op == "renew" {
@@ -194,7 +209,7 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 				state.Probe = ""
 				state.Lease = 0
 			}
-			if owns && outcome == 0 && anyFailure {
+			if owns && outcome == 0 && cmd.Op == "complete" && circuitScopeCoveredByFailure(i, cmd.Outcomes) {
 				outcome = 2
 			}
 			if outcome == 0 {
@@ -211,7 +226,11 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 				if state.Successes >= 2 {
 					state.Phase = "warmup"
 					state.Warm = now
+					state.Successes = 0
 					state.Streak = 0
+					state.TripTotal = 0
+					state.TripFailed = 0
+					state.TripStreak = 0
 					state.Buckets = map[int64]circuitBucket{}
 					state.Notified = 0
 					result.Events = append(result.Events, circuitEvent{Index: i, Phase: "recovering"})
@@ -221,11 +240,11 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 				continue
 			}
 			trip := false
+			total, failed := 0, 0
 			if cmd.Count[i] && (state.Phase == "closed" || state.Phase == "warmup") {
 				width := max(int64(1000), (cmd.Limits.Window+59)/60)
 				bucket := now / width
 				cutoff := now - cmd.Limits.Window
-				total, failed := 0, 0
 				for tick, value := range state.Buckets {
 					if tick*width <= cutoff {
 						delete(state.Buckets, tick)
@@ -251,15 +270,18 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 				trip = state.Streak >= cmd.Limits.Threshold || failed >= cmd.Limits.Threshold && total >= cmd.Limits.MinSamples && failed*100 >= total*cmd.Limits.Rate
 			}
 			if outcome != 1 && (owns || state.Phase == "warmup" || outcome >= 3 || trip) {
+				if total == 0 {
+					total, failed = 1, 1
+				}
+				state.TripTotal = total
+				state.TripFailed = failed
+				state.TripStreak = max(state.Streak, 1)
 				state.Level = min(state.Level+1, 16)
 				delay := cmd.Limits.Base
 				for n := 1; n < state.Level; n++ {
 					delay = min(delay*2, cmd.Limits.Max)
 				}
 				delay = min(cmd.Limits.Max, delay*int64(80+cmd.Jitter)/100)
-				if outcome == 4 {
-					delay = max(delay, cmd.Limits.Max)
-				}
 				if outcome == 3 {
 					delay = min(cmd.Limits.Max, max(delay, cmd.RetryAfter))
 				}
@@ -324,14 +346,14 @@ func (store *circuitMemory) clearChannel(channelID int) {
 // ClearChannelCircuit removes both process-local and Redis dynamic circuit state
 // for a channel (for example after an administrator explicitly resets protection
 // or re-enables the channel).
-func ClearChannelCircuit(channelID int) {
+func ClearChannelCircuit(channelID int) error {
 	channelCircuits.clearChannel(channelID)
-	clearChannelCircuitRedis(channelID)
+	return clearChannelCircuitRedis(channelID)
 }
 
-func clearChannelCircuitRedis(channelID int) {
-	if channelID <= 0 || !common.RedisEnabled || common.RDB == nil || time.Now().UnixMilli() < circuitRedisUnavailableUntil.Load() {
-		return
+func clearChannelCircuitRedis(channelID int) error {
+	if channelID <= 0 || !common.RedisEnabled || common.RDB == nil {
+		return nil
 	}
 	pattern := fmt.Sprintf("channel_circuit:v1:{%d}:*", channelID)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -343,16 +365,18 @@ func clearChannelCircuitRedis(channelID int) {
 			if !errors.Is(err, context.Canceled) {
 				common.SysError(common.LogText("dynamic channel protection Redis clear failed: %v", err))
 			}
-			return
+			return err
 		}
 		if len(keys) > 0 {
-			if err := common.RDB.Del(ctx, keys...).Err(); err != nil && !errors.Is(err, context.Canceled) {
-				common.SysError(common.LogText("dynamic channel protection Redis delete failed: %v", err))
-				return
+			if err := common.RDB.Del(ctx, keys...).Err(); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					common.SysError(common.LogText("dynamic channel protection Redis delete failed: %v", err))
+				}
+				return err
 			}
 		}
 		if nextCursor == 0 {
-			return
+			return nil
 		}
 		cursor = nextCursor
 	}
@@ -470,10 +494,15 @@ func snapshotChannelCircuitStates(prefixes map[string]int) (map[string]*circuitS
 				}
 			} else {
 				states := make(map[string]*circuitState, len(seen))
+				mgetFailed := false
 				for _, batch := range batches {
 					values, err := batch.cmd.Result()
 					if err != nil {
-						continue
+						mgetFailed = true
+						if !errors.Is(err, context.Canceled) {
+							common.SysError(common.LogText("dynamic channel protection Redis MGET batch failed: %v", err))
+						}
+						break
 					}
 					for i, raw := range values {
 						str, ok := raw.(string)
@@ -487,7 +516,9 @@ func snapshotChannelCircuitStates(prefixes map[string]int) (map[string]*circuitS
 						states[batch.keys[i]] = &parsed
 					}
 				}
-				return states, "redis"
+				if !mgetFailed {
+					return states, "redis"
+				}
 			}
 		}
 	}

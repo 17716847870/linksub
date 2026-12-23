@@ -497,24 +497,46 @@ func populateUsersGroupChannelBindings(users []*model.User) {
 	}
 }
 
-func validateUserGroupChannelBindings(raw map[string]int) (map[string]int, error) {
-	clean := make(map[string]int, len(raw))
-	for group, channelID := range raw {
+func validateUserGroupChannelBindings(raw map[string]model.UserGroupChannelBindings) (map[string]model.UserGroupChannelBindings, error) {
+	clean := make(map[string]model.UserGroupChannelBindings, len(raw))
+	for group, items := range raw {
 		normalizedGroup := strings.TrimSpace(group)
 		if normalizedGroup == "" || normalizedGroup == "auto" || len(normalizedGroup) > 64 {
 			return nil, common.NewMessage("Invalid channel binding group")
 		}
-		if channelID <= 0 {
-			return nil, common.NewMessage("Invalid channel ID for group {{group}}", map[string]any{"group": normalizedGroup})
+		if len(items) == 0 {
+			return nil, common.NewMessage("Please select at least one channel for group {{group}}", map[string]any{"group": normalizedGroup})
 		}
-		channel, err := model.GetChannelById(channelID, false)
-		if err != nil || channel == nil {
-			return nil, common.NewMessage("Channel #{{id}} does not exist", map[string]any{"id": channelID})
+		seenChannels := make(map[int]struct{}, len(items))
+		normalizedItems := make(model.UserGroupChannelBindings, 0, len(items))
+		for _, item := range items {
+			if item.ChannelId <= 0 {
+				return nil, common.NewMessage("Invalid channel ID for group {{group}}", map[string]any{"group": normalizedGroup})
+			}
+			if _, dup := seenChannels[item.ChannelId]; dup {
+				return nil, common.NewMessage("Duplicate channel #{{id}} in group {{group}}", map[string]any{"id": item.ChannelId, "group": normalizedGroup})
+			}
+			seenChannels[item.ChannelId] = struct{}{}
+			weight := item.Weight
+			if weight == 0 {
+				weight = model.MinUserGroupChannelWeight
+			}
+			if weight < model.MinUserGroupChannelWeight || weight > model.MaxUserGroupChannelWeight {
+				return nil, common.NewMessage("Channel weight must be between {{min}} and {{max}}", map[string]any{"min": model.MinUserGroupChannelWeight, "max": model.MaxUserGroupChannelWeight})
+			}
+			channel, err := model.GetChannelById(item.ChannelId, false)
+			if err != nil || channel == nil {
+				return nil, common.NewMessage("Channel #{{id}} does not exist", map[string]any{"id": item.ChannelId})
+			}
+			if !slices.Contains(channel.GetGroups(), normalizedGroup) {
+				return nil, common.NewMessage("Channel #{{id}} does not belong to group {{group}}", map[string]any{"id": item.ChannelId, "group": normalizedGroup})
+			}
+			normalizedItems = append(normalizedItems, model.UserGroupChannelBinding{
+				ChannelId: item.ChannelId,
+				Weight:    weight,
+			})
 		}
-		if !slices.Contains(channel.GetGroups(), normalizedGroup) {
-			return nil, common.NewMessage("Channel #{{id}} does not belong to group {{group}}", map[string]any{"id": channelID, "group": normalizedGroup})
-		}
-		clean[normalizedGroup] = channelID
+		clean[normalizedGroup] = normalizedItems
 	}
 	return clean, nil
 }
@@ -896,7 +918,7 @@ func UpdateUser(c *gin.Context) {
 		auditParams["admin_permissions_updated"] = updatedUser.AdminPermissions != nil
 	}
 	updateGroupChannelBindings := updatedUser.GroupChannelBindings != nil
-	var cleanChannelBindings map[string]int
+	var cleanChannelBindings map[string]model.UserGroupChannelBindings
 	if updateGroupChannelBindings {
 		var validateErr error
 		cleanChannelBindings, validateErr = validateUserGroupChannelBindings(updatedUser.GroupChannelBindings)

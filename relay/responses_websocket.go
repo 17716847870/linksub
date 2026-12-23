@@ -259,6 +259,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		} else {
 			service.AbandonChannelCircuit(c)
 		}
+		service.ReleaseUserGroupChannelSlot(c)
 		perfmetrics.RecordRelayResult(c.Request.Context(), info, apiErr)
 		// Settlement already marks the request policy successful, and nothing
 		// reads a termination decision after this point on the WebSocket path,

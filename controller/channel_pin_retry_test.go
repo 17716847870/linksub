@@ -25,6 +25,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestShouldRetryHonorsPinRetryMode(t *testing.T) {
@@ -368,8 +369,31 @@ func TestUserGroupChannelPinningDatabaseMatrix(t *testing.T) {
 				}
 			}
 			db := modelManagementDB(t, dialect.kind, dsn)
-			// Verify AutoMigrate idempotency on a second migration pass.
-			require.NoError(t, db.AutoMigrate(&model.UserGroupChannel{}, &model.CasbinRule{}, &model.AuthzRole{}))
+			// Verify upgrade from legacy (user_id, group_name) schema without weight column,
+			// preserving existing rows and allowing multiple channels per (user_id, group_name).
+			stmt := &gorm.Statement{DB: db}
+			require.NoError(t, stmt.Parse(&model.UserGroupChannel{}))
+			ugTable := stmt.Schema.Table
+			require.NoError(t, db.Migrator().DropTable(&model.UserGroupChannel{}))
+			switch dialect.kind {
+			case "sqlite":
+				require.NoError(t, db.Exec(fmt.Sprintf("CREATE TABLE `%s` (user_id integer NOT NULL, group_name varchar(64) NOT NULL, channel_id integer NOT NULL, updated_by integer DEFAULT 0, created_at bigint NOT NULL, updated_at bigint NOT NULL, PRIMARY KEY (user_id, group_name))", ugTable)).Error)
+			case "mysql":
+				require.NoError(t, db.Exec(fmt.Sprintf("CREATE TABLE `%s` (`user_id` bigint NOT NULL, `group_name` varchar(64) NOT NULL, `channel_id` bigint NOT NULL, `updated_by` bigint DEFAULT 0, `created_at` bigint NOT NULL, `updated_at` bigint NOT NULL, PRIMARY KEY (`user_id`, `group_name`))", ugTable)).Error)
+			case "postgres":
+				require.NoError(t, db.Exec(fmt.Sprintf(`CREATE TABLE "%s" ("user_id" bigint NOT NULL, "group_name" varchar(64) NOT NULL, "channel_id" bigint NOT NULL, "updated_by" bigint DEFAULT 0, "created_at" bigint NOT NULL, "updated_at" bigint NOT NULL, PRIMARY KEY ("user_id", "group_name"))`, ugTable)).Error)
+			}
+			require.NoError(t, db.Exec(fmt.Sprintf("INSERT INTO %s (user_id, group_name, channel_id, updated_by, created_at, updated_at) VALUES (201, 'default', 101, 1, 1000, 1000)", ugTable)).Error)
+			// Run AutoMigrate + EnsureUserGroupChannelSchema twice to prove upgrade & idempotency.
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&model.UserGroupChannel{}, &model.CasbinRule{}, &model.AuthzRole{}))
+				require.NoError(t, model.EnsureUserGroupChannelSchema(db))
+			}
+			upgraded, err := model.GetUserGroupChannelsFromDB(201)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]model.UserGroupChannelBindings{"default": {{ChannelId: 101, Weight: 1}}}, upgraded)
+			require.NoError(t, db.Create(&model.UserGroupChannel{UserId: 201, GroupName: "default", ChannelId: 100, Weight: 70, UpdatedBy: 1, CreatedAt: 1000, UpdatedAt: 1000}).Error)
+			require.NoError(t, db.Where("user_id = ?", 201).Delete(&model.UserGroupChannel{}).Error)
 			require.NoError(t, authz.Init(db))
 
 			previousGroups := setting.UserUsableGroups2JSONString()
@@ -448,6 +472,9 @@ func TestUserGroupChannelPinningDatabaseMatrix(t *testing.T) {
 				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"auto":101}}`,
 				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":99999}}`,
 				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":102}}`,
+				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":[]}}`,
+				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":[{"channel_id":101,"weight":50},{"channel_id":101,"weight":50}]}}`,
+				`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":[{"channel_id":101,"weight":10001}]}}`,
 			} {
 				badW := httptest.NewRecorder()
 				badC, _ := gin.CreateTestContext(badW)
@@ -495,7 +522,7 @@ func TestUserGroupChannelPinningDatabaseMatrix(t *testing.T) {
 			}
 			require.NoError(t, common.Unmarshal(getW.Body.Bytes(), &getResp))
 			require.True(t, getResp.Success)
-			assert.Equal(t, map[string]int{"default": 101}, getResp.Data.GroupChannelBindings)
+			assert.Equal(t, map[string]model.UserGroupChannelBindings{"default": {{ChannelId: 101, Weight: 1}}}, getResp.Data.GroupChannelBindings)
 
 			selfData := buildSelfUserData(&getResp.Data)
 			_, leaked := selfData["group_channel_bindings"]
@@ -644,7 +671,83 @@ func TestUserGroupChannelPinningDatabaseMatrix(t *testing.T) {
 			UpdateUser(keepC)
 			preserved, err := model.GetUserGroupChannelsFromDB(201)
 			require.NoError(t, err)
-			assert.Equal(t, map[string]int{"default": 101}, preserved)
+			assert.Equal(t, map[string]model.UserGroupChannelBindings{"default": {{ChannelId: 101, Weight: 1}}}, preserved)
+
+			// 6b) Multi-channel weighted pool allocates active concurrency proportionally and fails over within bound pool only
+			ch103 := model.Channel{
+				Id: 103, Name: "default-unbound-sibling", Type: constant.ChannelTypeOpenAI,
+				Key: "secret-key-103", Status: common.ChannelStatusEnabled,
+				Models: "gpt-4o", Group: "default",
+				Priority: common.GetPointer(int64(200)), Weight: common.GetPointer(uint(1)),
+			}
+			require.NoError(t, db.Create(&ch103).Error)
+			require.NoError(t, ch103.AddAbilities(db))
+			require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"monitor_setting.dynamic_channel_protection_enabled": "true"}))
+			on := 1
+			require.NoError(t, db.Model(&model.Channel{}).Where("id IN ?", []int{100, 101, 103}).Update("auto_ban", on).Error)
+			model.InitChannelCache()
+
+			poolW := httptest.NewRecorder()
+			poolC, _ := gin.CreateTestContext(poolW)
+			poolC.Set("id", 1)
+			poolC.Set("role", common.RoleRootUser)
+			poolC.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(`{"id":201,"username":"pinned_user","display_name":"Pinned User","group":"default","group_channel_bindings":{"default":[{"channel_id":100,"weight":70},{"channel_id":101,"weight":30}]}}`))
+			poolC.Request.Header.Set("Content-Type", "application/json")
+			UpdateUser(poolC)
+			var poolResp struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(poolW.Body.Bytes(), &poolResp))
+			require.True(t, poolResp.Success, poolResp.Message)
+			model.SyncUserGroupChannelCache()
+
+			var activeContexts []*gin.Context
+			counts := map[int]int{}
+			for range 10 {
+				reqCtx := newPinRetryContext()
+				reqCtx.Set("id", boundUser.Id)
+				common.SetContextKey(reqCtx, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(reqCtx, constant.ContextKeyUsingGroup, "default")
+				selected, _, selectErr := service.SelectChannelForRequest(reqCtx, "gpt-4o", &service.RetryParam{Ctx: reqCtx, TokenGroup: "default", ModelName: "gpt-4o"})
+				require.Nil(t, selectErr)
+				require.NotNil(t, selected)
+				assert.Contains(t, []int{100, 101}, selected.Id, "weighted pool must never route to unbound channel #103")
+				counts[selected.Id]++
+				activeContexts = append(activeContexts, reqCtx)
+			}
+			assert.Equal(t, 7, counts[100], "70:30 weights must allocate 7 concurrent requests to #100")
+			assert.Equal(t, 3, counts[101], "70:30 weights must allocate 3 concurrent requests to #101")
+			for _, reqCtx := range activeContexts {
+				service.ReleaseUserGroupChannelSlot(reqCtx)
+				service.AbandonChannelCircuit(reqCtx)
+			}
+
+			// Failover inside bound pool when #100 is excluded by dynamic protection.
+			failoverCtx := newPinRetryContext()
+			failoverCtx.Set("id", boundUser.Id)
+			common.SetContextKey(failoverCtx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(failoverCtx, constant.ContextKeyUsingGroup, "default")
+			service.GetChannelConstraints(failoverCtx).AddFilter(dto.ChannelFilter{Kind: dto.FilterDynamicProtection, ExcludedChannelIDs: []int{100}})
+			selectedFailover, _, failErr := service.SelectChannelForRequest(failoverCtx, "gpt-4o", &service.RetryParam{Ctx: failoverCtx, TokenGroup: "default", ModelName: "gpt-4o"})
+			require.Nil(t, failErr)
+			require.NotNil(t, selectedFailover)
+			assert.Equal(t, 101, selectedFailover.Id)
+			service.ReleaseUserGroupChannelSlot(failoverCtx)
+			service.AbandonChannelCircuit(failoverCtx)
+
+			// When BOTH bound channels are excluded by dynamic protection, return 503 instead of leaking to #103.
+			allBlockedCtx := newPinRetryContext()
+			allBlockedCtx.Set("id", boundUser.Id)
+			common.SetContextKey(allBlockedCtx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(allBlockedCtx, constant.ContextKeyUsingGroup, "default")
+			service.GetChannelConstraints(allBlockedCtx).AddFilter(dto.ChannelFilter{Kind: dto.FilterDynamicProtection, ExcludedChannelIDs: []int{100, 101}})
+			blockedSel, _, blockedErr := service.SelectChannelForRequest(allBlockedCtx, "gpt-4o", &service.RetryParam{Ctx: allBlockedCtx, TokenGroup: "default", ModelName: "gpt-4o"})
+			assert.Nil(t, blockedSel)
+			require.NotNil(t, blockedErr)
+			assert.Equal(t, http.StatusServiceUnavailable, blockedErr.StatusCode)
+			require.NoError(t, db.Where("channel_id = ?", 103).Delete(&model.Ability{}).Error)
+			require.NoError(t, db.Delete(&model.Channel{}, 103).Error)
 
 			clearW := httptest.NewRecorder()
 			clearC, _ := gin.CreateTestContext(clearW)
@@ -658,7 +761,7 @@ func TestUserGroupChannelPinningDatabaseMatrix(t *testing.T) {
 			assert.Empty(t, cleared)
 
 			// 7) Deleting a bound channel cleans up its user_group_channels rows
-			require.NoError(t, model.ReplaceUserGroupChannelsWithTx(db, 201, map[string]int{"default": 101}, 1))
+			require.NoError(t, model.ReplaceUserGroupChannelsWithTx(db, 201, map[string]model.UserGroupChannelBindings{"default": {{ChannelId: 101, Weight: 1}}}, 1))
 			require.NoError(t, ch101.Delete())
 			afterDelete, err := model.GetUserGroupChannelsFromDB(201)
 			require.NoError(t, err)

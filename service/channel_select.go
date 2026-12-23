@@ -3,8 +3,11 @@ package service
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -254,24 +257,33 @@ func selectRandomChannelCandidate(param *RetryParam) (*model.Channel, string, er
 		userBindings := model.GetUserGroupChannels(param.Ctx.GetInt("id"))
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
-			if boundChannelID := userBindings[autoGroup]; boundChannelID > 0 {
-				if boundChannel, getErr := model.CacheGetChannel(boundChannelID); getErr == nil && model.ChannelDeclaresGroupModel(boundChannel, autoGroup, param.ModelName) {
-					GetChannelConstraints(param.Ctx).AddPin(dto.ChannelPin{
-						ChannelId: boundChannelID,
-						Source:    dto.PinSourceUserGroup,
-						Rank:      dto.PinRankUserGroup,
-						RetryMode: dto.PinRetrySingleAttempt,
-					})
-					if boundChannel.Status != common.ChannelStatusEnabled {
-						return nil, autoGroup, ErrUserGroupPinnedUnavailable
-					}
-					if ok, _ := model.ChannelSatisfiesFilters(boundChannel, param.ModelName, filters); !ok {
-						return nil, autoGroup, ErrUserGroupPinnedUnavailable
-					}
-					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
-					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
-					return boundChannel, autoGroup, nil
+			declared := resolveUserGroupDeclaredChannels(userBindings[autoGroup], autoGroup, param.ModelName)
+			if len(declared) == 1 {
+				bound := declared[0]
+				GetChannelConstraints(param.Ctx).AddPin(dto.ChannelPin{
+					ChannelId: bound.channel.Id,
+					Source:    dto.PinSourceUserGroup,
+					Rank:      dto.PinRankUserGroup,
+					RetryMode: dto.PinRetrySingleAttempt,
+				})
+				if bound.channel.Status != common.ChannelStatusEnabled {
+					return nil, autoGroup, ErrUserGroupPinnedUnavailable
 				}
+				if ok, _ := model.ChannelSatisfiesFilters(bound.channel, param.ModelName, filters); !ok {
+					return nil, autoGroup, ErrUserGroupPinnedUnavailable
+				}
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+				return bound.channel, autoGroup, nil
+			}
+			if len(declared) >= 2 {
+				selected, selErr := selectWeightedUserGroupChannel(param.Ctx, declared, param.ModelName, filters)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+				if selErr != nil {
+					return nil, autoGroup, selErr
+				}
+				return selected, autoGroup, nil
 			}
 			// Calculate priorityRetry for current group
 			// 计算当前分组的 priorityRetry
@@ -329,6 +341,15 @@ func selectRandomChannelCandidate(param *RetryParam) (*model.Channel, string, er
 			break
 		}
 	} else {
+		userBindings := model.GetUserGroupChannels(param.Ctx.GetInt("id"))
+		declared := resolveUserGroupDeclaredChannels(userBindings[param.TokenGroup], param.TokenGroup, param.ModelName)
+		if len(declared) >= 2 {
+			channel, err = selectWeightedUserGroupChannel(param.Ctx, declared, param.ModelName, filters)
+			if err != nil {
+				return nil, param.TokenGroup, err
+			}
+			return channel, selectGroup, nil
+		}
 		channel, err = model.GetRandomSatisfiedChannel(
 			param.TokenGroup,
 			param.ModelName,
@@ -438,9 +459,11 @@ type ChannelSelectError struct {
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
 	constraints.RemovePinsBySource(dto.PinSourceUserGroup)
+	constraints.RemoveFiltersByKind(dto.FilterUserGroupAllowlist)
 	pinSelectGroup := ""
+	var userGroupPool []weightedBoundChannel
 	if _, found, _ := constraints.ResolvedPin(); !found && retry != nil {
-		pinSelectGroup = applyUserGroupChannelPin(c, modelName, retry.TokenGroup, constraints)
+		pinSelectGroup, userGroupPool = applyUserGroupChannelConstraint(c, modelName, retry.TokenGroup, constraints)
 	}
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
@@ -516,6 +539,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					}
 				}
 			}
+			if affinityUsable && len(userGroupPool) >= 2 && channel != nil {
+				AcquireUserGroupChannelSlot(c, channel.Id)
+			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
 			}
@@ -526,6 +552,16 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	}
 
 	if channel == nil {
+		if len(userGroupPool) >= 2 {
+			selected, err := selectWeightedUserGroupChannel(c, userGroupPool, modelName, constraints.Filters)
+			if errors.Is(err, ErrDynamicChannelsUnavailable) {
+				return nil, pinSelectGroup, &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, MessageID: "channel.circuit.unavailable", Code: "channel_circuit_open"}
+			}
+			if errors.Is(err, ErrUserGroupPinnedUnavailable) || err != nil || selected == nil {
+				return nil, pinSelectGroup, hiddenUserGroupPinUnavailable(c, pinSelectGroup, modelName)
+			}
+			return selected, pinSelectGroup, nil
+		}
 		var err error
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
 		if err != nil {
@@ -561,65 +597,246 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	return channel, selectGroup, nil
 }
 
-// applyUserGroupChannelPin applies a strict per-user group->channel pin when
-// the user has configured a channel for usingGroup (or the first matching auto
-// sub-group) and that channel declares support for modelName in that group.
-// When the bound channel does not support modelName, no pin is added so normal
-// group routing takes over.
-func applyUserGroupChannelPin(c *gin.Context, modelName string, usingGroup string, constraints *dto.ChannelConstraints) string {
+type weightedBoundChannel struct {
+	channel *model.Channel
+	weight  int
+}
+
+const userGroupChannelSlotContextKey = "user_group_channel_slot_id"
+
+var userGroupChannelInflight sync.Map // map[int]*atomic.Int64
+
+func userGroupInflightCounter(channelID int) *atomic.Int64 {
+	if existing, ok := userGroupChannelInflight.Load(channelID); ok {
+		return existing.(*atomic.Int64)
+	}
+	counter := &atomic.Int64{}
+	actual, _ := userGroupChannelInflight.LoadOrStore(channelID, counter)
+	return actual.(*atomic.Int64)
+}
+
+func AcquireUserGroupChannelSlot(c *gin.Context, channelID int) {
+	if c == nil || channelID <= 0 {
+		return
+	}
+	ReleaseUserGroupChannelSlot(c)
+	userGroupInflightCounter(channelID).Add(1)
+	c.Set(userGroupChannelSlotContextKey, channelID)
+}
+
+func ReleaseUserGroupChannelSlot(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	value, exists := c.Get(userGroupChannelSlotContextKey)
+	if !exists {
+		return
+	}
+	channelID, ok := value.(int)
+	delete(c.Keys, userGroupChannelSlotContextKey)
+	if !ok || channelID <= 0 {
+		return
+	}
+	counter := userGroupInflightCounter(channelID)
+	for {
+		current := counter.Load()
+		if current <= 0 || counter.CompareAndSwap(current, current-1) {
+			return
+		}
+	}
+}
+
+func resolveUserGroupDeclaredChannels(bindings model.UserGroupChannelBindings, groupName, modelName string) []weightedBoundChannel {
+	if len(bindings) == 0 {
+		return nil
+	}
+	declared := make([]weightedBoundChannel, 0, len(bindings))
+	for _, binding := range bindings {
+		if binding.ChannelId <= 0 {
+			continue
+		}
+		ch, err := model.CacheGetChannel(binding.ChannelId)
+		if err != nil || !model.ChannelDeclaresGroupModel(ch, groupName, modelName) {
+			continue
+		}
+		weight := binding.Weight
+		if weight <= 0 {
+			weight = model.MinUserGroupChannelWeight
+		}
+		declared = append(declared, weightedBoundChannel{channel: ch, weight: weight})
+	}
+	return declared
+}
+
+func selectWeightedUserGroupChannel(c *gin.Context, declared []weightedBoundChannel, modelName string, filters []dto.ChannelFilter) (*model.Channel, error) {
+	eligible := make([]weightedBoundChannel, 0, len(declared))
+	excludedByCircuit := false
+	for _, candidate := range declared {
+		if candidate.channel == nil || candidate.channel.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if ok, kind := model.ChannelSatisfiesFilters(candidate.channel, modelName, filters); !ok {
+			if kind == dto.FilterDynamicProtection {
+				excludedByCircuit = true
+			}
+			continue
+		}
+		eligible = append(eligible, candidate)
+	}
+	if len(eligible) == 0 {
+		if excludedByCircuit {
+			return nil, ErrDynamicChannelsUnavailable
+		}
+		return nil, ErrUserGroupPinnedUnavailable
+	}
+
+	remaining := slices.Clone(eligible)
+	circuitBlocked := false
+	for len(remaining) > 0 {
+		idx := pickWeightedCandidateIndex(remaining)
+		chosen := remaining[idx]
+		if PrepareChannelCircuit(c, chosen.channel, modelName) {
+			AcquireUserGroupChannelSlot(c, chosen.channel.Id)
+			return chosen.channel, nil
+		}
+		circuitBlocked = true
+		remaining = slices.Delete(remaining, idx, idx+1)
+	}
+	if circuitBlocked {
+		return nil, ErrDynamicChannelsUnavailable
+	}
+	return nil, ErrUserGroupPinnedUnavailable
+}
+
+// pickWeightedCandidateIndex distributes active concurrency proportionally to
+// each channel's weight: when requests are in flight it minimizes
+// (inflight + 1) / weight; when idle or tied it breaks ties by weighted random.
+func pickWeightedCandidateIndex(candidates []weightedBoundChannel) int {
+	if len(candidates) <= 1 {
+		return 0
+	}
+	var totalInflight int64
+	inflights := make([]int64, len(candidates))
+	for i, candidate := range candidates {
+		active := max(userGroupInflightCounter(candidate.channel.Id).Load(), 0)
+		inflights[i] = active
+		totalInflight += active
+	}
+	if totalInflight == 0 {
+		all := make([]int, len(candidates))
+		for i := range candidates {
+			all[i] = i
+		}
+		return pickWeightedRandomIndex(candidates, all)
+	}
+
+	best := []int{0}
+	bestNum := inflights[0] + 1
+	bestDen := int64(candidates[0].weight)
+	for i := 1; i < len(candidates); i++ {
+		num := inflights[i] + 1
+		den := int64(candidates[i].weight)
+		lhs := num * bestDen
+		rhs := bestNum * den
+		if lhs < rhs {
+			best = best[:0]
+			best = append(best, i)
+			bestNum = num
+			bestDen = den
+		} else if lhs == rhs {
+			best = append(best, i)
+		}
+	}
+	if len(best) == 1 {
+		return best[0]
+	}
+	return pickWeightedRandomIndex(candidates, best)
+}
+
+func pickWeightedRandomIndex(candidates []weightedBoundChannel, subset []int) int {
+	totalWeight := 0
+	for _, idx := range subset {
+		totalWeight += candidates[idx].weight
+	}
+	if totalWeight <= 0 {
+		return subset[0]
+	}
+	roll := rand.IntN(totalWeight)
+	for _, idx := range subset {
+		roll -= candidates[idx].weight
+		if roll < 0 {
+			return idx
+		}
+	}
+	return subset[0]
+}
+
+// applyUserGroupChannelConstraint enforces a user's per-group channel binding.
+// One declared channel stays a strict single-attempt pin; two or more declared
+// channels form a weighted allowlist pool that supports dynamic protection
+// failover exclusively inside the bound channels.
+func applyUserGroupChannelConstraint(c *gin.Context, modelName string, usingGroup string, constraints *dto.ChannelConstraints) (string, []weightedBoundChannel) {
 	if c == nil || modelName == "" || usingGroup == "" || constraints == nil {
-		return ""
+		return "", nil
 	}
 	userID := c.GetInt("id")
 	if userID <= 0 {
-		return ""
+		return "", nil
 	}
 	bindings := model.GetUserGroupChannels(userID)
 	if len(bindings) == 0 {
-		return ""
+		return "", nil
+	}
+
+	applyForGroup := func(groupName string, autoIndex int) (bool, []weightedBoundChannel) {
+		declared := resolveUserGroupDeclaredChannels(bindings[groupName], groupName, modelName)
+		if len(declared) == 0 {
+			return false, nil
+		}
+		if autoIndex >= 0 {
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, groupName)
+			common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, autoIndex)
+		}
+		if len(declared) == 1 {
+			constraints.AddPin(dto.ChannelPin{
+				ChannelId: declared[0].channel.Id,
+				Source:    dto.PinSourceUserGroup,
+				Rank:      dto.PinRankUserGroup,
+				RetryMode: dto.PinRetrySingleAttempt,
+			})
+			return true, nil
+		}
+		allowed := make([]int, len(declared))
+		for i, item := range declared {
+			allowed[i] = item.channel.Id
+		}
+		constraints.AddFilter(dto.ChannelFilter{
+			Kind:              dto.FilterUserGroupAllowlist,
+			AllowedChannelIDs: allowed,
+		})
+		return true, declared
 	}
 
 	if usingGroup == "auto" {
 		userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 		autoGroups := GetRequestAutoGroups(c, userGroup)
 		for i, autoGroup := range autoGroups {
-			if boundChannelID := bindings[autoGroup]; boundChannelID > 0 {
-				if boundChannel, err := model.CacheGetChannel(boundChannelID); err == nil && model.ChannelDeclaresGroupModel(boundChannel, autoGroup, modelName) {
-					common.SetContextKey(c, constant.ContextKeyAutoGroup, autoGroup)
-					common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, i)
-					constraints.AddPin(dto.ChannelPin{
-						ChannelId: boundChannelID,
-						Source:    dto.PinSourceUserGroup,
-						Rank:      dto.PinRankUserGroup,
-						RetryMode: dto.PinRetrySingleAttempt,
-					})
-					return autoGroup
-				}
+			if matched, pool := applyForGroup(autoGroup, i); matched {
+				return autoGroup, pool
 			}
 			// If this higher-priority auto group already has normal eligible channels
 			// for modelName, do not skip ahead to a lower-priority group's pin.
 			if candidate, _ := model.GetRandomSatisfiedChannel(autoGroup, modelName, 0, constraints.Filters); candidate != nil {
-				return ""
+				return "", nil
 			}
 		}
-		return ""
+		return "", nil
 	}
 
-	boundChannelID := bindings[usingGroup]
-	if boundChannelID <= 0 {
-		return ""
+	if matched, pool := applyForGroup(usingGroup, -1); matched {
+		return usingGroup, pool
 	}
-	boundChannel, err := model.CacheGetChannel(boundChannelID)
-	if err != nil || !model.ChannelDeclaresGroupModel(boundChannel, usingGroup, modelName) {
-		return ""
-	}
-	constraints.AddPin(dto.ChannelPin{
-		ChannelId: boundChannelID,
-		Source:    dto.PinSourceUserGroup,
-		Rank:      dto.PinRankUserGroup,
-		RetryMode: dto.PinRetrySingleAttempt,
-	})
-	return usingGroup
+	return "", nil
 }
 
 // hiddenUserGroupPinUnavailable returns the standard group-level 503

@@ -133,10 +133,12 @@ func Distribute() func(c *gin.Context) {
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		if pinned || shouldSelectChannel {
 			if err := SetupContextForSelectedChannel(c, channel, modelRequest.Model); err != nil {
+				service.ReleaseUserGroupChannelSlot(c)
 				service.AbandonChannelCircuit(c)
 				abortWithOpenAiMessage(c, err.StatusCode, err.Error(), err.GetErrorCode())
 				return
 			}
+			defer service.ReleaseUserGroupChannelSlot(c)
 			defer service.AbandonChannelCircuit(c)
 		} else {
 			c.Set("original_model", modelRequest.Model)

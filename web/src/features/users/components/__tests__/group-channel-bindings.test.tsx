@@ -23,7 +23,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
-import { transformFormDataToPayload, transformUserToFormDefaults } from '../../lib'
+import {
+  transformFormDataToPayload,
+  transformUserToFormDefaults,
+} from '../../lib'
 import type { User, UserChannelOption } from '../../types'
 import { UserGroupChannelBindings } from '../user-group-channel-bindings'
 import { UsersMutateDrawer } from '../users-mutate-drawer'
@@ -65,7 +68,7 @@ const sampleUser: User = {
   request_count: 0,
   group: 'default',
   group_channel_bindings: {
-    default: 10,
+    default: [{ channel_id: 10, weight: 70 }],
   },
 }
 
@@ -75,23 +78,45 @@ afterEach(() => {
 })
 
 describe('group channel bindings form transform', () => {
-  it('converts between User map and editable rows cleanly and sends empty map on clear', () => {
+  it('converts between User weighted map and editable rows cleanly and accepts legacy single channel id', () => {
     const defaults = transformUserToFormDefaults(sampleUser)
     expect(defaults.group_channel_bindings).toEqual([
-      { group: 'default', channel_id: 10 },
+      { group: 'default', channels: [{ channel_id: 10, weight: 70 }] },
+    ])
+
+    const legacyDefaults = transformUserToFormDefaults({
+      ...sampleUser,
+      group_channel_bindings: {
+        default: 10 as unknown as Array<{ channel_id: number; weight: number }>,
+      },
+    })
+    expect(legacyDefaults.group_channel_bindings).toEqual([
+      { group: 'default', channels: [{ channel_id: 10, weight: 1 }] },
     ])
 
     const payload = transformFormDataToPayload(
       {
         ...defaults,
         group_channel_bindings: [
-          { group: 'default', channel_id: 10 },
-          { group: 'vip', channel_id: 20 },
+          {
+            group: 'default',
+            channels: [
+              { channel_id: 10, weight: 70 },
+              { channel_id: 11, weight: 30 },
+            ],
+          },
+          { group: 'vip', channels: [{ channel_id: 20, weight: 1 }] },
         ],
       },
       sampleUser.id
     )
-    expect(payload.group_channel_bindings).toEqual({ default: 10, vip: 20 })
+    expect(payload.group_channel_bindings).toEqual({
+      default: [
+        { channel_id: 10, weight: 70 },
+        { channel_id: 11, weight: 30 },
+      ],
+      vip: [{ channel_id: 20, weight: 1 }],
+    })
 
     const clearedPayload = transformFormDataToPayload(
       { ...defaults, group_channel_bindings: [] },
@@ -102,7 +127,7 @@ describe('group channel bindings form transform', () => {
 })
 
 describe('UserGroupChannelBindings', () => {
-  it('adds a default-group rule, warns on disabled pinned channel, and removes rules', async () => {
+  it('adds multi-channel weighted rows, shows share percentages, warns on disabled channels, and removes items', async () => {
     const onChange = vi.fn()
     const { rerender } = render(
       <UserGroupChannelBindings
@@ -121,11 +146,21 @@ describe('UserGroupChannelBindings', () => {
     ).toBeVisible()
 
     await userEvent.click(screen.getByRole('button', { name: 'Add Rule' }))
-    expect(onChange).toHaveBeenCalledWith([{ group: 'default', channel_id: 0 }])
+    expect(onChange).toHaveBeenCalledWith([
+      { group: 'default', channels: [{ channel_id: 0, weight: 1 }] },
+    ])
 
     rerender(
       <UserGroupChannelBindings
-        value={[{ group: 'default', channel_id: 11 }]}
+        value={[
+          {
+            group: 'default',
+            channels: [
+              { channel_id: 10, weight: 70 },
+              { channel_id: 11, weight: 30 },
+            ],
+          },
+        ]}
         onChange={onChange}
         groups={['default', 'vip']}
         defaultGroup='default'
@@ -133,14 +168,19 @@ describe('UserGroupChannelBindings', () => {
       />
     )
 
+    expect(screen.getByText('Weight (70%)')).toBeVisible()
+    expect(screen.getByText('Weight (30%)')).toBeVisible()
     expect(
       screen.getByText('Channel disabled — requests for its models will fail')
     ).toBeVisible()
 
-    await userEvent.click(
-      screen.getByRole('button', { name: 'Remove channel rule' })
-    )
-    expect(onChange).toHaveBeenLastCalledWith([])
+    const removeButtons = screen.getAllByRole('button', {
+      name: 'Remove channel',
+    })
+    await userEvent.click(removeButtons[1])
+    expect(onChange).toHaveBeenLastCalledWith([
+      { group: 'default', channels: [{ channel_id: 10, weight: 70 }] },
+    ])
   })
 })
 

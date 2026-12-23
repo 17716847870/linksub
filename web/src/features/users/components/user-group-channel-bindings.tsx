@@ -23,9 +23,12 @@ import { useTranslation } from 'react-i18next'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 
-import type { GroupChannelBindingRow } from '../lib'
+import type { GroupChannelBindingRow, GroupChannelItem } from '../lib'
 import type { UserChannelOption } from '../types'
 
 interface UserGroupChannelBindingsProps {
@@ -54,8 +57,15 @@ function formatChannelLabel(
   return parts.join(' ')
 }
 
+function clampWeight(raw: string): number {
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed) || parsed < 1) return 1
+  return Math.min(parsed, 10000)
+}
+
 export function UserGroupChannelBindings(props: UserGroupChannelBindingsProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
   const selectableGroups = useMemo(
     () => props.groups.filter((g) => g.trim() !== '' && g !== 'auto'),
@@ -93,33 +103,84 @@ export function UserGroupChannelBindings(props: UserGroupChannelBindingsProps) {
     } else {
       initialGroup = selectableGroups.find((g) => !usedGroups.has(g)) ?? ''
     }
-    props.onChange([...props.value, { group: initialGroup, channel_id: 0 }])
+    props.onChange([
+      ...props.value,
+      { group: initialGroup, channels: [{ channel_id: 0, weight: 1 }] },
+    ])
   }
 
   const handleGroupChange = (index: number, nextGroup: string | null) => {
     const normalized = (nextGroup ?? '').trim()
     const next = props.value.map((row, idx) => {
       if (idx !== index) return row
-      const existingChannel = channelById.get(row.channel_id)
-      const keepsChannel =
-        existingChannel !== undefined &&
-        normalized !== '' &&
-        existingChannel.groups.includes(normalized)
+      const kept = row.channels.filter((item) => {
+        const existingChannel = channelById.get(item.channel_id)
+        return (
+          existingChannel !== undefined &&
+          normalized !== '' &&
+          existingChannel.groups.includes(normalized)
+        )
+      })
       return {
         group: normalized,
-        channel_id: keepsChannel ? row.channel_id : 0,
+        channels: kept.length > 0 ? kept : [{ channel_id: 0, weight: 1 }],
       }
     })
     props.onChange(next)
   }
 
-  const handleChannelChange = (index: number, nextChannelId: string | null) => {
+  const updateRowChannels = (
+    ruleIndex: number,
+    updater: (items: GroupChannelItem[]) => GroupChannelItem[]
+  ) => {
+    props.onChange(
+      props.value.map((row, idx) =>
+        idx === ruleIndex ? { ...row, channels: updater(row.channels) } : row
+      )
+    )
+  }
+
+  const handleAddChannel = (ruleIndex: number) => {
+    updateRowChannels(ruleIndex, (items) => [
+      ...items,
+      { channel_id: 0, weight: 1 },
+    ])
+  }
+
+  const handleChannelChange = (
+    ruleIndex: number,
+    itemIndex: number,
+    nextChannelId: string | null
+  ) => {
     const parsed = nextChannelId ? Number.parseInt(nextChannelId, 10) : 0
     const channelId = Number.isFinite(parsed) && parsed > 0 ? parsed : 0
-    const next = props.value.map((row, idx) =>
-      idx === index ? { ...row, channel_id: channelId } : row
+    updateRowChannels(ruleIndex, (items) =>
+      items.map((item, idx) =>
+        idx === itemIndex ? { ...item, channel_id: channelId } : item
+      )
     )
-    props.onChange(next)
+  }
+
+  const handleWeightChange = (
+    ruleIndex: number,
+    itemIndex: number,
+    rawWeight: string
+  ) => {
+    const weight = clampWeight(rawWeight)
+    updateRowChannels(ruleIndex, (items) =>
+      items.map((item, idx) => (idx === itemIndex ? { ...item, weight } : item))
+    )
+  }
+
+  const handleRemoveChannel = (ruleIndex: number, itemIndex: number) => {
+    const row = props.value[ruleIndex]
+    if (!row || row.channels.length <= 1) {
+      props.onChange(props.value.filter((_, idx) => idx !== ruleIndex))
+      return
+    }
+    updateRowChannels(ruleIndex, (items) =>
+      items.filter((_, idx) => idx !== itemIndex)
+    )
   }
 
   const handleRemoveRule = (index: number) => {
@@ -135,7 +196,7 @@ export function UserGroupChannelBindings(props: UserGroupChannelBindingsProps) {
           <h3 className='text-sm font-medium'>{t('Group Channel Pinning')}</h3>
           <p className='text-muted-foreground mt-1 text-xs'>
             {t(
-              'Force requests from this user in the selected group to route exclusively to the pinned channel when that channel supports the requested model (no failover to other channels). Unsupported models fall back to normal group routing.'
+              'Route requests from this user in the selected group exclusively to the configured channels. A single channel stays strictly locked; multiple channels share concurrency by weight and fail over within the bound pool under dynamic protection.'
             )}
           </p>
         </div>
@@ -163,10 +224,10 @@ export function UserGroupChannelBindings(props: UserGroupChannelBindingsProps) {
         </p>
       ) : (
         <div className='space-y-2.5'>
-          {props.value.map((row, index) => {
+          {props.value.map((row, ruleIndex) => {
             const otherUsed = new Set(
               props.value
-                .filter((_, idx) => idx !== index)
+                .filter((_, idx) => idx !== ruleIndex)
                 .map((item) => item.group)
                 .filter(Boolean)
             )
@@ -178,50 +239,34 @@ export function UserGroupChannelBindings(props: UserGroupChannelBindingsProps) {
             }
 
             const matchingChannels = row.group
-              ? channels.filter((ch) =>
-                  Array.isArray(ch.groups) && ch.groups.includes(row.group)
+              ? channels.filter(
+                  (ch) =>
+                    Array.isArray(ch.groups) && ch.groups.includes(row.group)
                 )
               : []
 
-            const channelOptions = matchingChannels.map((ch) => ({
-              value: String(ch.id),
-              label: formatChannelLabel(ch, disabledLabel),
-            }))
-
-            const selectedChannel = channelById.get(row.channel_id)
-            if (
-              row.channel_id > 0 &&
-              !matchingChannels.some((ch) => ch.id === row.channel_id)
-            ) {
-              const fallbackLabel = selectedChannel
-                ? formatChannelLabel(selectedChannel, disabledLabel)
-                : `#${row.channel_id}`
-              channelOptions.unshift({
-                value: String(row.channel_id),
-                label: fallbackLabel,
-              })
-            }
-
-            const isSelectedChannelDisabled =
-              selectedChannel !== undefined &&
-              selectedChannel.status !== CHANNEL_STATUS_ENABLED
+            const totalWeight = row.channels.reduce(
+              (sum, item) => sum + (item.weight > 0 ? item.weight : 1),
+              0
+            )
+            const selectedChannelIds = new Set(
+              row.channels.map((item) => item.channel_id).filter((id) => id > 0)
+            )
+            const hasAvailableChannelToAdd =
+              Boolean(row.group) &&
+              matchingChannels.some((ch) => !selectedChannelIds.has(ch.id))
 
             const rowKey = row.group
               ? `group:${row.group}`
-              : `unset:${row.channel_id}:${
-                  props.value
-                    .slice(0, index)
-                    .filter((prev) => !prev.group && prev.channel_id === row.channel_id)
-                    .length
-                }`
+              : `unset:${ruleIndex}`
 
             return (
               <div
                 key={rowKey}
-                className='bg-muted/30 flex flex-col gap-2 rounded-md border p-2.5'
+                className='bg-muted/30 flex flex-col gap-2.5 rounded-md border p-3'
               >
-                <div className='grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto] sm:items-end'>
-                  <div className='space-y-1'>
+                <div className='flex items-end gap-2'>
+                  <div className='min-w-0 flex-1 space-y-1'>
                     <Label className='text-muted-foreground text-xs'>
                       {t('Group')}
                     </Label>
@@ -231,60 +276,174 @@ export function UserGroupChannelBindings(props: UserGroupChannelBindingsProps) {
                         label: g,
                       }))}
                       value={row.group || null}
-                      onValueChange={(val) => handleGroupChange(index, val)}
+                      onValueChange={(val) => handleGroupChange(ruleIndex, val)}
                       placeholder={t('Select a group')}
                       aria-label={t('Pinned group')}
                       className='w-full'
                     />
                   </div>
-
-                  <div className='space-y-1'>
-                    <Label className='text-muted-foreground text-xs'>
-                      {t('Pinned Channel')}
-                    </Label>
-                    <Combobox
-                      options={channelOptions}
-                      value={row.channel_id > 0 ? String(row.channel_id) : null}
-                      onValueChange={(val) => handleChannelChange(index, val)}
-                      placeholder={
-                        row.group
-                          ? t('Select a channel')
-                          : t('Select a group first')
-                      }
-                      emptyText={
-                        props.isLoadingChannels
-                          ? t('Loading...')
-                          : t('No channels in this group')
-                      }
-                      disabled={!row.group}
-                      aria-label={t('Pinned channel')}
-                      className='w-full'
-                    />
-                  </div>
-
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    onClick={() => handleAddChannel(ruleIndex)}
+                    disabled={!hasAvailableChannelToAdd}
+                    className='shrink-0'
+                  >
+                    <Plus className='mr-1 h-3.5 w-3.5' aria-hidden='true' />
+                    {t('Add Channel')}
+                  </Button>
                   <Button
                     type='button'
                     variant='ghost'
                     size='icon'
-                    onClick={() => handleRemoveRule(index)}
+                    onClick={() => handleRemoveRule(ruleIndex)}
                     aria-label={t('Remove channel rule')}
-                    className='text-muted-foreground hover:text-destructive self-end'
+                    className='text-muted-foreground hover:text-destructive shrink-0'
                   >
                     <Trash2 className='h-4 w-4' aria-hidden='true' />
                   </Button>
                 </div>
 
-                {isSelectedChannelDisabled && (
-                  <div className='flex items-center gap-1.5'>
-                    <StatusBadge
-                      label={t('Channel disabled — requests for its models will fail')}
-                      variant='warning'
-                      size='sm'
-                      copyable={false}
-                      className='font-normal'
-                    />
-                  </div>
-                )}
+                <div className='space-y-2'>
+                  {row.channels.map((item, itemIndex) => {
+                    const otherChannelIds = new Set(
+                      row.channels
+                        .filter((_, idx) => idx !== itemIndex)
+                        .map((entry) => entry.channel_id)
+                        .filter((id) => id > 0)
+                    )
+                    const channelOptions = matchingChannels
+                      .filter(
+                        (ch) =>
+                          ch.id === item.channel_id ||
+                          !otherChannelIds.has(ch.id)
+                      )
+                      .map((ch) => ({
+                        value: String(ch.id),
+                        label: formatChannelLabel(ch, disabledLabel),
+                      }))
+
+                    const selectedChannel = channelById.get(item.channel_id)
+                    if (
+                      item.channel_id > 0 &&
+                      !channelOptions.some(
+                        (opt) => opt.value === String(item.channel_id)
+                      )
+                    ) {
+                      const fallbackLabel = selectedChannel
+                        ? formatChannelLabel(selectedChannel, disabledLabel)
+                        : `#${item.channel_id}`
+                      channelOptions.unshift({
+                        value: String(item.channel_id),
+                        label: fallbackLabel,
+                      })
+                    }
+
+                    const isSelectedChannelDisabled =
+                      selectedChannel !== undefined &&
+                      selectedChannel.status !== CHANNEL_STATUS_ENABLED
+                    const sharePercent =
+                      totalWeight > 0
+                        ? Math.round((item.weight / totalWeight) * 100)
+                        : 0
+
+                    const itemKey =
+                      item.channel_id > 0
+                        ? `ch:${item.channel_id}`
+                        : `unset:${
+                            row.channels
+                              .slice(0, itemIndex)
+                              .filter((prev) => prev.channel_id <= 0).length
+                          }`
+
+                    return (
+                      <div key={itemKey} className='flex flex-col gap-1'>
+                        <div className='grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_110px_auto] sm:items-end'>
+                          <div className='space-y-1'>
+                            <Label className='text-muted-foreground text-xs'>
+                              {t('Pinned Channel')}
+                            </Label>
+                            <Combobox
+                              options={channelOptions}
+                              value={
+                                item.channel_id > 0
+                                  ? String(item.channel_id)
+                                  : null
+                              }
+                              onValueChange={(val) =>
+                                handleChannelChange(ruleIndex, itemIndex, val)
+                              }
+                              placeholder={
+                                row.group
+                                  ? t('Select a channel')
+                                  : t('Select a group first')
+                              }
+                              emptyText={
+                                props.isLoadingChannels
+                                  ? t('Loading...')
+                                  : t('No channels in this group')
+                              }
+                              disabled={!row.group}
+                              aria-label={t('Pinned channel')}
+                              className='w-full'
+                            />
+                          </div>
+
+                          <div className='space-y-1'>
+                            <Label className='text-muted-foreground text-xs'>
+                              {row.channels.length > 1
+                                ? `${t('Weight')} (${formatNumber(sharePercent, locale)}%)`
+                                : t('Weight')}
+                            </Label>
+                            <Input
+                              type='number'
+                              min={1}
+                              max={10000}
+                              value={item.weight}
+                              aria-label={t('Channel weight')}
+                              onChange={(e) =>
+                                handleWeightChange(
+                                  ruleIndex,
+                                  itemIndex,
+                                  e.target.value
+                                )
+                              }
+                              className='tabular-nums'
+                            />
+                          </div>
+
+                          <Button
+                            type='button'
+                            variant='ghost'
+                            size='icon'
+                            onClick={() =>
+                              handleRemoveChannel(ruleIndex, itemIndex)
+                            }
+                            aria-label={t('Remove channel')}
+                            className='text-muted-foreground hover:text-destructive self-end'
+                          >
+                            <Trash2 className='h-4 w-4' aria-hidden='true' />
+                          </Button>
+                        </div>
+
+                        {isSelectedChannelDisabled && (
+                          <div className='flex items-center gap-1.5'>
+                            <StatusBadge
+                              label={t(
+                                'Channel disabled — requests for its models will fail'
+                              )}
+                              variant='warning'
+                              size='sm'
+                              copyable={false}
+                              className='font-normal'
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
             )
           })}

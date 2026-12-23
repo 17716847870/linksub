@@ -1455,7 +1455,9 @@ func UpdateChannelStatus(c *gin.Context) {
 		if req.Status != common.ChannelStatusEnabled {
 			closeActiveChannelWebSockets([]int{id})
 		} else {
-			service.ClearChannelCircuit(id)
+			if err := service.ClearChannelCircuit(id); err != nil {
+				common.SysError(common.LogText("failed to clear dynamic circuit for channel %d: %v", id, err))
+			}
 		}
 	}
 	recordManageAudit(c, "channel.status_update", map[string]any{
@@ -1484,7 +1486,9 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)
 			} else {
-				service.ClearChannelCircuit(id)
+				if err := service.ClearChannelCircuit(id); err != nil {
+					common.SysError(common.LogText("failed to clear dynamic circuit for channel %d: %v", id, err))
+				}
 			}
 		}
 	}

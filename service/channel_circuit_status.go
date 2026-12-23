@@ -279,6 +279,7 @@ func buildChannelCircuitStatus(
 		modelByHash := buildChannelModelHashMap(ch, models)
 		keyByHash, enabledKeyHashes := buildChannelKeyHashMap(ch)
 		channelWideOpen := false
+		var channelOpenUntil, minKeyOpenUntil, minAnyOpenUntil int64
 		openKeyHashes := make(map[string]bool)
 		channelSuccesses := 0
 		sumWindowFailed := 0
@@ -312,14 +313,19 @@ func buildChannelCircuitStatus(
 			switch entry.Phase {
 			case "open":
 				status.OpenScopeCount++
-				if protectionActive && entry.UntilMs > now && (status.NextRetryAtMs == 0 || entry.UntilMs < status.NextRetryAtMs) {
-					status.NextRetryAtMs = entry.UntilMs
-					status.NextRetryInMs = entry.UntilMs - now
+				if entry.UntilMs > now && (minAnyOpenUntil == 0 || entry.UntilMs < minAnyOpenUntil) {
+					minAnyOpenUntil = entry.UntilMs
 				}
 				if scope == "channel" {
 					channelWideOpen = true
+					if entry.UntilMs > now {
+						channelOpenUntil = entry.UntilMs
+					}
 				} else if scope == "key" && keyHash != "" {
 					openKeyHashes[keyHash] = true
+					if entry.UntilMs > now && (minKeyOpenUntil == 0 || entry.UntilMs < minKeyOpenUntil) {
+						minKeyOpenUntil = entry.UntilMs
+					}
 				}
 			case "probe_ready":
 				status.ProbeReadyCount++
@@ -341,6 +347,22 @@ func buildChannelCircuitStatus(
 			}
 			if allKeysOpen {
 				channelWideOpen = true
+			}
+		}
+
+		if protectionActive {
+			var nextRetryAt int64
+			switch {
+			case channelWideOpen && channelOpenUntil > now:
+				nextRetryAt = channelOpenUntil
+			case channelWideOpen && minKeyOpenUntil > now:
+				nextRetryAt = minKeyOpenUntil
+			case minAnyOpenUntil > now:
+				nextRetryAt = minAnyOpenUntil
+			}
+			if nextRetryAt > now {
+				status.NextRetryAtMs = nextRetryAt
+				status.NextRetryInMs = nextRetryAt - now
 			}
 		}
 
@@ -449,6 +471,14 @@ func evaluateCircuitScopeStatus(
 			remainingMs = state.Lease - now
 		} else if state.Until > now {
 			remainingMs = state.Until - now
+		}
+	}
+
+	if (phase == "open" || phase == "probe_ready" || phase == "probing" || phase == "half_open") && windowTotal == 0 && state.TripTotal > 0 {
+		windowTotal = state.TripTotal
+		windowFailed = state.TripFailed
+		if streak == 0 {
+			streak = state.TripStreak
 		}
 	}
 

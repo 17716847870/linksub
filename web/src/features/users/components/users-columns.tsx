@@ -147,11 +147,34 @@ export function useUsersColumns(
                       <div className='space-y-0.5 text-xs'>
                         {channelBindingEntries
                           .sort(([a], [b]) => a.localeCompare(b))
-                          .map(([groupName, channelId]) => (
-                            <p key={groupName}>
-                              {groupName} → #{channelId}
-                            </p>
-                          ))}
+                          .map(([groupName, value]) => {
+                            const items = Array.isArray(value)
+                              ? value
+                              : [{ channel_id: value, weight: 1 }]
+                            const totalWeight = items.reduce(
+                              (sum, item) =>
+                                sum + (item.weight > 0 ? item.weight : 1),
+                              0
+                            )
+                            const summary =
+                              items.length === 1
+                                ? `#${items[0].channel_id}`
+                                : items
+                                    .map((item) => {
+                                      const w =
+                                        item.weight > 0 ? item.weight : 1
+                                      const pct = Math.round(
+                                        (w / totalWeight) * 100
+                                      )
+                                      return `#${item.channel_id} (${pct}%)`
+                                    })
+                                    .join(', ')
+                            return (
+                              <p key={groupName}>
+                                {groupName} → {summary}
+                              </p>
+                            )
+                          })}
                       </div>
                     </TooltipContent>
                   </Tooltip>
