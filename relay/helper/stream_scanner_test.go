@@ -724,3 +724,54 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
+
+type failingPingWriter struct {
+	gin.ResponseWriter
+	err error
+}
+
+func (w *failingPingWriter) Write(p []byte) (int, error) {
+	return 0, w.err
+}
+
+func (w *failingPingWriter) WriteString(s string) (int, error) {
+	return 0, w.err
+}
+
+func TestStreamScannerHandler_PingFailureStopsUpstreamPromptly(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	oldEnabled, oldSeconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = oldEnabled, oldSeconds
+	})
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Writer = &failingPingWriter{ResponseWriter: c.Writer, err: fmt.Errorf("broken pipe")}
+	resp := &http.Response{StatusCode: http.StatusOK, Body: pr, Header: make(http.Header)}
+	info := &relaycommon.RelayInfo{StartTime: time.Now()}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StreamScannerHandler did not stop after ping failure")
+	}
+	assert.Equal(t, relaycommon.StreamEndReasonPingFail, info.StreamStatus.EndReason)
+}

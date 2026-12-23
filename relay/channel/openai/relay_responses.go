@@ -212,7 +212,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
 		}
 	}
-	return accumulator.Finish(), nil
+	usage := accumulator.Finish()
+	if accumulator.UsedLocalEstimate() && usage.BillingUsage == nil {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	}
+	return usage, nil
 }
 
 func rewriteSGLangResponsesCreatedAt(info *relaycommon.RelayInfo, payload []byte, path string, createdAt dto.IntValue) []byte {

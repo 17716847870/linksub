@@ -802,3 +802,119 @@ func TestOaiResponsesMasksUpstreamErrorHintsInStreamAndJSON(t *testing.T) {
 		})
 	}
 }
+
+type failingAfterChunkReader struct {
+	chunks [][]byte
+	idx    int
+	err    error
+}
+
+func (r *failingAfterChunkReader) Read(p []byte) (int, error) {
+	if r.idx < len(r.chunks) {
+		n := copy(p, r.chunks[r.idx])
+		r.idx++
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *failingAfterChunkReader) Close() error { return nil }
+
+func TestStreamInterruptionFramingAndLocalEstimateAudit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	t.Run("OaiResponsesStreamHandler keeps conservative billing and flags local estimate on response.failed without usage", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeResponses,
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			OriginModelName: "gpt-6.3-astra",
+			IsStream:        true,
+			DisablePing:     true,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(1200)
+		body := "event: response.output_text.delta\n" +
+			`data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n" +
+			"event: response.failed\n" +
+			`data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"boom"}}}` + "\n\n"
+		resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"text/event-stream"}}}
+
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 1200, usage.PromptTokens)
+		assert.Equal(t, 1, usage.CompletionTokens)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("OaiStreamHandler emits SSE error event and preserves billing on mid-stream scanner error", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RelayFormat:     types.RelayFormatOpenAI,
+			OriginModelName: "gpt-4o",
+			IsStream:        true,
+			DisablePing:     true,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(500)
+		reader := &failingAfterChunkReader{
+			chunks: [][]byte{
+				[]byte(`data: {"id":"c1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}` + "\n\n"),
+				[]byte(`data: {"id":"c1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":null}]}` + "\n\n"),
+			},
+			err: errors.New("connection reset by peer"),
+		}
+		resp := &http.Response{StatusCode: http.StatusOK, Body: reader, Header: http.Header{"Content-Type": []string{"text/event-stream"}}}
+
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 500, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		out := rec.Body.String()
+		assert.Contains(t, out, "data: {\"error\":")
+		assert.Contains(t, out, "connection reset by peer")
+		assert.Contains(t, out, "data: [DONE]")
+	})
+
+	t.Run("OaiResponsesToChatStreamHandler emits valid SSE error frame instead of raw JSON after output", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RelayFormat:     types.RelayFormatOpenAI,
+			OriginModelName: "gpt-6.3-astra",
+			IsStream:        true,
+			DisablePing:     true,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(800)
+		body := strings.Join([]string{
+			`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-6.3-astra","created_at":1710000000}}`,
+			`data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial answer"}`,
+			`data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"type":"server_error","code":"server_error","message":"upstream failed"}}}`,
+			``,
+		}, "\n")
+		resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{"Content-Type": []string{"text/event-stream"}}}
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 800, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		out := rec.Body.String()
+		assert.Contains(t, out, "data: {\"error\":")
+		assert.Contains(t, out, "data: [DONE]")
+		assert.NotContains(t, out, "\n{\"error\":")
+	})
+}

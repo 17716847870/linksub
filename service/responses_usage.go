@@ -16,14 +16,24 @@ import (
 // Finish's usage through the normal text billing path, including interrupted
 // streams. Observe and Finish must be called by the same stream owner.
 type ResponsesUsageAccumulator struct {
-	info           *relaycommon.RelayInfo
-	usage          *dto.Usage
-	outputText     strings.Builder
-	imageCounter   relaycommon.ImageGenerationCallCounter
-	imageCommitted bool
-	hasOutputItem  bool
-	started        bool
-	finished       bool
+	info              *relaycommon.RelayInfo
+	usage             *dto.Usage
+	outputText        strings.Builder
+	imageCounter      relaycommon.ImageGenerationCallCounter
+	imageCommitted    bool
+	hasOutputItem     bool
+	started           bool
+	finished          bool
+	usedLocalEstimate bool
+}
+
+// UsedLocalEstimate reports whether Finish filled missing prompt or completion
+// tokens locally instead of relying purely on upstream usage.
+func (a *ResponsesUsageAccumulator) UsedLocalEstimate() bool {
+	if a == nil {
+		return false
+	}
+	return a.usedLocalEstimate
 }
 
 // HasOutput reports whether any generated output, tool item, or usage was observed.
@@ -114,6 +124,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		if output := a.outputText.String(); output != "" {
 			if !a.info.StreamStatus.ResponseFailed() || strings.TrimSpace(output) != "" {
 				a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+				a.usedLocalEstimate = true
 			}
 		}
 	}
@@ -123,6 +134,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		a.usedLocalEstimate = true
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	if a.usage.BillingUsage != nil {

@@ -368,6 +368,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		return usage, nil
 	}
 
+	var streamInterruptErr *types.NewAPIError
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
 		errMsg := "upstream stream interrupted"
 		if info.StreamStatus.EndError != nil {
@@ -382,6 +383,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			writeMidStreamOpenAIError(c, info, interruptErr)
 			return &dto.Usage{}, nil
 		}
+		streamInterruptErr = interruptErr
 	}
 
 	// 处理最后的响应
@@ -451,6 +453,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	for _, name := range streamFunctionCallNames {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+	}
+
+	if streamInterruptErr != nil {
+		writeMidStreamOpenAIError(c, info, streamInterruptErr)
+		return usage, nil
 	}
 
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
