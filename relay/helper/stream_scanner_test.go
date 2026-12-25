@@ -775,3 +775,38 @@ func TestStreamScannerHandler_PingFailureStopsUpstreamPromptly(t *testing.T) {
 	}
 	assert.Equal(t, relaycommon.StreamEndReasonPingFail, info.StreamStatus.EndReason)
 }
+
+func TestStreamScannerHandlerWithFlush_SuppressesPingWhileBufferingPreOutput(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	oldEnabled, oldSeconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = oldEnabled, oldSeconds
+	})
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	pr, pw := io.Pipe()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	resp := &http.Response{StatusCode: http.StatusOK, Body: pr, Header: make(http.Header)}
+	info := &relaycommon.RelayInfo{StartTime: time.Now()}
+
+	go func() {
+		_, _ = io.WriteString(pw, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n")
+		time.Sleep(1200 * time.Millisecond)
+		_ = pw.Close()
+	}()
+
+	flushed := false
+	StreamScannerHandlerWithFlush(c, resp, info, 5*time.Second, func(sr *StreamResult) {
+		flushed = true
+	}, func(data string, sr *StreamResult) {})
+
+	assert.False(t, flushed)
+	assert.False(t, c.Writer.Written(), "ping must not commit headers while pre-output buffering is active")
+	assert.Empty(t, rec.Body.String())
+}

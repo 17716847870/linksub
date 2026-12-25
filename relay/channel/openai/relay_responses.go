@@ -78,6 +78,25 @@ func isResponsesPreOutputEvent(eventType string) bool {
 	}
 }
 
+func writeMidStreamResponsesError(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) {
+	if c == nil || info == nil || streamErr == nil {
+		return
+	}
+	oaiErr := streamErr.ToOpenAIError(common.UpstreamAddresses(c)...)
+	payload, err := common.Marshal(gin.H{
+		"type": "error",
+		"error": gin.H{
+			"type":    oaiErr.Type,
+			"code":    oaiErr.Code,
+			"message": oaiErr.Message,
+		},
+	})
+	if err != nil {
+		return
+	}
+	_ = helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "error"}, string(payload))
+}
+
 func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, common.LogText("invalid response or response body"))
@@ -193,11 +212,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		return nil, retryableErr
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF &&
-		info.StreamStatus.ResponseOutcome() == "" &&
-		!accumulator.HasOutput() {
-		info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
-		if !hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
-			return nil, types.NewOpenAIError(errors.New("upstream closed responses stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		info.StreamStatus.ResponseOutcome() == "" {
+		if !accumulator.HasOutput() {
+			emptyErr := types.NewOpenAIError(errors.New("upstream closed responses stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+			if !hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
+				return nil, emptyErr
+			}
+			writeMidStreamResponsesError(c, info, emptyErr)
+		} else {
+			info.StreamStatus.MarkIncomplete("stream_eof")
+			writeMidStreamResponsesError(c, info, types.NewOpenAIError(errors.New("upstream responses stream closed unexpectedly before completion"), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway))
 		}
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
@@ -205,12 +230,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if info.StreamStatus.EndError != nil {
 			errMsg = info.StreamStatus.EndError.Error()
 		}
+		interruptErr := types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
 		if info.StreamStatus.ResponseOutcome() == "" && !accumulator.HasOutput() {
 			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
 		}
 		if !hasDeliveredOutput && (c.Writer == nil || !c.Writer.Written()) {
-			return nil, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+			return nil, interruptErr
 		}
+		writeMidStreamResponsesError(c, info, interruptErr)
 	}
 	usage := accumulator.Finish()
 	if accumulator.UsedLocalEstimate() && usage.BillingUsage == nil {

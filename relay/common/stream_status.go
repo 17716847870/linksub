@@ -225,6 +225,9 @@ func (s *StreamStatus) IsSuccessful() bool {
 	if !s.IsNormalEnd() || outcome.HasErrors {
 		return false
 	}
+	if outcome.ExpectsTerminal && outcome.Response == ResponseOutcomeUnknown && outcome.EndReason != StreamEndReasonDone {
+		return false
+	}
 	return outcome.Response == ResponseOutcomeUnknown || outcome.Response == ResponseOutcomeCompleted
 }
 

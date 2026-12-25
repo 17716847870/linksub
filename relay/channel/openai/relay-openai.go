@@ -325,8 +325,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		} else if lastStreamData != "" && !lastStreamDataFlushed {
 			preOutputBuffer = append(preOutputBuffer, lastStreamData)
 			if len(preOutputBuffer) >= maxPreOutputBufferedFrames {
-				flushFrame(preOutputBuffer[0], sr)
-				preOutputBuffer = preOutputBuffer[1:]
+				bufferPreOutput = false
+				for _, buffered := range preOutputBuffer {
+					flushFrame(buffered, sr)
+					if sr.IsStopped() {
+						return
+					}
+				}
+				preOutputBuffer = nil
 			}
 		}
 
@@ -352,10 +358,6 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			_ = handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 				&containStreamUsage, info, new(bool))
 		}
-		if !hasSubstantiveOutput && !containStreamUsage {
-			writeMidStreamOpenAIError(c, info, streamErr)
-			return &dto.Usage{}, nil
-		}
 		if !containStreamUsage {
 			usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 			usage.CompletionTokens += toolCount * 7
@@ -380,8 +382,6 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 		if !hasSubstantiveOutput {
 			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
-			writeMidStreamOpenAIError(c, info, interruptErr)
-			return &dto.Usage{}, nil
 		}
 		streamInterruptErr = interruptErr
 	}
@@ -427,11 +427,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if !hasFlushedToClient && (c.Writer == nil || !c.Writer.Written()) {
 			return nil, emptyErr
 		}
-		writeMidStreamOpenAIError(c, info, emptyErr)
-		return &dto.Usage{}, nil
-	}
-	if prematureEOF {
+		streamInterruptErr = emptyErr
+	} else if prematureEOF {
 		info.StreamStatus.MarkIncomplete("stream_eof")
+		if streamInterruptErr == nil {
+			streamInterruptErr = types.NewOpenAIError(errors.New("upstream stream closed unexpectedly before completion"), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
 	}
 
 	for _, buffered := range preOutputBuffer {

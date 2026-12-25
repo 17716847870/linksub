@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -187,9 +188,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
-	// upstreamFailed records a response.failed / response.error event and
-	// failedUsage the usage it reported, if any.
-	upstreamFailed := false
 	var failedUsage *dto.Usage
 
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo == nil {
@@ -279,17 +277,26 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if streamResp.Response != nil {
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
-		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
-			upstreamFailed = true
+		service.ObserveResponsesOutcome(info, &streamResp)
+		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" || streamResp.Type == "error" {
 			if streamResp.Response != nil {
 				failedUsage = streamResp.Response.Usage
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && (oaiErr.Type != "" || oaiErr.Message != "" || oaiErr.Code != nil) {
+					copied := *oaiErr
+					if copied.Type == "" {
+						copied.Type = "upstream_error"
+					}
+					codeStr := ""
+					if copied.Code != nil {
+						codeStr = fmt.Sprint(copied.Code)
+					}
+					streamErr = types.WithOpenAIError(copied, service.InferStreamErrorStatus(copied.Type, codeStr))
 					stopStream(sr, streamErr)
 					return
 				}
 			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			status := service.InferStreamErrorStatus("", streamResp.Code)
+			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, status)
 			stopStream(sr, streamErr)
 			return
 		}
@@ -308,14 +315,14 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	})
 
+	info.StreamStatus.RequireTerminal()
+
 	if streamErr != nil {
-		if !upstreamFailed || state.UsageText() == "" {
+		if c.Writer == nil || !c.Writer.Written() {
 			return nil, streamErr
 		}
-		// The upstream failed after output reached the client: bill the
-		// delivered output (upstream usage when reported, otherwise the
-		// estimate) and send the client the same error the failed request
-		// path writes. stream_status already records the failure.
+		// The upstream failed after output or headers reached the client:
+		// conservatively bill input + delivered output and send an SSE error frame.
 		usage := relayconvert.UsageFromResponsesUsage(failedUsage)
 		if usage.TotalTokens == 0 {
 			usage = state.Usage()
@@ -341,6 +348,39 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		logger.LogError(c, common.LogText("responses stream failed after output was delivered, billing the delivered output: %s", streamErr.Error()))
 		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
 		writeMidStreamOpenAIError(c, info, streamErr)
+		return usage, nil
+	}
+
+	var interruptErr *types.NewAPIError
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
+		errMsg := "upstream responses stream interrupted"
+		if info.StreamStatus.EndError != nil {
+			errMsg = info.StreamStatus.EndError.Error()
+		}
+		interruptErr = types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		if info.StreamStatus.ResponseOutcome() == "" && state.UsageText() == "" {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
+		}
+	} else if info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF && info.StreamStatus.ResponseOutcome() == "" {
+		if state.UsageText() == "" {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+			interruptErr = types.NewOpenAIError(errors.New("upstream closed responses stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		} else {
+			info.StreamStatus.MarkIncomplete("stream_eof")
+			interruptErr = types.NewOpenAIError(errors.New("upstream responses stream closed unexpectedly before completion"), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
+	}
+	if interruptErr != nil {
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, interruptErr
+		}
+		usage := state.Usage()
+		if usage == nil || usage.TotalTokens == 0 {
+			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			state.SetUsage(usage)
+		}
+		interruptErr.SetMessage(common.MessageWithRequestId(interruptErr.Error(), c.GetString(common.RequestIdKey)))
+		writeMidStreamOpenAIError(c, info, interruptErr)
 		return usage, nil
 	}
 

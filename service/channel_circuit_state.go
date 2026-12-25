@@ -267,7 +267,8 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 					state.Streak = 0
 				}
 				state.Buckets[bucket] = value
-				trip = state.Streak >= cmd.Limits.Threshold || failed >= cmd.Limits.Threshold && total >= cmd.Limits.MinSamples && failed*100 >= total*cmd.Limits.Rate
+				streakThreshold := max(cmd.Limits.Threshold, min(total/50, cmd.Limits.Threshold*5))
+				trip = state.Streak >= streakThreshold || failed >= cmd.Limits.Threshold && total >= cmd.Limits.MinSamples && failed*100 >= total*cmd.Limits.Rate
 			}
 			if outcome != 1 && (owns || state.Phase == "warmup" || outcome >= 3 || trip) {
 				if total == 0 {

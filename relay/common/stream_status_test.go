@@ -180,3 +180,23 @@ func TestStreamStatus_Summary_NilSafe(t *testing.T) {
 	var s *StreamStatus
 	assert.Equal(t, "StreamStatus<nil>", s.Summary())
 }
+
+func TestStreamStatus_IsSuccessful_TruncatedExpectsTerminal(t *testing.T) {
+	t.Parallel()
+
+	truncated := NewStreamStatus()
+	truncated.RequireTerminal()
+	truncated.SetEndReason(StreamEndReasonEOF, nil)
+	assert.False(t, truncated.IsSuccessful())
+
+	completedEOF := NewStreamStatus()
+	completedEOF.RequireTerminal()
+	completedEOF.MarkCompleted()
+	completedEOF.SetEndReason(StreamEndReasonEOF, nil)
+	assert.True(t, completedEOF.IsSuccessful())
+
+	doneWithoutExplicitMark := NewStreamStatus()
+	doneWithoutExplicitMark.RequireTerminal()
+	doneWithoutExplicitMark.SetEndReason(StreamEndReasonDone, nil)
+	assert.True(t, doneWithoutExplicitMark.IsSuccessful())
+}

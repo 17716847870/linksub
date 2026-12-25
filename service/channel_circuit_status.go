@@ -474,7 +474,8 @@ func evaluateCircuitScopeStatus(
 		}
 	}
 
-	if (phase == "open" || phase == "probe_ready" || phase == "probing" || phase == "half_open") && windowTotal == 0 && state.TripTotal > 0 {
+	tripRecent := phase == "open" || (state.Updated > 0 && now-state.Updated <= limits.Window)
+	if tripRecent && (phase == "open" || phase == "probe_ready" || phase == "probing" || phase == "half_open") && windowTotal == 0 && state.TripTotal > 0 {
 		windowTotal = state.TripTotal
 		windowFailed = state.TripFailed
 		if streak == 0 {

@@ -264,7 +264,7 @@ func TestOaiStreamHandlerErrorsAndPreOutputBuffering(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), `"content":"Hello"`)
 	})
 
-	t.Run("zero-output stream error after auto-flush writes error event and bills zero tokens", func(t *testing.T) {
+	t.Run("zero-output stream error after auto-flush writes error event and bills prompt conservatively", func(t *testing.T) {
 		rec := &flushNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -312,14 +312,13 @@ func TestOaiStreamHandlerErrorsAndPreOutputBuffering(t *testing.T) {
 		require.NoError(t, <-writerErr)
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Zero(t, usage.PromptTokens)
-		assert.Zero(t, usage.CompletionTokens)
-		assert.Zero(t, usage.TotalTokens)
+		assert.Equal(t, 120000, usage.PromptTokens)
+		assert.GreaterOrEqual(t, usage.TotalTokens, 120000)
 		assert.True(t, info.StreamStatus.ResponseFailed())
 		assert.Contains(t, rec.Body.String(), "Upstream request failed")
 	})
 
-	t.Run("zero-output scanner error after auto-flush marks failed and bills zero tokens", func(t *testing.T) {
+	t.Run("zero-output scanner error after auto-flush marks failed and bills prompt conservatively", func(t *testing.T) {
 		rec := &flushNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -364,12 +363,42 @@ func TestOaiStreamHandlerErrorsAndPreOutputBuffering(t *testing.T) {
 		require.NoError(t, <-writerErr)
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Zero(t, usage.PromptTokens)
+		assert.Equal(t, 120000, usage.PromptTokens)
 		assert.Zero(t, usage.CompletionTokens)
-		assert.Zero(t, usage.TotalTokens)
+		assert.Equal(t, 120000, usage.TotalTokens)
 		assert.True(t, info.StreamStatus.ResponseFailed())
 		assert.Contains(t, rec.Body.String(), `"error"`)
 		assert.Contains(t, rec.Body.String(), "stream reset by peer")
+	})
+
+	t.Run("mid-stream bare EOF emits SSE error instead of normal completion and bills conservatively", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RelayFormat:     types.RelayFormatOpenAI,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(500)
+		body := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 500, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Contains(t, rec.Body.String(), `"error"`)
+		assert.Contains(t, rec.Body.String(), "closed unexpectedly")
 	})
 }
 
@@ -415,7 +444,7 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		assert.True(t, info.StreamStatus.ResponseFailed())
 	})
 
-	t.Run("expired retry budget flushes failed event and charges zero prompt tokens", func(t *testing.T) {
+	t.Run("expired retry budget flushes failed event and bills prompt conservatively", func(t *testing.T) {
 		common.RetryTimes = 2
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
@@ -439,7 +468,8 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Zero(t, usage.TotalTokens)
+		assert.Equal(t, 100, usage.PromptTokens)
+		assert.Equal(t, 100, usage.TotalTokens)
 		assert.True(t, info.StreamStatus.ResponseFailed())
 		assert.Contains(t, rec.Body.String(), "upstream failed")
 	})
@@ -503,7 +533,7 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Zero(t, usage.TotalTokens)
+		assert.Equal(t, 100, usage.PromptTokens)
 		assert.Contains(t, rec.Body.String(), "response.created")
 		assert.Contains(t, rec.Body.String(), "invalid_prompt")
 	})
@@ -582,7 +612,7 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), `"delta":"hello"`)
 	})
 
-	t.Run("zero-output scanner error after auto-flush marks failed and bills zero tokens", func(t *testing.T) {
+	t.Run("zero-output scanner error after auto-flush marks failed, writes error event, and bills prompt conservatively", func(t *testing.T) {
 		common.RetryTimes = 2
 		rec := &flushNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
 		c, _ := gin.CreateTestContext(rec)
@@ -629,9 +659,44 @@ func TestOaiResponsesStreamHandlerPreOutputRetryAndEmptyEOF(t *testing.T) {
 		require.NoError(t, <-writerErr)
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Zero(t, usage.PromptTokens)
+		assert.Equal(t, 140000, usage.PromptTokens)
 		assert.Zero(t, usage.CompletionTokens)
-		assert.Zero(t, usage.TotalTokens)
+		assert.Equal(t, 140000, usage.TotalTokens)
 		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, rec.Body.String(), "event: error")
+		assert.Contains(t, rec.Body.String(), "INTERNAL_ERROR")
+	})
+
+	t.Run("responses-to-chat bare EOF truncation emits SSE error, marks unsuccessful, and bills conservatively", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			RelayFormat:     types.RelayFormatOpenAI,
+			IsStream:        true,
+			DisablePing:     true,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		}
+		info.SetEstimatePromptTokens(600)
+		body := strings.Join([]string{
+			`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-6.3-astra","created_at":1710000000}}`,
+			`data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial output"}`,
+			``,
+		}, "\n")
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 600, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Contains(t, rec.Body.String(), `"error"`)
+		assert.Contains(t, rec.Body.String(), "closed unexpectedly")
 	})
 }

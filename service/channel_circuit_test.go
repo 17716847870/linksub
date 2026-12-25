@@ -1028,6 +1028,34 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 				assert.Equal(t, "warmup", v3.States[0].Phase)
 				assert.Zero(t, v3.States[0].Successes)
 				assert.Zero(t, v3.States[0].TripTotal)
+
+				// 4. High-QPS adaptive streak threshold: 5 failures after 1000 successes
+				// must not false-trip, while reaching the scaled streak (total/50 = 20) does.
+				prefixHQ := "test:hq:{" + uuid.NewString() + "}:"
+				keysHQ := []string{prefixHQ + "channel", prefixHQ + "key", prefixHQ + "model", prefixHQ + "km"}
+				runHQ := func(cmd circuitCommand) circuitResult {
+					if backend == "memory" {
+						return mem.execute(keysHQ, cmd)
+					}
+					encoded, err := common.Marshal(cmd)
+					require.NoError(t, err)
+					raw, err := rdb.Eval(context.Background(), channelCircuitScript, keysHQ, string(encoded)).Text()
+					require.NoError(t, err)
+					var res circuitResult
+					require.NoError(t, common.Unmarshal([]byte(raw), &res))
+					return res
+				}
+				for i := range 1000 {
+					runHQ(circuitCommand{Op: "complete", Token: fmt.Sprintf("ok-%d", i), Now: 2_000_000 + int64(i), Outcomes: []int{1, 1, 1, 1}, Count: []bool{true, true, true, true}, Jitter: 20, Limits: limits})
+				}
+				for i := range 5 {
+					runHQ(circuitCommand{Op: "complete", Token: fmt.Sprintf("f-%d", i), Now: 2_002_000 + int64(i), Outcomes: []int{2, 0, 0, 0}, Count: []bool{true, false, false, false}, Jitter: 20, Limits: limits})
+				}
+				assert.True(t, runHQ(circuitCommand{Op: "acquire", Token: "probe-hq", Now: 2_002_500, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed, "5 failures out of 1005 requests must not false-trip")
+				for i := 5; i < 20; i++ {
+					runHQ(circuitCommand{Op: "complete", Token: fmt.Sprintf("f-%d", i), Now: 2_003_000 + int64(i), Outcomes: []int{2, 0, 0, 0}, Count: []bool{true, false, false, false}, Jitter: 20, Limits: limits})
+				}
+				assert.False(t, runHQ(circuitCommand{Op: "acquire", Token: "probe-hq2", Now: 2_003_500, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed, "20 consecutive failures at 1020 window total must trip")
 			})
 		}
 
@@ -1068,5 +1096,18 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 		assert.Equal(t, 6, status.WindowFailed)
 		assert.Equal(t, 6, status.WindowTotal)
 		assert.Equal(t, 5, status.MaxStreak)
+
+		// Expired probe_ready scopes older than the failure window must not keep displaying stale trip stats.
+		staleAt := nowMs - currentChannelCircuitLimits().Window - 60_000
+		channelCircuits.states = map[string]*circuitState{
+			prefix + "model:" + modelHash: {Phase: "open", Until: staleAt + 30_000, Level: 1, TripTotal: 50, TripFailed: 10, TripStreak: 5, Updated: staleAt},
+		}
+		staleOv := InspectChannelCircuits([]*model.Channel{ch1})
+		require.Len(t, staleOv.Groups, 1)
+		staleStatus := staleOv.Groups[0].Channels[0]
+		assert.Equal(t, "probe_ready", staleStatus.HealthState)
+		assert.Zero(t, staleStatus.WindowTotal)
+		assert.Zero(t, staleStatus.WindowFailed)
+		assert.Zero(t, staleStatus.MaxStreak)
 	})
 }

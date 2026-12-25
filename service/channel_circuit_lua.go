@@ -69,7 +69,8 @@ else
       local b=s.buckets[tick] or {total=0,failed=0};b.total=b.total+1;total=total+1
       if outcome~=1 then b.failed=b.failed+1;failed=failed+1;s.streak=s.streak+1 else s.streak=0 end
       s.buckets[tick]=b
-      trip=s.streak>=cmd.limits.threshold or (failed>=cmd.limits.threshold and total>=cmd.limits.min_samples and failed*100>=total*cmd.limits.rate)
+      local streak_threshold=math.max(cmd.limits.threshold,math.min(math.floor(total/50),cmd.limits.threshold*5))
+      trip=s.streak>=streak_threshold or (failed>=cmd.limits.threshold and total>=cmd.limits.min_samples and failed*100>=total*cmd.limits.rate)
      end
      if outcome~=1 and (owns or s.phase=='warmup' or outcome>=3 or trip) then
       if total==0 then total=1;failed=1 end

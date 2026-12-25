@@ -2,6 +2,7 @@ package claude
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -86,6 +87,43 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 	return relayconvert.FormatClaudeResponseInfo(claudeResponse, oaiResponse, claudeInfo)
 }
 
+func inferClaudeStreamErrorStatus(errorType string) int {
+	switch strings.ToLower(strings.TrimSpace(errorType)) {
+	case "invalid_request_error":
+		return http.StatusBadRequest
+	case "authentication_error":
+		return http.StatusUnauthorized
+	case "permission_error":
+		return http.StatusForbidden
+	case "not_found_error":
+		return http.StatusNotFound
+	case "request_too_large":
+		return http.StatusRequestEntityTooLarge
+	case "rate_limit_error":
+		return http.StatusTooManyRequests
+	case "overloaded_error":
+		return 529
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+func writeMidStreamClaudeError(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) {
+	if c == nil || info == nil || streamErr == nil {
+		return
+	}
+	upstreamURLs := common.UpstreamAddresses(c)
+	switch info.RelayFormat {
+	case types.RelayFormatClaude:
+		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: streamErr.ToClaudeError(upstreamURLs...)})
+	default:
+		_ = helper.ObjectData(c, gin.H{"error": streamErr.ToOpenAIError(upstreamURLs...)})
+		if info.RelayFormat == types.RelayFormatOpenAI {
+			helper.Done(c)
+		}
+	}
+}
+
 func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
@@ -94,7 +132,9 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
-		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
+		status := inferClaudeStreamErrorStatus(claudeError.Type)
+		info.StreamStatus.MarkFailed(claudeError.Type, claudeError.Type, status)
+		return types.WithClaudeError(*claudeError, status)
 	}
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
@@ -272,7 +312,7 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 	}
 }
 
-func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+func finalizeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
 	// Claude input_tokens excludes cache reads and writes, so a fully cached
 	// prompt reports zero input; the prompt is uncounted only when the total
 	// with cache is zero as well. Zero output is uncounted only when content
@@ -301,6 +341,10 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 		claudeInfo.Usage.UsageSemantic = "anthropic"
 	}
 	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
+}
+
+func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	finalizeClaudeStreamUsage(c, info, claudeInfo)
 
 	if info.RelayFormat == types.RelayFormatClaude {
 		//
@@ -348,7 +392,43 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	})
 	info.StreamStatus.RequireTerminal()
 	if err != nil {
-		return nil, err
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, err
+		}
+		// Bytes were already delivered to the client; settle conservatively
+		// instead of refunding and emit a mid-stream error frame.
+		finalizeClaudeStreamUsage(c, info, claudeInfo)
+		writeMidStreamClaudeError(c, info, err)
+		return claudeInfo.Usage, nil
+	}
+
+	var interruptErr *types.NewAPIError
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
+		errMsg := "upstream claude stream interrupted"
+		if info.StreamStatus.EndError != nil {
+			errMsg = info.StreamStatus.EndError.Error()
+		}
+		interruptErr = types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		if info.StreamStatus.ResponseOutcome() == "" {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
+		}
+	} else if info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF && info.StreamStatus.ResponseOutcome() == "" {
+		hasDeliveredText := claudeInfo.ResponseText.Len() > 0 || claudeInfo.ToolUseCount > 0 || claudeInfo.Usage.CompletionTokens > 0
+		if !hasDeliveredText {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+			interruptErr = types.NewOpenAIError(errors.New("upstream closed claude stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		} else {
+			info.StreamStatus.MarkIncomplete("stream_eof")
+			interruptErr = types.NewOpenAIError(errors.New("upstream claude stream closed unexpectedly before completion"), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
+	}
+	if interruptErr != nil {
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, interruptErr
+		}
+		finalizeClaudeStreamUsage(c, info, claudeInfo)
+		writeMidStreamClaudeError(c, info, interruptErr)
+		return claudeInfo.Usage, nil
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

@@ -306,26 +306,29 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 			wantCompletion: tokenkit.Count(model, "final answer"),
 		},
 		{
-			name: "explicit failure without usage bills nothing",
+			name: "explicit failure without usage bills prompt conservatively",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},
 				{Type: "response.failed", Response: &dto.OpenAIResponsesResponse{Status: []byte(`"failed"`)}},
 			},
+			wantPrompt: 100,
 		},
 		{
-			name: "explicit failure after whitespace-only delta bills nothing",
+			name: "explicit failure after whitespace-only delta bills prompt without bogus completion",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},
 				{Type: "response.output_text.delta", Delta: " \n "},
 				{Type: "response.failed", Response: &dto.OpenAIResponsesResponse{Status: []byte(`"failed"`)}},
 			},
+			wantPrompt: 100,
 		},
 		{
-			name: "flat error event bills nothing",
+			name: "flat error event bills prompt conservatively",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},
 				{Type: "error", Code: "server_error"},
 			},
+			wantPrompt: 100,
 		},
 		{
 			name: "no upstream events bills nothing",

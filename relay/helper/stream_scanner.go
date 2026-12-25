@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -148,15 +149,19 @@ func StreamScannerHandlerWithFlush(
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
 
 	var (
-		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner     = NewStreamScanner(resp.Body)
-		ticker      = time.NewTicker(streamingTimeout)
-		pingTicker  *time.Ticker
-		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
-		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
-		cleanupOnce sync.Once
-		stopOnce    sync.Once
+		stopChan           = make(chan bool, 3) // 增加缓冲区避免阻塞
+		scanner            = NewStreamScanner(resp.Body)
+		ticker             = time.NewTicker(streamingTimeout)
+		pingTicker         *time.Ticker
+		writeMutex         sync.Mutex     // Mutex to protect concurrent writes
+		wg                 sync.WaitGroup // 用于等待所有 goroutine 退出
+		cleanupOnce        sync.Once
+		stopOnce           sync.Once
+		bufferingPreOutput atomic.Bool
 	)
+	if flushAfter > 0 && onFlush != nil {
+		bufferingPreOutput.Store(true)
+	}
 
 	stop := func() {
 		stopOnce.Do(func() {
@@ -232,6 +237,12 @@ func StreamScannerHandlerWithFlush(
 					func() {
 						writeMutex.Lock()
 						defer writeMutex.Unlock()
+						// Hold SSE keepalive pings until pre-output buffering flushes or
+						// substantive output commits the response, so transparent channel
+						// failover stays possible within the pre-output retry budget.
+						if bufferingPreOutput.Load() && (c.Writer == nil || !c.Writer.Written()) {
+							return
+						}
 						err = PingData(c)
 					}()
 					if err != nil {
@@ -293,6 +304,7 @@ func StreamScannerHandlerWithFlush(
 				}
 			case <-flushCh:
 				flushCh = nil
+				bufferingPreOutput.Store(false)
 				if ctx.Err() != nil || (c.Request != nil && c.Request.Context().Err() != nil) {
 					continue
 				}
