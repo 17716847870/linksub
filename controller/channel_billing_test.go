@@ -1,14 +1,19 @@
 package controller
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -215,4 +220,206 @@ func TestUpdateStandardChannelBalanceCustomCapturesUpstreamUsed(t *testing.T) {
 	assert.InDelta(t, 76.55, result.Balance, 1e-9)
 	require.NotNil(t, result.UpstreamUsed)
 	assert.InDelta(t, 23.45, *result.UpstreamUsed, 1e-9)
+}
+
+func resetChannelTodayQuotaCacheForTest(t *testing.T) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	channelTodayQuotaCacheMu.Lock()
+	origLoader := queryChannelsUsedQuota
+	origWait := channelTodayQuotaWait
+	origTTL := channelTodayQuotaTTL
+	channelTodayQuotaCache = make(map[channelTodayQuotaCacheKey]channelTodayQuotaCacheEntry)
+	channelTodayQuotaFlight = make(map[channelTodayQuotaCacheKey]chan struct{})
+	channelTodayQuotaCacheMu.Unlock()
+
+	t.Cleanup(func() {
+		channelTodayQuotaCacheMu.Lock()
+		inFlight := make([]chan struct{}, 0, len(channelTodayQuotaFlight))
+		for _, done := range channelTodayQuotaFlight {
+			inFlight = append(inFlight, done)
+		}
+		channelTodayQuotaCacheMu.Unlock()
+		for _, done := range inFlight {
+			<-done
+		}
+		channelTodayQuotaCacheMu.Lock()
+		queryChannelsUsedQuota = origLoader
+		channelTodayQuotaWait = origWait
+		channelTodayQuotaTTL = origTTL
+		channelTodayQuotaCache = make(map[channelTodayQuotaCacheKey]channelTodayQuotaCacheEntry)
+		channelTodayQuotaFlight = make(map[channelTodayQuotaCacheKey]chan struct{})
+		channelTodayQuotaCacheMu.Unlock()
+	})
+}
+
+func newTestChannelQuotaContext(rawQuery string) *gin.Context {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	target := "/api/channel/"
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	ctx.Request = httptest.NewRequest(http.MethodGet, target, nil)
+	return ctx
+}
+
+func TestAttachChannelTodayUsedQuotaColdStartDeduplicatesAndBoundsWait(t *testing.T) {
+	resetChannelTodayQuotaCacheForTest(t)
+
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	channelTodayQuotaCacheMu.Lock()
+	channelTodayQuotaWait = 20 * time.Millisecond
+	channelTodayQuotaTTL = time.Minute
+	queryChannelsUsedQuota = func(startTime int64, endTime int64) (map[int]int64, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		return map[int]int64{199: 42000}, nil
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	var wg sync.WaitGroup
+	results := make([]int64, 4)
+	for i := range results {
+		wg.Go(func() {
+			ch := &model.Channel{Id: 199}
+			attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{ch})
+			results[i] = ch.TodayUsedQuota
+		})
+	}
+
+	<-started
+	wg.Wait()
+	assert.Equal(t, int32(1), calls.Load(), "concurrent cold requests should trigger only one DB query")
+	for _, got := range results {
+		assert.Equal(t, int64(0), got, "slow cold query should return without blocking caller")
+	}
+
+	close(release)
+	require.Eventually(t, func() bool {
+		ch := &model.Channel{Id: 199}
+		attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{ch})
+		return ch.TodayUsedQuota == 42000
+	}, time.Second, 5*time.Millisecond)
+	assert.Equal(t, int32(1), calls.Load(), "warm cache hit should not trigger another DB query")
+}
+
+func TestAttachChannelTodayUsedQuotaStaleWhileRevalidateAndErrorCooldown(t *testing.T) {
+	resetChannelTodayQuotaCacheForTest(t)
+
+	var calls atomic.Int32
+	refreshStarted := make(chan struct{}, 2)
+	refreshRelease := make(chan struct{})
+	var failRefresh atomic.Bool
+
+	channelTodayQuotaCacheMu.Lock()
+	channelTodayQuotaWait = 200 * time.Millisecond
+	channelTodayQuotaTTL = time.Minute
+	queryChannelsUsedQuota = func(startTime int64, endTime int64) (map[int]int64, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			return map[int]int64{199: 1000}, nil
+		}
+		refreshStarted <- struct{}{}
+		<-refreshRelease
+		if failRefresh.Load() {
+			return nil, errors.New("db overloaded")
+		}
+		return map[int]int64{199: 2500}, nil
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	// Cold start with fast DB finishes synchronously.
+	initial := &model.Channel{Id: 199}
+	attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{initial})
+	assert.Equal(t, int64(1000), initial.TodayUsedQuota)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Expire the cached entry to exercise stale-while-revalidate.
+	channelTodayQuotaCacheMu.Lock()
+	for k, entry := range channelTodayQuotaCache {
+		entry.expiresAt = time.Now().Add(-time.Second)
+		channelTodayQuotaCache[k] = entry
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	// Multiple callers should immediately receive stale value (1000) while only 1 refresh starts.
+	for range 3 {
+		ch := &model.Channel{Id: 199}
+		attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{ch})
+		assert.Equal(t, int64(1000), ch.TodayUsedQuota)
+	}
+	<-refreshStarted
+	assert.Equal(t, int32(2), calls.Load())
+
+	// Make this refresh fail and verify stale data is preserved under error cooldown.
+	failRefresh.Store(true)
+	close(refreshRelease)
+	require.Eventually(t, func() bool {
+		channelTodayQuotaCacheMu.Lock()
+		defer channelTodayQuotaCacheMu.Unlock()
+		return len(channelTodayQuotaFlight) == 0
+	}, time.Second, 5*time.Millisecond)
+
+	chAfterErr := &model.Channel{Id: 199}
+	attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{chAfterErr})
+	assert.Equal(t, int64(1000), chAfterErr.TodayUsedQuota)
+	assert.Equal(t, int32(2), calls.Load(), "error cooldown should prevent immediate retry storm")
+
+	// Clear cooldown and let the next background refresh succeed.
+	failRefresh.Store(false)
+	refreshRelease = make(chan struct{})
+	channelTodayQuotaCacheMu.Lock()
+	for k, entry := range channelTodayQuotaCache {
+		entry.retryAfter = time.Time{}
+		channelTodayQuotaCache[k] = entry
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	chTrigger := &model.Channel{Id: 199}
+	attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{chTrigger})
+	assert.Equal(t, int64(1000), chTrigger.TodayUsedQuota)
+	<-refreshStarted
+	close(refreshRelease)
+
+	require.Eventually(t, func() bool {
+		ch := &model.Channel{Id: 199}
+		attachChannelTodayUsedQuota(newTestChannelQuotaContext("tz_offset=480"), []*model.Channel{ch})
+		return ch.TodayUsedQuota == 2500
+	}, time.Second, 5*time.Millisecond)
+	assert.Equal(t, int32(3), calls.Load())
+}
+
+func TestAttachChannelTodayUsedQuotaCachedOnlySkipsColdQuery(t *testing.T) {
+	resetChannelTodayQuotaCacheForTest(t)
+
+	var calls atomic.Int32
+	channelTodayQuotaCacheMu.Lock()
+	channelTodayQuotaWait = 200 * time.Millisecond
+	channelTodayQuotaTTL = time.Minute
+	queryChannelsUsedQuota = func(startTime int64, endTime int64) (map[int]int64, error) {
+		calls.Add(1)
+		return map[int]int64{200: 7777}, nil
+	}
+	channelTodayQuotaCacheMu.Unlock()
+
+	// Cache miss with allowRefresh=false must not hit DB.
+	cold := &model.Channel{Id: 200}
+	attachChannelTodayUsedQuotaWithRefresh(newTestChannelQuotaContext(""), []*model.Channel{cold}, false)
+	assert.Equal(t, int64(0), cold.TodayUsedQuota)
+	assert.Equal(t, int32(0), calls.Load())
+
+	// Warm the cache, then cached-only read returns the cached quota without another query.
+	warm := &model.Channel{Id: 200}
+	attachChannelTodayUsedQuota(newTestChannelQuotaContext(""), []*model.Channel{warm})
+	assert.Equal(t, int64(7777), warm.TodayUsedQuota)
+	assert.Equal(t, int32(1), calls.Load())
+
+	cached := &model.Channel{Id: 200}
+	attachChannelTodayUsedQuotaWithRefresh(newTestChannelQuotaContext(""), []*model.Channel{cached}, false)
+	assert.Equal(t, int64(7777), cached.TodayUsedQuota)
+	assert.Equal(t, int32(1), calls.Load())
 }

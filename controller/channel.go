@@ -159,7 +159,12 @@ func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm
 	return query
 }
 
-const channelTodayQuotaCacheTTL = 10 * time.Second
+const (
+	channelTodayQuotaCacheTTL        = 60 * time.Second
+	channelTodayQuotaErrorCooldown   = 30 * time.Second
+	channelTodayQuotaColdWait        = 150 * time.Millisecond
+	channelTodayQuotaCacheMaxEntries = 64
+)
 
 type channelTodayQuotaCacheKey struct {
 	db        *gorm.DB
@@ -169,25 +174,38 @@ type channelTodayQuotaCacheKey struct {
 }
 
 type channelTodayQuotaCacheEntry struct {
-	quotas    map[int]int64
-	expiresAt time.Time
+	quotas       map[int]int64
+	hasData      bool
+	expiresAt    time.Time
+	retryAfter   time.Time
+	lastAccessed time.Time
 }
 
 var (
 	channelTodayQuotaCacheMu sync.Mutex
 	channelTodayQuotaCache   = make(map[channelTodayQuotaCacheKey]channelTodayQuotaCacheEntry)
+	channelTodayQuotaFlight  = make(map[channelTodayQuotaCacheKey]chan struct{})
+	queryChannelsUsedQuota   = model.GetChannelsUsedQuotaByRange
+	channelTodayQuotaWait    = channelTodayQuotaColdWait
+	channelTodayQuotaTTL     = channelTodayQuotaCacheTTL
 )
 
 func attachChannelTodayUsedQuota(c *gin.Context, channels []*model.Channel) {
+	attachChannelTodayUsedQuotaWithRefresh(c, channels, true)
+}
+
+func attachChannelTodayUsedQuotaWithRefresh(c *gin.Context, channels []*model.Channel, allowRefresh bool) {
 	if len(channels) == 0 {
 		return
 	}
 	now := time.Now()
 	_, defaultOffsetSec := now.Zone()
 	tzOffsetMinutes := defaultOffsetSec / 60
-	if rawOffset := c.Query("tz_offset"); rawOffset != "" {
-		if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= -720 && parsed <= 840 {
-			tzOffsetMinutes = parsed
+	if c != nil {
+		if rawOffset := c.Query("tz_offset"); rawOffset != "" {
+			if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= -720 && parsed <= 840 {
+				tzOffsetMinutes = parsed
+			}
 		}
 	}
 	loc := time.FixedZone("client", tzOffsetMinutes*60)
@@ -201,44 +219,140 @@ func attachChannelTodayUsedQuota(c *gin.Context, channels []*model.Channel) {
 		startTime: todayStart,
 		endTime:   tomorrowStart,
 	}
+
+	var (
+		quotas     map[int]int64
+		waitDone   chan struct{}
+		waitBudget time.Duration
+	)
+
 	channelTodayQuotaCacheMu.Lock()
-	if entry, ok := channelTodayQuotaCache[cacheKey]; ok && now.Before(entry.expiresAt) {
-		quotas := entry.quotas
+	entry, ok := channelTodayQuotaCache[cacheKey]
+	if ok && entry.hasData {
+		entry.lastAccessed = now
+		channelTodayQuotaCache[cacheKey] = entry
+		quotas = entry.quotas
+		if allowRefresh && !now.Before(entry.expiresAt) && !now.Before(entry.retryAfter) {
+			if _, running := channelTodayQuotaFlight[cacheKey]; !running {
+				done := make(chan struct{})
+				channelTodayQuotaFlight[cacheKey] = done
+				go refreshChannelTodayUsedQuota(cacheKey, done, queryChannelsUsedQuota, channelTodayQuotaTTL)
+			}
+		}
 		channelTodayQuotaCacheMu.Unlock()
-		for _, ch := range channels {
-			if ch != nil {
-				ch.TodayUsedQuota = quotas[ch.Id]
-			}
+	} else if !allowRefresh || (!entry.retryAfter.IsZero() && now.Before(entry.retryAfter)) {
+		channelTodayQuotaCacheMu.Unlock()
+		return
+	} else {
+		if existing, running := channelTodayQuotaFlight[cacheKey]; running {
+			waitDone = existing
+		} else {
+			done := make(chan struct{})
+			channelTodayQuotaFlight[cacheKey] = done
+			waitDone = done
+			go refreshChannelTodayUsedQuota(cacheKey, done, queryChannelsUsedQuota, channelTodayQuotaTTL)
 		}
+		waitBudget = channelTodayQuotaWait
+		channelTodayQuotaCacheMu.Unlock()
+	}
+
+	if waitDone != nil {
+		if waitBudget > 0 {
+			var reqDone <-chan struct{}
+			if c != nil && c.Request != nil {
+				reqDone = c.Request.Context().Done()
+			}
+			timer := time.NewTimer(waitBudget)
+			select {
+			case <-waitDone:
+			case <-timer.C:
+			case <-reqDone:
+			}
+			timer.Stop()
+		}
+		channelTodayQuotaCacheMu.Lock()
+		if refreshed, exists := channelTodayQuotaCache[cacheKey]; exists && refreshed.hasData {
+			refreshed.lastAccessed = time.Now()
+			channelTodayQuotaCache[cacheKey] = refreshed
+			quotas = refreshed.quotas
+		}
+		channelTodayQuotaCacheMu.Unlock()
+	}
+
+	if quotas == nil {
 		return
 	}
-	channelTodayQuotaCacheMu.Unlock()
-
-	quotas, err := model.GetChannelsUsedQuotaByRange(todayStart, tomorrowStart)
-	if err != nil {
-		common.SysError(common.LogText("failed to query channel today used quota: %s", err.Error()))
-		return
-	}
-
-	channelTodayQuotaCacheMu.Lock()
-	if len(channelTodayQuotaCache) >= 64 {
-		for k, v := range channelTodayQuotaCache {
-			if !now.Before(v.expiresAt) {
-				delete(channelTodayQuotaCache, k)
-			}
-		}
-	}
-	channelTodayQuotaCache[cacheKey] = channelTodayQuotaCacheEntry{
-		quotas:    quotas,
-		expiresAt: now.Add(channelTodayQuotaCacheTTL),
-	}
-	channelTodayQuotaCacheMu.Unlock()
-
 	for _, ch := range channels {
 		if ch != nil {
 			ch.TodayUsedQuota = quotas[ch.Id]
 		}
 	}
+}
+
+func refreshChannelTodayUsedQuota(
+	cacheKey channelTodayQuotaCacheKey,
+	done chan struct{},
+	loader func(startTime int64, endTime int64) (map[int]int64, error),
+	ttl time.Duration,
+) {
+	defer func() {
+		if r := recover(); r != nil {
+			common.SysError(common.LogText("panic while querying channel today used quota: %v", r))
+		}
+		channelTodayQuotaCacheMu.Lock()
+		if channelTodayQuotaFlight[cacheKey] == done {
+			delete(channelTodayQuotaFlight, cacheKey)
+		}
+		channelTodayQuotaCacheMu.Unlock()
+		close(done)
+	}()
+
+	quotas, err := loader(cacheKey.startTime, cacheKey.endTime)
+	finishedAt := time.Now()
+	if err != nil {
+		common.SysError(common.LogText("failed to query channel today used quota: %s", err.Error()))
+		channelTodayQuotaCacheMu.Lock()
+		if _, exists := channelTodayQuotaCache[cacheKey]; exists || len(channelTodayQuotaCache) < channelTodayQuotaCacheMaxEntries {
+			entry := channelTodayQuotaCache[cacheKey]
+			entry.retryAfter = finishedAt.Add(channelTodayQuotaErrorCooldown)
+			entry.lastAccessed = finishedAt
+			channelTodayQuotaCache[cacheKey] = entry
+		}
+		channelTodayQuotaCacheMu.Unlock()
+		return
+	}
+
+	channelTodayQuotaCacheMu.Lock()
+	if _, exists := channelTodayQuotaCache[cacheKey]; !exists && len(channelTodayQuotaCache) >= channelTodayQuotaCacheMaxEntries {
+		nowUnix := finishedAt.Unix()
+		for k := range channelTodayQuotaCache {
+			if k.endTime <= nowUnix {
+				delete(channelTodayQuotaCache, k)
+			}
+		}
+		if len(channelTodayQuotaCache) >= channelTodayQuotaCacheMaxEntries {
+			var oldestKey channelTodayQuotaCacheKey
+			var oldestTime time.Time
+			first := true
+			for k, v := range channelTodayQuotaCache {
+				if first || v.lastAccessed.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastAccessed
+					first = false
+				}
+			}
+			if !first {
+				delete(channelTodayQuotaCache, oldestKey)
+			}
+		}
+	}
+	channelTodayQuotaCache[cacheKey] = channelTodayQuotaCacheEntry{
+		quotas:       quotas,
+		hasData:      true,
+		expiresAt:    finishedAt.Add(ttl),
+		lastAccessed: finishedAt,
+	}
+	channelTodayQuotaCacheMu.Unlock()
 }
 
 func GetChannelOps(c *gin.Context) {
@@ -613,7 +727,7 @@ func GetChannel(c *gin.Context) {
 	}
 	if channel != nil {
 		clearChannelInfo(channel)
-		attachChannelTodayUsedQuota(c, []*model.Channel{channel})
+		attachChannelTodayUsedQuotaWithRefresh(c, []*model.Channel{channel}, c.Query("tz_offset") != "")
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
