@@ -613,4 +613,71 @@ func TestClaudeStreamHandler_InterruptionAndErrorBilling(t *testing.T) {
 		assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
 		assert.False(t, c.Writer.Written())
 	})
+
+	t.Run("ClaudeResponsesStreamHandler mid-stream error finalizes usage and marks failed", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			RelayFormat: types.RelayFormatOpenAIResponses,
+			DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-5-5"},
+		}
+		info.SetEstimatePromptTokens(450)
+		body := "event: message_start\n" +
+			`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":420,"output_tokens":0}}}` + "\n\n" +
+			"event: content_block_start\n" +
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+			"event: content_block_delta\n" +
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial converted reply"}}` + "\n\n" +
+			"event: error\n" +
+			`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` + "\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 420, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.NotNil(t, usage.BillingUsage)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Contains(t, w.Body.String(), "event: response.failed")
+		assert.NotContains(t, w.Body.String(), "event: response.completed")
+	})
+
+	t.Run("ClaudeResponsesStreamHandler premature EOF emits response.failed and bills conservatively", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			RelayFormat: types.RelayFormatOpenAIResponses,
+			DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-5-5"},
+		}
+		info.SetEstimatePromptTokens(380)
+		body := "event: message_start\n" +
+			`data: {"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":360,"output_tokens":0}}}` + "\n\n" +
+			"event: content_block_start\n" +
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+			"event: content_block_delta\n" +
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"abruptly cut off"}}` + "\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 360, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Equal(t, "stream_eof", info.StreamStatus.OutcomeSnapshot().IncompleteReason)
+		assert.Contains(t, w.Body.String(), "event: response.failed")
+		assert.NotContains(t, w.Body.String(), "event: response.completed")
+	})
 }

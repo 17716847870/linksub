@@ -25,7 +25,7 @@ import {
 } from '@tanstack/react-router'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterAll, afterEach, beforeAll, expect, test } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest'
 
 import { SearchProvider } from '@/context/search-provider'
 import { ROLE } from '@/lib/roles'
@@ -64,6 +64,7 @@ afterAll(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   useAuthStore.setState(useAuthStore.getInitialState(), true)
   window.localStorage.clear()
 })
@@ -127,4 +128,53 @@ test('pages hidden in the sidebar settings stay out of search', async () => {
 
   expect(entries).not.toContain('Wallet')
   expect(entries).toContain('Profile')
+})
+
+test('opens external custom navigation items in a new tab on mobile from search', async () => {
+  const originalMatchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...originalMatchMedia(query),
+    matches: query === '(max-width: 767px)',
+  }))
+  const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'alice', role: ROLE.USER })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(STATUS_QUERY_KEY, {
+    CustomNavigation: JSON.stringify([
+      { id: 'shop', name: 'Card Shop', url: 'https://shop.example.com' },
+    ]),
+  })
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () => (
+        <SearchProvider>
+          <Search />
+          <CommandMenu />
+        </SearchProvider>
+      ),
+    }),
+    history: createMemoryHistory({ initialEntries: ['/dashboard/overview'] }),
+  })
+  await router.load()
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Search' }))
+  await userEvent.click(
+    await screen.findByRole('option', { name: 'Card Shop' })
+  )
+
+  expect(openSpy).toHaveBeenCalledWith(
+    'https://shop.example.com',
+    '_blank',
+    'noopener,noreferrer'
+  )
+  expect(router.state.location.pathname).toBe('/dashboard/overview')
 })

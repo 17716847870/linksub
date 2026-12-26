@@ -47,6 +47,11 @@ type BaseNavItem = {
  */
 export type NavLink = BaseNavItem & {
   url: LinkProps['to'] | (string & {})
+  /**
+   * Underlying external URL for embedded custom navigation entries.
+   * On mobile devices, these entries open in a new tab instead of an iframe.
+   */
+  externalUrl?: string
   items?: never
   type?: never
 }

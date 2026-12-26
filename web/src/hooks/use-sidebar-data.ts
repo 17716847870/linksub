@@ -76,6 +76,7 @@ function toCustomSidebarItem(entry: CustomNavigationEntry): NavLink {
     id: `custom:${entry.id}`,
     title: entry.name,
     url: `/custom/${entry.id}`,
+    externalUrl: entry.url,
     icon: Globe,
     ignoreModuleConfig: true,
   }

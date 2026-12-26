@@ -431,6 +431,11 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		return claudeInfo.Usage, nil
 	}
 
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		finalizeClaudeStreamUsage(c, info, claudeInfo)
+		return claudeInfo.Usage, nil
+	}
+
 	HandleStreamFinalResponse(c, info, claudeInfo)
 	return claudeInfo.Usage, nil
 }

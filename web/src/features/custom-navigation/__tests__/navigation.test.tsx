@@ -28,6 +28,8 @@ import { cleanup, render, renderHook, screen } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import { NavGroup } from '@/components/layout/components/nav-group'
+import { SidebarProvider } from '@/components/ui/sidebar'
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
 import { useSidebarData } from '@/hooks/use-sidebar-data'
 import { api } from '@/lib/api'
@@ -283,4 +285,100 @@ it('splits query parameters and hashes for internal router links', () => {
     search: { tab: 'redeem' },
     hash: 'code',
   })
+})
+
+it('opens external custom pages in a new tab instead of an iframe on mobile viewports', () => {
+  const originalMatchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...originalMatchMedia(query),
+    matches: query === '(max-width: 767px)',
+  }))
+  const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
+
+  render(<CustomNavigationPage navigationId='docs' />, { wrapper: Wrapper })
+
+  expect(openSpy).toHaveBeenCalledTimes(1)
+  expect(openSpy).toHaveBeenCalledWith(
+    'https://docs.example.com',
+    '_blank',
+    'noopener,noreferrer'
+  )
+  expect(document.querySelector('iframe')).not.toBeInTheDocument()
+  const link = screen.getByRole('link', { name: 'Open in new tab' })
+  expect(link).toHaveAttribute('href', 'https://docs.example.com')
+  expect(link).toHaveAttribute('target', '_blank')
+  expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+})
+
+it('opens external custom pages in a new tab on mobile user agents even on wide screens', () => {
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36'
+  )
+  const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
+
+  render(<CustomNavigationPage navigationId='docs' />, { wrapper: Wrapper })
+
+  expect(openSpy).toHaveBeenCalledWith(
+    'https://docs.example.com',
+    '_blank',
+    'noopener,noreferrer'
+  )
+  expect(document.querySelector('iframe')).not.toBeInTheDocument()
+})
+
+it('renders external custom sidebar items as new-tab links on mobile and embedded routes on desktop', async () => {
+  const originalMatchMedia = window.matchMedia
+  const sidebarItems = [
+    {
+      id: 'custom:docs',
+      title: 'Knowledge base',
+      url: '/custom/docs',
+      externalUrl: 'https://docs.example.com',
+    },
+    {
+      id: 'custom:pricing',
+      title: 'Model prices',
+      url: '/pricing',
+    },
+  ]
+  const createSidebarRouter = async () => {
+    const router = createRouter({
+      routeTree: createRootRoute({
+        component: () => (
+          <SidebarProvider>
+            <NavGroup title='General' items={sidebarItems} />
+          </SidebarProvider>
+        ),
+      }),
+      history: createMemoryHistory({ initialEntries: ['/'] }),
+    })
+    await router.load()
+    return router
+  }
+
+  const desktopRouter = await createSidebarRouter()
+  const desktopView = render(<RouterProvider router={desktopRouter} />)
+  const desktopLink = await screen.findByRole('link', {
+    name: 'Knowledge base',
+  })
+  expect(desktopLink).toHaveAttribute('href', '/custom/docs')
+  expect(desktopLink).not.toHaveAttribute('target')
+  desktopView.unmount()
+
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...originalMatchMedia(query),
+    matches: query === '(max-width: 767px)',
+  }))
+  const mobileRouter = await createSidebarRouter()
+  render(<RouterProvider router={mobileRouter} />)
+  const mobileExternalLink = await screen.findByRole('link', {
+    name: 'Knowledge base',
+  })
+  expect(mobileExternalLink).toHaveAttribute('href', 'https://docs.example.com')
+  expect(mobileExternalLink).toHaveAttribute('target', '_blank')
+  expect(mobileExternalLink).toHaveAttribute('rel', 'noopener noreferrer')
+
+  const mobileInternalLink = screen.getByRole('link', { name: 'Model prices' })
+  expect(mobileInternalLink).toHaveAttribute('href', '/pricing')
+  expect(mobileInternalLink).not.toHaveAttribute('target')
 })

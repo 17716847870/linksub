@@ -2990,6 +2990,7 @@
     "External operations": "对外运营",
     "External operations mode": "对外运营模式",
     "External page (embedded)": "外部页面（内嵌展示）",
+    "External pages open in a new tab on mobile devices. Tap below if it did not open automatically.": "移动设备上外部页面将在新标签页中打开。如未自动打开，请点击下方按钮。",
     "External Speed Test": "外部速度测试",
     "Extra": "额外",
     "Extra destinations beyond the channel API address. The channel address remains accessible.": "渠道 API 地址之外可访问的额外域名；渠道地址本身仍可访问。",

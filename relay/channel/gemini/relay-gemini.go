@@ -221,6 +221,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
 			info.PerformanceBusinessRejection = true
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
+			info.StreamStatus.MarkCompleted()
 		}
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
 		for _, candidate := range geminiResponse.Candidates {
@@ -269,7 +270,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	info.StreamStatus.RequireTerminal()
 
 	if !hasBillableUsageMetadata {
-		if info.ReceivedResponseCount > 0 {
+		if info.ReceivedResponseCount > 0 || (c != nil && c.Writer != nil && c.Writer.Written()) {
 			usage = service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		} else {
 			usage = &dto.Usage{}
@@ -285,10 +286,35 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 
 	if streamErr != nil {
-		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		if info.StreamStatus.ResponseOutcome() == "" {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponseBody), "upstream_error", http.StatusBadGateway)
+		}
+		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
-	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
-		logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+	if info.StreamStatus != nil {
+		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
+			logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+			errMsg := "upstream gemini stream interrupted"
+			if info.StreamStatus.EndError != nil {
+				errMsg = info.StreamStatus.EndError.Error()
+			}
+			if info.StreamStatus.ResponseOutcome() == "" {
+				info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
+			}
+			return usage, types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
+		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF && info.StreamStatus.ResponseOutcome() == "" {
+			hasDelivered := responseText.Len() > 0 || imageCount > 0 || info.SendResponseCount > 0 || usage.CompletionTokens > 0
+			if !hasDelivered {
+				info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+				return usage, types.NewOpenAIError(errors.New("upstream closed gemini stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+			}
+			info.StreamStatus.MarkIncomplete("stream_eof")
+			return usage, types.NewOpenAIError(errors.New("upstream gemini stream closed unexpectedly before completion"), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
+		if !info.StreamStatus.IsNormalEnd() {
+			logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+		}
 	}
 
 	return usage, nil
@@ -394,7 +420,23 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	})
 
 	if err != nil {
-		return usage, err
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, err
+		}
+		upstreamURLs := common.UpstreamAddresses(c)
+		switch info.RelayFormat {
+		case types.RelayFormatClaude:
+			_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: err.ToClaudeError(upstreamURLs...)})
+		default:
+			_ = helper.ObjectData(c, gin.H{"error": err.ToOpenAIError(upstreamURLs...)})
+			if info.RelayFormat == types.RelayFormatOpenAI {
+				helper.Done(c)
+			}
+		}
+		return usage, nil
+	}
+	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		return usage, nil
 	}
 
 	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)

@@ -351,3 +351,62 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveResponsesOutcomeTopLevelErrorPreservesStatusClassification(t *testing.T) {
+	tests := []struct {
+		name        string
+		raw         string
+		wantCode    string
+		wantType    string
+		wantStatus  int
+		wantOutcome int
+		wantScope   int
+	}{
+		{
+			name:        "top-level client invalid_request_error stays 400 neutral",
+			raw:         `{"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}`,
+			wantCode:    "context_length_exceeded",
+			wantType:    "invalid_request_error",
+			wantStatus:  400,
+			wantOutcome: 0,
+			wantScope:   0,
+		},
+		{
+			name:        "top-level rate_limit_error maps to 429 key_model",
+			raw:         `{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down"}}`,
+			wantCode:    "rate_limit_exceeded",
+			wantType:    "rate_limit_error",
+			wantStatus:  429,
+			wantOutcome: 3,
+			wantScope:   3,
+		},
+		{
+			name:        "top-level authentication_error maps to 401 key",
+			raw:         `{"type":"error","error":{"type":"authentication_error","message":"bad key"}}`,
+			wantCode:    "",
+			wantType:    "authentication_error",
+			wantStatus:  401,
+			wantOutcome: 4,
+			wantScope:   1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var event dto.ResponsesStreamResponse
+			require.NoError(t, common.UnmarshalJsonStr(tc.raw, &event))
+			info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+			ObserveResponsesOutcome(info, &event)
+
+			snap := info.StreamStatus.OutcomeSnapshot()
+			assert.Equal(t, relaycommon.ResponseOutcomeFailed, snap.Response)
+			assert.Equal(t, tc.wantCode, snap.ErrorCode)
+			assert.Equal(t, tc.wantType, snap.ErrorType)
+			assert.Equal(t, tc.wantStatus, snap.ErrorStatus)
+
+			gotOutcome, gotScope := classifyChannelCircuitFailure(nil, streamOutcomeFailureError(snap), 200)
+			assert.Equal(t, tc.wantOutcome, gotOutcome)
+			assert.Equal(t, tc.wantScope, gotScope)
+		})
+	}
+}

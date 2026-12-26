@@ -167,6 +167,88 @@ func TestGeminiResponsesStreamHandlerReturnsOpenAIResponsesSSE(t *testing.T) {
 	)
 }
 
+func TestGeminiStreamHandlersInterruptionConservativeBilling(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	partialChunk := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial gemini answer"}]}}]}` + "\n\n"
+
+	t.Run("GeminiResponsesStreamHandler premature EOF emits response.failed and bills conservatively", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := newGeminiResponsesRelayInfo(true)
+		info.SetEstimatePromptTokens(260)
+
+		usage, apiErr := GeminiResponsesStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(partialChunk)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 260, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Equal(t, "stream_eof", info.StreamStatus.OutcomeSnapshot().IncompleteReason)
+		assert.Contains(t, recorder.Body.String(), "event: response.failed")
+		assert.NotContains(t, recorder.Body.String(), "event: response.completed")
+	})
+
+	t.Run("GeminiChatStreamHandler premature EOF emits error instead of fake finish_reason stop", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:        true,
+			RelayFormat:     types.RelayFormatOpenAI,
+			DisablePing:     true,
+			OriginModelName: "gemini-test",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+		}
+		info.SetEstimatePromptTokens(240)
+
+		usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(partialChunk)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 240, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Contains(t, recorder.Body.String(), `"error"`)
+		assert.NotContains(t, recorder.Body.String(), `"finish_reason":"stop"`)
+	})
+
+	t.Run("GeminiTextGenerationStreamHandler malformed mid-stream chunk bills conservatively instead of refunding", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-test:streamGenerateContent", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:        true,
+			RelayFormat:     types.RelayFormatGemini,
+			DisablePing:     true,
+			OriginModelName: "gemini-test",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+		}
+		info.SetEstimatePromptTokens(300)
+
+		usage, apiErr := GeminiTextGenerationStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(partialChunk + "data: {broken json\n\n")),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 300, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Contains(t, recorder.Body.String(), `"error"`)
+	})
+}
+
 func newGeminiResponsesRelayInfo(isStream bool) *relaycommon.RelayInfo {
 	return &relaycommon.RelayInfo{
 		IsStream:        isStream,

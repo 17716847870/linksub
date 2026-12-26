@@ -1056,7 +1056,58 @@ func TestDynamicCircuitAuditRegressions(t *testing.T) {
 					runHQ(circuitCommand{Op: "complete", Token: fmt.Sprintf("f-%d", i), Now: 2_003_000 + int64(i), Outcomes: []int{2, 0, 0, 0}, Count: []bool{true, false, false, false}, Jitter: 20, Limits: limits})
 				}
 				assert.False(t, runHQ(circuitCommand{Op: "acquire", Token: "probe-hq2", Now: 2_003_500, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed, "20 consecutive failures at 1020 window total must trip")
+
+				// Warmup must graduate to closed inside complete once 60s has elapsed, so
+				// a single transient failure after warmup expiry does not re-open the circuit.
+				prefixWarm := "test:warm:{" + uuid.NewString() + "}:"
+				keysWarm := []string{prefixWarm + "channel", prefixWarm + "key", prefixWarm + "model", prefixWarm + "km"}
+				runWarm := func(cmd circuitCommand) circuitResult {
+					if backend == "memory" {
+						return mem.execute(keysWarm, cmd)
+					}
+					encoded, err := common.Marshal(cmd)
+					require.NoError(t, err)
+					raw, err := rdb.Eval(context.Background(), channelCircuitScript, keysWarm, string(encoded)).Text()
+					require.NoError(t, err)
+					raw = strings.ReplaceAll(strings.ReplaceAll(raw, `"active":[]`, `"active":{}`), `"buckets":[]`, `"buckets":{}`)
+					var res circuitResult
+					require.NoError(t, common.Unmarshal([]byte(raw), &res))
+					return res
+				}
+				// Trip key scope -> 2 half-open probe successes -> enters warmup at t=3_050_000.
+				runWarm(circuitCommand{Op: "complete", Token: "w-trip", Now: 3_000_000, Outcomes: []int{0, 4, 0, 0}, Count: []bool{false, true, false, false}, Jitter: 20, Limits: limits})
+				require.True(t, runWarm(circuitCommand{Op: "acquire", Token: "w-p1", Now: 3_040_000, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed)
+				runWarm(circuitCommand{Op: "complete", Token: "w-p1", Now: 3_040_100, Outcomes: []int{1, 1, 1, 1}, Count: []bool{true, true, true, true}, Jitter: 20, Limits: limits})
+				require.True(t, runWarm(circuitCommand{Op: "acquire", Token: "w-p2", Now: 3_050_000, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed)
+				runWarm(circuitCommand{Op: "complete", Token: "w-p2", Now: 3_050_000, Outcomes: []int{1, 1, 1, 1}, Count: []bool{true, true, true, true}, Jitter: 20, Limits: limits})
+				// Acquire during warmup (t+50s), then fail at t+75s (after 60s warmup expired).
+				require.True(t, runWarm(circuitCommand{Op: "acquire", Token: "w-late", Now: 3_100_000, Samples: []int{0, 0, 0, 0}, Limits: limits}).Allowed)
+				runWarm(circuitCommand{Op: "complete", Token: "w-late", Now: 3_125_000, Outcomes: []int{0, 2, 0, 0}, Count: []bool{false, true, false, false}, Jitter: 20, Limits: limits})
+				viewWarm := runWarm(circuitCommand{Op: "view", Now: 3_125_001, Limits: limits})
+				require.Len(t, viewWarm.States, 4)
+				assert.Equal(t, "closed", viewWarm.States[1].Phase, "expired warmup must graduate to closed instead of re-opening on a single failure")
+				assert.Equal(t, 0, viewWarm.States[1].Level)
+				assert.Equal(t, 1, viewWarm.States[1].Streak)
 			})
+		}
+
+		// ErrorCodeBadResponse must honor 4xx HTTP status codes instead of blindly charging model scope.
+		c4xx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c4xx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		for _, tc := range []struct {
+			name        string
+			status      int
+			wantOutcome int
+			wantScope   int
+		}{
+			{name: "400 stays neutral", status: http.StatusBadRequest, wantOutcome: 0, wantScope: 0},
+			{name: "401 trips key scope", status: http.StatusUnauthorized, wantOutcome: 4, wantScope: 1},
+			{name: "429 trips key_model scope", status: http.StatusTooManyRequests, wantOutcome: 3, wantScope: 3},
+			{name: "502 counts against model scope", status: http.StatusBadGateway, wantOutcome: 2, wantScope: 2},
+		} {
+			gotOutcome, gotScope := classifyChannelCircuitFailure(c4xx, types.NewOpenAIError(errors.New("stream error"), types.ErrorCodeBadResponse, tc.status), 200)
+			assert.Equal(t, tc.wantOutcome, gotOutcome, tc.name)
+			assert.Equal(t, tc.wantScope, gotScope, tc.name)
 		}
 
 		// Prefix stability across OtherInfo mutations and shared sample across scopes.

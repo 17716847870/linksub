@@ -34,6 +34,7 @@ import {
 import { useSearch } from '@/context/search-provider'
 import { useThemeCustomization } from '@/context/theme-customization-provider'
 import { useTheme } from '@/context/theme-provider'
+import { useMobileExternalNavigation } from '@/features/custom-navigation/hooks/use-mobile-external-navigation'
 import { toInternalRouterLink } from '@/features/custom-navigation/lib/config'
 import { useSidebarView } from '@/hooks/use-sidebar-view'
 
@@ -45,6 +46,7 @@ export function CommandMenu() {
   const { setTheme } = useTheme()
   const { supportsColorModes } = useThemeCustomization()
   const { open, setOpen } = useSearch()
+  const openExternalInNewTab = useMobileExternalNavigation()
   // Offer the same pages as the sidebar, so search never lists pages the
   // user's role or the sidebar settings hide.
   const { navGroups } = useSidebarView()
@@ -81,13 +83,21 @@ export function CommandMenu() {
                         key={navItem.id ?? `${navItem.title}-${navItem.url}`}
                         value={navItem.title}
                         onSelect={() => {
-                          runCommand(() =>
+                          runCommand(() => {
+                            if (openExternalInNewTab && navItem.externalUrl) {
+                              window.open(
+                                navItem.externalUrl,
+                                '_blank',
+                                'noopener,noreferrer'
+                              )
+                              return
+                            }
                             navigate({
                               to: linkTarget.to,
                               search: linkTarget.search as never,
                               hash: linkTarget.hash,
                             })
-                          )
+                          })
                         }}
                       >
                         <div className='flex size-4 items-center justify-center'>

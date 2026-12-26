@@ -2990,6 +2990,7 @@
     "External operations": "Внешние операции",
     "External operations mode": "Режим внешних операций",
     "External page (embedded)": "Внешняя страница (встроенная)",
+    "External pages open in a new tab on mobile devices. Tap below if it did not open automatically.": "На мобильных устройствах внешние страницы открываются в новой вкладке. Нажмите ниже, если страница не открылась автоматически.",
     "External Speed Test": "Внешний тест скорости",
     "Extra": "Дополнительно",
     "Extra destinations beyond the channel API address. The channel address remains accessible.": "Дополнительные адреса помимо API канала. Сам адрес канала остаётся доступным.",

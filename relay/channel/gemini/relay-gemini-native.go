@@ -99,7 +99,7 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	helper.SetEventStreamHeaders(c)
 
-	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		err := helper.StringData(c, helper.MaskUpstreamErrorPayloadString(c, data))
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to write stream data: %s", err.Error()))
@@ -108,4 +108,22 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.SendResponseCount++
 		return true
 	})
+	if err != nil {
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, err
+		}
+		oaiErr := err.ToOpenAIError(common.UpstreamAddresses(c)...)
+		payload, marshalErr := common.Marshal(gin.H{
+			"error": gin.H{
+				"code":    err.StatusCode,
+				"message": oaiErr.Message,
+				"status":  "INTERNAL",
+			},
+		})
+		if marshalErr == nil {
+			_ = helper.StringData(c, string(payload))
+		}
+		return usage, nil
+	}
+	return usage, nil
 }

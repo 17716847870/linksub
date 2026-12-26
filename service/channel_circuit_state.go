@@ -201,6 +201,9 @@ func (store *circuitMemory) execute(keys []string, cmd circuitCommand) circuitRe
 				continue
 			}
 			delete(state.Active, cmd.Token)
+			if state.Phase == "warmup" && now-state.Warm >= 60000 {
+				*state = circuitState{Phase: "closed", Buckets: map[int64]circuitBucket{}, Active: map[string]int64{}}
+			}
 			outcome := 0
 			if cmd.Op == "complete" {
 				outcome = cmd.Outcomes[i]

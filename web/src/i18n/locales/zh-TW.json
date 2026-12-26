@@ -2990,6 +2990,7 @@
     "External operations": "對外運營",
     "External operations mode": "對外運營模式",
     "External page (embedded)": "外部頁面（內嵌顯示）",
+    "External pages open in a new tab on mobile devices. Tap below if it did not open automatically.": "行動裝置上外部頁面將在新分頁中開啟。若未自動開啟，請點擊下方按鈕。",
     "External Speed Test": "外部速度測試",
     "Extra": "額外",
     "Extra destinations beyond the channel API address. The channel address remains accessible.": "管道 API 位址之外可存取的額外網域；管道位址本身仍可存取。",

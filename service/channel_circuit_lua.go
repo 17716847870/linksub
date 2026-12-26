@@ -44,6 +44,7 @@ else
    if s.active and s.active[cmd.token] then s.active[cmd.token]=now+60000 end
   else
    if s.active then s.active[cmd.token]=nil end
+   if s.phase=='warmup' and now-s.warm>=60000 then s=fresh();states[i]=s end
    local outcome=0;if cmd.op=='complete' then outcome=cmd.outcomes[i] end
    if owns then s.probe='';s.lease=0 end
    if owns and outcome==0 and cmd.op=='complete' and covered_by_failure(i,cmd.outcomes) then outcome=2 end

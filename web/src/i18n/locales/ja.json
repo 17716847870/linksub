@@ -2990,6 +2990,7 @@
     "External operations": "外部運用",
     "External operations mode": "外部運用モード",
     "External page (embedded)": "外部ページ（埋め込み）",
+    "External pages open in a new tab on mobile devices. Tap below if it did not open automatically.": "モバイル端末では外部ページを新しいタブで開きます。自動で開かない場合は下のボタンをタップしてください。",
     "External Speed Test": "外部スピードテスト",
     "Extra": "追加",
     "Extra destinations beyond the channel API address. The channel address remains accessible.": "チャネルの API アドレスに加えてアクセスできるドメインです。チャネルのアドレス自体にもアクセスできます。",

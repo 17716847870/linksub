@@ -2990,6 +2990,7 @@
     "External operations": "Vận hành bên ngoài",
     "External operations mode": "Chế độ vận hành bên ngoài",
     "External page (embedded)": "Trang ngoài (nhúng)",
+    "External pages open in a new tab on mobile devices. Tap below if it did not open automatically.": "Trên thiết bị di động, trang ngoài sẽ mở trong tab mới. Nhấn bên dưới nếu trang không tự động mở.",
     "External Speed Test": "Kiểm tra tốc độ bên ngoài",
     "Extra": "Thêm",
     "Extra destinations beyond the channel API address. The channel address remains accessible.": "Các miền được truy cập ngoài địa chỉ API của kênh. Địa chỉ kênh vẫn truy cập được.",

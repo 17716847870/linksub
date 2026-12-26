@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { Navigate } from '@tanstack/react-router'
 import { ExternalLink, Globe } from 'lucide-react'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
@@ -26,6 +27,7 @@ import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
 
+import { useMobileExternalNavigation } from './hooks/use-mobile-external-navigation'
 import {
   isSelfCustomNavigationUrl,
   parseCustomNavigation,
@@ -35,9 +37,23 @@ import {
 export function CustomNavigationPage(props: { navigationId: string }) {
   const { t } = useTranslation()
   const { status, loading, error } = useStatus()
+  const openInNewTab = useMobileExternalNavigation()
+  const openedUrlRef = useRef<string | null>(null)
   const entry = parseCustomNavigation(status?.CustomNavigation).find(
     (item) => item.id === props.navigationId
   )
+  const externalUrl =
+    entry && entry.target !== 'internal' ? entry.url : undefined
+
+  useEffect(() => {
+    if (!openInNewTab || !externalUrl) {
+      openedUrlRef.current = null
+      return
+    }
+    if (openedUrlRef.current === externalUrl) return
+    openedUrlRef.current = externalUrl
+    window.open(externalUrl, '_blank', 'noopener,noreferrer')
+  }, [openInNewTab, externalUrl])
 
   if (loading) return <LoadingState />
   if (error && !status) return <ErrorState />
@@ -66,6 +82,36 @@ export function CustomNavigationPage(props: { navigationId: string }) {
         hash={linkTarget.hash}
         replace
       />
+    )
+  }
+
+  if (openInNewTab) {
+    return (
+      <main id='main' className='flex h-full min-h-0 flex-col justify-center'>
+        <EmptyState
+          icon={ExternalLink}
+          title={entry.name}
+          description={t(
+            'External pages open in a new tab on mobile devices. Tap below if it did not open automatically.'
+          )}
+          action={
+            <Button
+              nativeButton={false}
+              render={
+                <a
+                  role='link'
+                  href={entry.url}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                />
+              }
+            >
+              <ExternalLink aria-hidden='true' />
+              {t('Open in new tab')}
+            </Button>
+          }
+        />
+      </main>
     )
   }
 

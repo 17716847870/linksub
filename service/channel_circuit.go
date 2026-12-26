@@ -344,11 +344,18 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 	if err == nil || errors.Is(err, context.Canceled) || c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 		return 0, 0
 	}
+	if status == 0 || status >= 200 && status < 300 {
+		status = err.StatusCode
+	}
 	switch err.GetErrorCode() {
 	case types.ErrorCodeDoRequestFailed:
 		return 2, 0
-	case types.ErrorCodeReadResponseBodyFailed, types.ErrorCodeBadResponse, types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse:
+	case types.ErrorCodeReadResponseBodyFailed, types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse:
 		return 2, 2
+	case types.ErrorCodeBadResponse:
+		if status < 400 || status >= 500 {
+			return 2, 2
+		}
 	case types.ErrorCodeChannelInvalidKey:
 		return 4, 1
 	case types.ErrorCodeBadResponseStatusCode:
@@ -356,9 +363,6 @@ func classifyChannelCircuitFailure(c *gin.Context, err *types.NewAPIError, statu
 		if err.GetErrorType() == types.ErrorTypeNewAPIError {
 			return 0, 0
 		}
-	}
-	if status == 0 || status >= 200 && status < 300 {
-		status = err.StatusCode
 	}
 	message := strings.ToLower(err.Error() + " " + string(err.GetErrorCode()))
 	if err.GetErrorCode() == types.ErrorCodePromptBlocked ||

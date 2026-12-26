@@ -1,11 +1,13 @@
 package openai
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -129,14 +131,20 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		var errorResp dto.OpenAITextResponse
 		if err := common.UnmarshalJsonStr(data, &errorResp); err == nil {
 			if oaiError := errorResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
+				codeStr := ""
+				if oaiError.Code != nil {
+					codeStr = fmt.Sprint(oaiError.Code)
+				}
+				errStatus := service.InferStreamErrorStatus(oaiError.Type, codeStr)
+				info.StreamStatus.MarkFailed(codeStr, oaiError.Type, errStatus)
 				if failResponsesStream(fmt.Errorf("%s", oaiError.Message)) {
 					// The client got response.failed, so the request is never
 					// retried; the recorded error keeps the stream failed.
-					upstreamFailure = types.WithOpenAIError(*oaiError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+					upstreamFailure = types.WithOpenAIError(*oaiError, errStatus, types.ErrOptionWithSkipRetry())
 					sr.Stop(upstreamFailure)
 					return
 				}
-				streamErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
+				streamErr = types.WithOpenAIError(*oaiError, errStatus)
 				stopStream(sr, streamErr)
 				return
 			}
@@ -145,25 +153,35 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		var chunk dto.ChatCompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
 			logger.LogError(c, common.LogText("failed to unmarshal chat stream response: %s", err.Error()))
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponseBody), "upstream_error", http.StatusBadGateway)
 			if failResponsesStream(err) {
-				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 				sr.Stop(upstreamFailure)
 				return
 			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 			stopStream(sr, streamErr)
 			return
 		}
 
 		info.ObserveResponseModel(chunk.Model)
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				if *choice.FinishReason == constant.FinishReasonContentFilter {
+					info.PerformanceBusinessRejection = true
+				}
+				info.StreamStatus.MarkCompleted()
+			}
+		}
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponse), "upstream_error", http.StatusBadGateway)
 			if failResponsesStream(err) {
-				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 				sr.Stop(upstreamFailure)
 				return
 			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
 			stopStream(sr, streamErr)
 			return
 		}
@@ -181,38 +199,97 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	})
 
-	if streamErr != nil {
-		return nil, streamErr
+	info.StreamStatus.RequireTerminal()
+
+	ensureUsage := func() *dto.Usage {
+		usage := state.Usage()
+		if usage == nil || usage.TotalTokens == 0 {
+			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			state.SetUsage(usage)
+		} else if usage.PromptTokens == 0 {
+			estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			usage.PromptTokens = estimate.PromptTokens
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			state.SetUsage(usage)
+		}
+		return usage
 	}
 
-	usage := state.Usage()
-	noUpstreamUsage := usage == nil || usage.TotalTokens == 0
-	if upstreamFailure != nil && noUpstreamUsage && state.UsageText() == "" {
-		// The stream failed before any output reached the client, which
-		// already received response.failed: the request is not charged.
-		return nil, upstreamFailure
+	if streamErr != nil {
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, streamErr
+		}
+		usage := ensureUsage()
+		if !failResponsesStream(streamErr) {
+			writeMidStreamResponsesError(c, info, streamErr)
+		}
+		return usage, nil
 	}
-	if noUpstreamUsage {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		state.SetUsage(usage)
+
+	if upstreamFailure != nil {
+		// response.failed was already sent to the client; settle conservatively
+		// instead of refunding because upstream already processed the prompt.
+		return ensureUsage(), nil
 	}
+
+	var interruptErr *types.NewAPIError
+	hasUpstreamUsage := state.Usage() != nil && state.Usage().TotalTokens > 0
+	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout || info.StreamStatus.EndReason == relaycommon.StreamEndReasonScannerErr {
+		errMsg := "upstream stream interrupted"
+		if info.StreamStatus.EndError != nil {
+			errMsg = info.StreamStatus.EndError.Error()
+		}
+		interruptErr = types.NewOpenAIError(errors.New(errMsg), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		if info.StreamStatus.ResponseOutcome() == "" && state.UsageText() == "" {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeReadResponseBodyFailed), "upstream_error", http.StatusBadGateway)
+		}
+	} else if info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF && info.StreamStatus.ResponseOutcome() == "" && !hasUpstreamUsage {
+		if state.UsageText() == "" {
+			info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "upstream_error", http.StatusBadGateway)
+			interruptErr = types.NewOpenAIError(errors.New("upstream closed stream before producing output"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		} else {
+			info.StreamStatus.MarkIncomplete("stream_eof")
+			interruptErr = types.NewOpenAIError(errors.New("upstream stream closed unexpectedly before completion"), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+		}
+	}
+	if interruptErr != nil {
+		if c.Writer == nil || !c.Writer.Written() {
+			return nil, interruptErr
+		}
+		usage := ensureUsage()
+		if !failResponsesStream(interruptErr) {
+			writeMidStreamResponsesError(c, info, interruptErr)
+		}
+		return usage, nil
+	}
+
+	usage := ensureUsage()
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
 	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
-		if failResponsesStream(err) {
-			return usage, streamErr
+		if c.Writer != nil && c.Writer.Written() {
+			if !failResponsesStream(err) {
+				writeMidStreamResponsesError(c, info, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+			}
+			return usage, nil
 		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	for _, result := range finalResults {
 		event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 		if !ok {
+			if c.Writer != nil && c.Writer.Written() {
+				return usage, nil
+			}
 			return nil, types.NewOpenAIError(fmt.Errorf("expected OAI responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
 		if !sendEvent(event) {
+			if c.Writer != nil && c.Writer.Written() {
+				return usage, nil
+			}
 			if streamErr != nil {
 				return nil, streamErr
 			}

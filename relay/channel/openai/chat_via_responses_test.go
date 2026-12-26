@@ -323,6 +323,63 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 	)
 }
 
+func TestOaiChatToResponsesStreamHandlerInterruptionAndConservativeBilling(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	t.Run("premature EOF after output emits response.failed, bills conservatively, and marks stream unsuccessful", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"partial output"},"finish_reason":null}]}`,
+			``,
+		}, "\n")
+
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info.SetEstimatePromptTokens(320)
+
+		usage, apiErr := OaiChatToResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 320, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.False(t, info.StreamStatus.IsSuccessful())
+		assert.Equal(t, "stream_eof", info.StreamStatus.OutcomeSnapshot().IncompleteReason)
+
+		got := recorder.Body.String()
+		assert.Contains(t, got, `event: response.failed`)
+		assert.NotContains(t, got, `event: response.completed`)
+	})
+
+	t.Run("mid-stream error after response.created without output text still bills prompt conservatively", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+			`data: {"error":{"type":"server_error","code":"upstream_overloaded","message":"boom"}}`,
+			``,
+		}, "\n")
+
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info.SetEstimatePromptTokens(500)
+
+		usage, apiErr := OaiChatToResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 500, usage.PromptTokens)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.False(t, info.StreamStatus.IsSuccessful())
+
+		got := recorder.Body.String()
+		assert.Contains(t, got, `event: response.failed`)
+		assert.NotContains(t, got, `event: response.completed`)
+	})
+}
+
 func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 	t.Helper()
 

@@ -295,6 +295,22 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 					return
 				}
 			}
+			if streamResp.Error != nil && (streamResp.Error.Type != "" || streamResp.Error.Message != "" || streamResp.Error.Code != nil) {
+				copied := *streamResp.Error
+				if copied.Type == "" {
+					copied.Type = "upstream_error"
+				}
+				if copied.Message == "" {
+					copied.Message = fmt.Sprintf("responses stream error: %s", streamResp.Type)
+				}
+				codeStr := ""
+				if copied.Code != nil {
+					codeStr = fmt.Sprint(copied.Code)
+				}
+				streamErr = types.WithOpenAIError(copied, service.InferStreamErrorStatus(copied.Type, codeStr))
+				stopStream(sr, streamErr)
+				return
+			}
 			status := service.InferStreamErrorStatus("", streamResp.Code)
 			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, status)
 			stopStream(sr, streamErr)
