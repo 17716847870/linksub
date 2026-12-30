@@ -256,6 +256,7 @@ func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResu
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
+		data = service.RewriteResponseModelPayload(c, data)
 		c.Render(-1, common.CustomEvent{Data: "data: " + string(data)})
 		_ = helper.FlushWriter(c)
 	}

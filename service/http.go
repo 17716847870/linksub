@@ -7,11 +7,123 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 
 	"github.com/gin-gonic/gin"
 )
+
+var (
+	responseModelMarker        = []byte(`"model"`)
+	responseModelVersionMarker = []byte(`"modelVersion"`)
+	responseFieldMarker        = []byte(`"response"`)
+	messageFieldMarker         = []byte(`"message"`)
+	sessionFieldMarker         = []byte(`"session"`)
+)
+
+// RewriteResponseModelPayload ensures downstream responses declare the exact
+// model name requested by the client instead of an upstream or mapped model
+// name. It runs at downstream write boundaries after upstream model
+// observation, so internal logs, routing, and billing keep the raw upstream
+// declaration.
+func RewriteResponseModelPayload(c *gin.Context, payload []byte) []byte {
+	if c == nil || len(payload) == 0 {
+		return payload
+	}
+	requestedModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if requestedModel == "" {
+		return payload
+	}
+	trimmed := bytes.TrimLeft(payload, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return payload
+	}
+	hasModel := bytes.Contains(trimmed, responseModelMarker)
+	hasModelVersion := bytes.Contains(trimmed, responseModelVersionMarker)
+	if !hasModel && !hasModelVersion {
+		return payload
+	}
+
+	patched := payload
+	rewritePath := func(path string) {
+		res := ojson.GetBytesNoCopy(patched, path)
+		if res.Type != ojson.String || res.Str == "" || res.Str == requestedModel {
+			return
+		}
+		if next, err := ojson.SetBytes(patched, path, requestedModel); err == nil {
+			patched = next
+		}
+	}
+
+	if hasModel {
+		rewritePath("model")
+		if bytes.Contains(trimmed, responseFieldMarker) {
+			rewritePath("response.model")
+		}
+		if bytes.Contains(trimmed, messageFieldMarker) {
+			rewritePath("message.model")
+		}
+		if bytes.Contains(trimmed, sessionFieldMarker) {
+			rewritePath("session.model")
+		}
+	}
+	if hasModelVersion {
+		rewritePath("modelVersion")
+	}
+	return patched
+}
+
+// RewriteResponseModelPayloadString is the string fast path for SSE frames.
+// It inspects fields in place before allocating so matching or model-free
+// chunks perform zero allocations.
+func RewriteResponseModelPayloadString(c *gin.Context, data string) string {
+	if c == nil || data == "" {
+		return data
+	}
+	requestedModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if requestedModel == "" {
+		return data
+	}
+	trimmed := strings.TrimLeft(data, " \t\r\n")
+	if trimmed == "" || trimmed[0] != '{' {
+		return data
+	}
+	hasModel := strings.Contains(trimmed, `"model"`)
+	hasModelVersion := strings.Contains(trimmed, `"modelVersion"`)
+	if !hasModel && !hasModelVersion {
+		return data
+	}
+
+	patched := data
+	rewritePath := func(path string) {
+		res := ojson.Get(patched, path)
+		if res.Type != ojson.String || res.Str == "" || res.Str == requestedModel {
+			return
+		}
+		if next, err := ojson.Set(patched, path, requestedModel); err == nil {
+			patched = next
+		}
+	}
+
+	if hasModel {
+		rewritePath("model")
+		if strings.Contains(trimmed, `"response"`) {
+			rewritePath("response.model")
+		}
+		if strings.Contains(trimmed, `"message"`) {
+			rewritePath("message.model")
+		}
+		if strings.Contains(trimmed, `"session"`) {
+			rewritePath("session.model")
+		}
+	}
+	if hasModelVersion {
+		rewritePath("modelVersion")
+	}
+	return patched
+}
 
 func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	if httpResponse == nil || httpResponse.Body == nil {
@@ -46,6 +158,7 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		return
 	}
 
+	data = RewriteResponseModelPayload(c, data)
 	body := io.NopCloser(bytes.NewBuffer(data))
 
 	// We shouldn't set the header before we parse the response body, because the parse part may fail.

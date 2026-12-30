@@ -4,10 +4,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -262,4 +264,224 @@ func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
 	})
 	require.Nil(t, apiErr)
 	assert.Nil(t, info.ResponseModel)
+}
+
+func TestResponseModelRewriteMatchesRequestedModelAcrossHandlers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+
+	const requestedModel = "requested-model-client"
+	chat := `{"id":"chat_1","model":"returned","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`
+	chatStream := "data: " + `{"id":"chat_1","model":"returned","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}` + "\n\ndata: " + `{"id":"chat_1","model":"returned","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	responses := `{"id":"resp_1","model":"returned","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`
+	responsesStream := "data: " + `{"type":"response.created","response":{"id":"resp_1","model":"returned"}}` + "\n\ndata: " + `{"type":"response.output_text.delta","delta":"hello"}` + "\n\ndata: " + `{"type":"response.completed","response":{"id":"resp_1","model":"returned","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}` + "\n\n"
+	claudeBody := `{"id":"msg_1","type":"message","model":"returned","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`
+	claudeStream := "data: " + `{"type":"message_start","message":{"id":"msg_1","type":"message","model":"returned","role":"assistant","content":[],"usage":{"input_tokens":2,"output_tokens":0}}}` + "\n\ndata: " + `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}` + "\n\ndata: " + `{"type":"content_block_stop","index":0}` + "\n\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}` + "\n\ndata: " + `{"type":"message_stop"}` + "\n\n"
+	geminiBody := `{"modelVersion":"returned","candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`
+	geminiStream := "data: " + geminiBody + "\n\n"
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		format    types.RelayFormat
+		stream    bool
+		modelPath string
+		handler   func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	}{
+		{"chat", chat, types.RelayFormatOpenAI, false, "model", openai.OpenaiHandler},
+		{"chat stream", chatStream, types.RelayFormatOpenAI, true, "model", openai.OaiStreamHandler},
+		{"chat to claude", chat, types.RelayFormatClaude, false, "model", openai.OpenaiHandler},
+		{"chat to claude stream", chatStream, types.RelayFormatClaude, true, "message.model", openai.OaiStreamHandler},
+		{"chat to gemini", chat, types.RelayFormatGemini, false, "modelVersion", openai.OpenaiHandler},
+		{"chat to gemini stream", chatStream, types.RelayFormatGemini, true, "modelVersion", openai.OaiStreamHandler},
+		{"responses", responses, types.RelayFormatOpenAIResponses, false, "model", openai.OaiResponsesHandler},
+		{"responses stream", responsesStream, types.RelayFormatOpenAIResponses, true, "response.model", openai.OaiResponsesStreamHandler},
+		{"responses to chat", responses, types.RelayFormatOpenAI, false, "model", openai.OaiResponsesToChatHandler},
+		{"responses to chat stream", responsesStream, types.RelayFormatOpenAI, true, "model", openai.OaiResponsesToChatStreamHandler},
+		{"responses buffered to chat", responsesStream, types.RelayFormatOpenAI, false, "model", openai.OaiResponsesToChatBufferedStreamHandler},
+		{"responses to gemini stream", responsesStream, types.RelayFormatGemini, true, "modelVersion", openai.OaiResponsesToChatStreamHandler},
+		{"chat to responses", chat, types.RelayFormatOpenAIResponses, false, "model", openai.OaiChatToResponsesHandler},
+		{"chat to responses stream", chatStream, types.RelayFormatOpenAIResponses, true, "response.model", openai.OaiChatToResponsesStreamHandler},
+		{"claude", claudeBody, types.RelayFormatClaude, false, "model", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeHandler(c, resp, info)
+		}},
+		{"claude stream", claudeStream, types.RelayFormatClaude, true, "message.model", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeStreamHandler(c, resp, info)
+		}},
+		{"claude to chat", claudeBody, types.RelayFormatOpenAI, false, "model", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeHandler(c, resp, info)
+		}},
+		{"claude to chat stream", claudeStream, types.RelayFormatOpenAI, true, "model", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeStreamHandler(c, resp, info)
+		}},
+		{"claude to gemini", claudeBody, types.RelayFormatGemini, false, "modelVersion", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeHandler(c, resp, info)
+		}},
+		{"claude to gemini stream", claudeStream, types.RelayFormatGemini, true, "modelVersion", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeStreamHandler(c, resp, info)
+		}},
+		{"claude to responses stream", claudeStream, types.RelayFormatOpenAIResponses, true, "response.model", func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+			return claude.ClaudeResponsesStreamHandler(c, resp, info)
+		}},
+		{"gemini", geminiBody, types.RelayFormatGemini, false, "modelVersion", gemini.GeminiTextGenerationHandler},
+		{"gemini stream", geminiStream, types.RelayFormatGemini, true, "modelVersion", gemini.GeminiTextGenerationStreamHandler},
+		{"gemini to chat", geminiBody, types.RelayFormatOpenAI, false, "model", gemini.GeminiChatHandler},
+		{"gemini to chat stream", geminiStream, types.RelayFormatOpenAI, true, "model", gemini.GeminiChatStreamHandler},
+		{"gemini to claude", geminiBody, types.RelayFormatClaude, false, "model", gemini.GeminiChatHandler},
+		{"gemini to responses", geminiBody, types.RelayFormatOpenAIResponses, false, "model", gemini.GeminiResponsesHandler},
+		{"gemini to responses stream", geminiStream, types.RelayFormatOpenAIResponses, true, "response.model", gemini.GeminiResponsesStreamHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, requestedModel)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: requestedModel, RelayFormat: tc.format, RelayMode: relayconstant.RelayModeChatCompletions,
+				IsStream: tc.stream, ShouldIncludeUsage: true, DisablePing: true, StartTime: time.Now(),
+				ChannelMeta:         &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
+				ThinkingContentInfo: relaycommon.ThinkingContentInfo{IsFirstThinkingContent: true},
+			}
+			_, apiErr := tc.handler(c, info, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))})
+			require.Nil(t, apiErr)
+
+			// Upstream observation must keep the raw upstream model for logs.
+			require.NotNil(t, info.ResponseModel)
+			assert.Equal(t, &relaycommon.ResponseModel{
+				RequestedModel: requestedModel, UpstreamModel: "mapped", ReturnedModel: "returned",
+			}, info.ResponseModel)
+
+			rawBody := rec.Body.String()
+			require.NotEmpty(t, rawBody)
+
+			var payloads []string
+			if tc.stream {
+				for line := range strings.SplitSeq(rawBody, "\n") {
+					data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+					if !ok {
+						continue
+					}
+					data = strings.TrimSpace(data)
+					if data == "" || data == "[DONE]" {
+						continue
+					}
+					payloads = append(payloads, data)
+				}
+			} else {
+				assert.Equal(t, strconv.Itoa(rec.Body.Len()), rec.Header().Get("Content-Length"))
+				payloads = []string{rawBody}
+			}
+
+			seenTargetPath := false
+			for _, payload := range payloads {
+				for _, path := range []string{"model", "response.model", "message.model", "modelVersion"} {
+					res := ojson.Get(payload, path)
+					if res.Type == ojson.String && res.Str != "" {
+						assert.Equal(t, requestedModel, res.Str, "path %s in payload %s", path, payload)
+						if path == tc.modelPath {
+							seenTargetPath = true
+						}
+					}
+				}
+			}
+			if tc.modelPath != "modelVersion" || !strings.Contains(tc.name, "to gemini") {
+				assert.True(t, seenTargetPath, "expected path %s in output: %s", tc.modelPath, rawBody)
+			}
+		})
+	}
+}
+
+func TestRewriteResponseModelPayloadSafetyAndFastPaths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name           string
+		requestedModel string
+		input          string
+		want           string
+	}{
+		{
+			name:           "preserves inner assistant json content while rewriting top-level model",
+			requestedModel: "requested-model",
+			input:          `{"id":"chat_1","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"{\"model\":\"inner-model\",\"modelVersion\":\"inner-ver\"}"}}]}`,
+			want:           `{"id":"chat_1","model":"requested-model","choices":[{"index":0,"message":{"role":"assistant","content":"{\"model\":\"inner-model\",\"modelVersion\":\"inner-ver\"}"}}]}`,
+		},
+		{
+			name:           "rewrites responses stream response.model",
+			requestedModel: "gpt-5.4",
+			input:          `{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4-2026-03-01"}}`,
+			want:           `{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4"}}`,
+		},
+		{
+			name:           "rewrites claude stream message.model",
+			requestedModel: "claude-opus-4-6",
+			input:          `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-6-20260205"}}`,
+			want:           `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-6"}}`,
+		},
+		{
+			name:           "rewrites realtime session.model",
+			requestedModel: "gpt-realtime",
+			input:          `{"type":"session.created","session":{"id":"sess_1","model":"gpt-realtime-2025-08-28"}}`,
+			want:           `{"type":"session.created","session":{"id":"sess_1","model":"gpt-realtime"}}`,
+		},
+		{
+			name:           "rewrites gemini modelVersion with leading whitespace",
+			requestedModel: "vendor/gemini-2.5-pro:thinking",
+			input:          " \n{\"candidates\":[],\"modelVersion\":\"gemini-2.5-pro-preview\"}",
+			want:           " \n{\"candidates\":[],\"modelVersion\":\"vendor/gemini-2.5-pro:thinking\"}",
+		},
+		{
+			name:           "already matching model is untouched",
+			requestedModel: "gpt-5.4",
+			input:          `{"id":"chat_1","model":"gpt-5.4","choices":[]}`,
+			want:           `{"id":"chat_1","model":"gpt-5.4","choices":[]}`,
+		},
+		{
+			name:           "missing original model context is untouched",
+			requestedModel: "",
+			input:          `{"id":"chat_1","model":"upstream-model"}`,
+			want:           `{"id":"chat_1","model":"upstream-model"}`,
+		},
+		{
+			name:           "non-object payloads are untouched",
+			requestedModel: "gpt-5.4",
+			input:          `[{"model":"upstream-model"}]`,
+			want:           `[{"model":"upstream-model"}]`,
+		},
+		{
+			name:           "done sentinel is untouched",
+			requestedModel: "gpt-5.4",
+			input:          "[DONE]",
+			want:           "[DONE]",
+		},
+		{
+			name:           "empty or non-string model fields are untouched",
+			requestedModel: "gpt-5.4",
+			input:          `{"model":"","response":{"model":null},"message":{"model":123}}`,
+			want:           `{"model":"","response":{"model":null},"message":{"model":123}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			if tc.requestedModel != "" {
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.requestedModel)
+			}
+			assert.Equal(t, tc.want, string(service.RewriteResponseModelPayload(c, []byte(tc.input))))
+			assert.Equal(t, tc.want, service.RewriteResponseModelPayloadString(c, tc.input))
+		})
+	}
+
+	t.Run("IOCopyBytesGracefully updates Content-Length for shorter and longer model names", func(t *testing.T) {
+		for _, requestedModel := range []string{"short", "much-longer-requested-model-name"} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, requestedModel)
+			upstream := []byte(`{"id":"chat_1","model":"medium-upstream"}`)
+			service.IOCopyBytesGracefully(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, upstream)
+			assert.Equal(t, requestedModel, ojson.GetBytes(rec.Body.Bytes(), "model").Str)
+			assert.Equal(t, strconv.Itoa(rec.Body.Len()), rec.Header().Get("Content-Length"))
+		}
+	})
 }
