@@ -220,6 +220,7 @@ export interface ChannelBalanceResponse {
   today_used_quota?: number
   upstream_used?: number | null
   upstream_today_used?: number | null
+  upstream_usage_synced?: boolean
   upstream_used_updated_time?: number
   currency?: string
   raw_response?: string

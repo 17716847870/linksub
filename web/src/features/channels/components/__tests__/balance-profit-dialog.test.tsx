@@ -22,6 +22,7 @@ import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { useEffect } from 'react'
 import { I18nextProvider } from 'react-i18next'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
@@ -72,7 +73,10 @@ function makeChannel(overrides: Partial<Channel> = {}): Channel {
   }
 }
 
-function DialogHarness(props: { initialRow: Channel }) {
+function DialogHarness(props: {
+  initialRow: Channel
+  sameHostRefreshDelayMs?: number
+}) {
   const { open, setOpen, setCurrentRow } = useChannels()
   useEffect(() => {
     setCurrentRow(props.initialRow)
@@ -83,6 +87,7 @@ function DialogHarness(props: { initialRow: Channel }) {
     <BalanceQueryDialog
       open={open === 'balance-query'}
       onOpenChange={(v) => !v && setOpen(null)}
+      sameHostRefreshDelayMs={props.sameHostRefreshDelayMs ?? 0}
     />
   )
 }
@@ -266,6 +271,96 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
     expect(screen.getByText('+$40')).toBeInTheDocument()
     expect(screen.getByText('$213.93')).toBeInTheDocument()
     expect(screen.queryByText('$427.87')).not.toBeInTheDocument()
+  })
+
+  it('shows matched synced sales separately from all sub-channels and warns on missing upstream spend', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    clients.push(client)
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const twoDaysAgoSec = nowSec - 2 * 86400
+    const childSynced = makeChannel({
+      id: 209,
+      name: 'gpt-0.1',
+      tag: 'shunapi',
+      base_url: 'https://api.shunapi.xyz',
+      used_quota: 12_000_000, // $24
+      today_used_quota: 1_095_000, // $2.19
+      upstream_used: 11.61,
+      upstream_today_used: 1.12,
+      upstream_used_updated_time: nowSec,
+    })
+    const childStale = makeChannel({
+      id: 188,
+      name: 'gpt-007',
+      tag: 'shunapi',
+      base_url: 'https://api.shunapi.xyz',
+      used_quota: 100_000_000, // $200
+      today_used_quota: 30_800_000, // $61.60
+      upstream_used: 145.9,
+      upstream_today_used: 6.61,
+      upstream_used_updated_time: twoDaysAgoSec,
+    })
+    const [tagRow] = aggregateChannelsByTag([childSynced, childStale])
+
+    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/channel/update_balance/209') {
+        return {
+          data: {
+            success: true,
+            balance: 6.19,
+            used_quota: 12_000_000,
+            today_used_quota: 1_095_000,
+            upstream_used: 11.61,
+            upstream_today_used: 1.12,
+            upstream_usage_synced: true,
+            upstream_used_updated_time: nowSec,
+          },
+        } as never
+      }
+      return {
+        data: {
+          success: true,
+          balance: 6.19,
+          used_quota: 100_000_000,
+          today_used_quota: 30_800_000,
+          upstream_usage_synced: false,
+          upstream_used_updated_time: twoDaysAgoSec,
+        },
+      } as never
+    })
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <QueryClientProvider client={client}>
+          <ChannelsProvider>
+            <DialogHarness initialRow={tagRow} sameHostRefreshDelayMs={0} />
+          </ChannelsProvider>
+        </QueryClientProvider>
+      </I18nextProvider>
+    )
+
+    // Partial sync card shows matched synced site sold ($2.19) to align with
+    // upstream spent ($1.12) and profit (+$1.07), plus total all-sub-channels sold ($63.79).
+    expect(await screen.findByText('Site Sold (Synced)')).toBeInTheDocument()
+    expect(screen.getByText('$2.19')).toBeInTheDocument()
+    expect(screen.getByText('All Sub-channels Sold')).toBeInTheDocument()
+    expect(screen.getByText('$63.79')).toBeInTheDocument()
+    expect(screen.getByText('Contains stale upstream data')).toBeInTheDocument()
+
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: /Refresh All Sub-channels/i }))
+
+    await waitFor(() => {
+      expect(warnSpy).toHaveBeenCalled()
+    })
+    expect(successSpy).not.toHaveBeenCalled()
   })
 
   it('deduplicates shared upstream wallet balances while summing independent accounts', () => {

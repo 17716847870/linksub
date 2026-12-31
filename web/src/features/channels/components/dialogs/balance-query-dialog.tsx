@@ -62,10 +62,17 @@ import {
   type CodexUsageDialogData,
 } from './codex-usage-dialog'
 
+const DEFAULT_SAME_HOST_REFRESH_DELAY_MS = 1200
+
+function normalizeUpstreamHost(baseUrl: string | undefined): string {
+  return (baseUrl || '').trim().replace(/\/+$/, '').toLowerCase()
+}
+
 type BalanceQueryDialogProps = {
   initialRawResponse?: string
   open: boolean
   onOpenChange: (open: boolean) => void
+  sameHostRefreshDelayMs?: number
 }
 
 type ProfitPeriodCardProps = {
@@ -79,6 +86,13 @@ type ProfitPeriodCardProps = {
 
 function ProfitPeriodCard(props: ProfitPeriodCardProps) {
   const { t } = useTranslation()
+  const isPartialSync =
+    props.period.syncedCount > 0 &&
+    props.period.syncedCount < props.period.totalCount
+  const displayedSiteUSD = isPartialSync
+    ? props.period.matchedSiteUSD
+    : props.period.siteUSD
+  const siteSoldLabel = isPartialSync ? t('Site Sold (Synced)') : t('Site Sold')
   const upstreamDisplay =
     props.period.upstreamUSD !== null
       ? props.formatAmount(props.period.upstreamUSD)
@@ -101,9 +115,9 @@ function ProfitPeriodCard(props: ProfitPeriodCardProps) {
 
       <dl className='space-y-1.5 text-sm tabular-nums'>
         <div className='flex items-center justify-between gap-2'>
-          <dt className='text-muted-foreground text-xs'>{t('Site Sold')}</dt>
+          <dt className='text-muted-foreground text-xs'>{siteSoldLabel}</dt>
           <dd className='font-medium'>
-            {props.formatAmount(props.period.siteUSD)}
+            {props.formatAmount(displayedSiteUSD)}
           </dd>
         </div>
         <div className='flex items-center justify-between gap-2'>
@@ -137,6 +151,13 @@ function ProfitPeriodCard(props: ProfitPeriodCardProps) {
           {profitDisplay}
         </span>
       </div>
+
+      {isPartialSync && (
+        <div className='text-muted-foreground flex items-center justify-between gap-2 text-[11px] tabular-nums'>
+          <span>{t('All Sub-channels Sold')}</span>
+          <span>{props.formatAmount(props.period.siteUSD)}</span>
+        </div>
+      )}
     </div>
   )
 }
@@ -249,7 +270,13 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
       const response = await updateChannelBalance(currentRow.id)
       if (response.success && response.balance !== undefined) {
         const now = Math.floor(Date.now() / 1000)
-        toast.success(t('Balance updated successfully'))
+        if (response.upstream_usage_synced === false) {
+          toast.warning(
+            t('Balance updated, but upstream spend was not returned')
+          )
+        } else {
+          toast.success(t('Balance updated successfully'))
+        }
         setCurrentRow(applyBalanceUpdate(currentRow, response, now))
         await queryClient.invalidateQueries({
           queryKey: channelsQueryKeys.lists(),
@@ -280,12 +307,28 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
     setIsQuerying(true)
     setRefreshProgress({ current: 0, total: queryableChildren.length })
     const updatedMap = new Map<number, Channel>()
+    const sameHostDelayMs =
+      props.sameHostRefreshDelayMs ?? DEFAULT_SAME_HOST_REFRESH_DELAY_MS
     let successCount = 0
     let failCount = 0
+    let usageMissingCount = 0
+    let previousHost = ''
 
     try {
       for (let i = 0; i < queryableChildren.length; i += 1) {
         const child = queryableChildren[i]
+        const currentHost = normalizeUpstreamHost(child.base_url)
+        if (
+          i > 0 &&
+          sameHostDelayMs > 0 &&
+          currentHost !== '' &&
+          currentHost === previousHost
+        ) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, sameHostDelayMs)
+          })
+        }
+        previousHost = currentHost
         setRefreshProgress({ current: i + 1, total: queryableChildren.length })
         try {
           const response = await updateChannelBalance(child.id)
@@ -293,6 +336,9 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
             const now = Math.floor(Date.now() / 1000)
             updatedMap.set(child.id, applyBalanceUpdate(child, response, now))
             successCount += 1
+            if (response.upstream_usage_synced === false) {
+              usageMissingCount += 1
+            }
           } else {
             failCount += 1
           }
@@ -328,7 +374,14 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
         })
       }
 
-      if (successCount > 0 && failCount === 0) {
+      if (successCount > 0 && failCount === 0 && usageMissingCount > 0) {
+        toast.warning(
+          t(
+            'Balance updated, but {{count}} sub-channel(s) did not return upstream spend',
+            { count: usageMissingCount }
+          )
+        )
+      } else if (successCount > 0 && failCount === 0) {
         toast.success(t('Balance updated successfully'))
       } else if (successCount > 0) {
         toast.warning(
@@ -409,6 +462,11 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
       synced: profitSummary.history.syncedCount,
       total: profitSummary.history.totalCount,
     })
+  } else if (
+    profitSummary.history.upstreamUSD !== null &&
+    profitSummary.history.isStale
+  ) {
+    historySyncLabel = t('Contains stale upstream data')
   }
 
   const lastUpdatedTimestamp = Math.max(

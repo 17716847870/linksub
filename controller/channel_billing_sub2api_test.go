@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,6 +24,8 @@ import (
 func setupSub2APIBalanceTest(t *testing.T) {
 	t.Helper()
 	originalDB := model.DB
+	originalBackoff := sub2apiUsageRetryBackoff
+	sub2apiUsageRetryBackoff = 0
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
 		Logger: logger.Discard,
 	})
@@ -34,6 +37,7 @@ func setupSub2APIBalanceTest(t *testing.T) {
 	model.DB = database
 	t.Cleanup(func() {
 		model.DB = originalDB
+		sub2apiUsageRetryBackoff = originalBackoff
 	})
 }
 
@@ -303,6 +307,7 @@ func TestUpdateChannelBalanceEndpointReturnsUsageAndSiteQuota(t *testing.T) {
 		TodayUsedQuota          int64    `json:"today_used_quota"`
 		UpstreamUsed            *float64 `json:"upstream_used"`
 		UpstreamTodayUsed       *float64 `json:"upstream_today_used"`
+		UpstreamUsageSynced     *bool    `json:"upstream_usage_synced"`
 		UpstreamUsedUpdatedTime int64    `json:"upstream_used_updated_time"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
@@ -311,7 +316,97 @@ func TestUpdateChannelBalanceEndpointReturnsUsageAndSiteQuota(t *testing.T) {
 	assert.Equal(t, int64(15000000), resp.UsedQuota)
 	require.NotNil(t, resp.UpstreamUsed)
 	require.NotNil(t, resp.UpstreamTodayUsed)
+	require.NotNil(t, resp.UpstreamUsageSynced)
+	assert.True(t, *resp.UpstreamUsageSynced)
 	assert.InDelta(t, 18.75, *resp.UpstreamUsed, 1e-9)
 	assert.InDelta(t, 3.25, *resp.UpstreamTodayUsed, 1e-9)
 	assert.Greater(t, resp.UpstreamUsedUpdatedTime, int64(0))
+}
+
+func TestUpdateChannelSub2APIRetriesDegradedResponseMissingUsage(t *testing.T) {
+	t.Run("recovers usage on retry after burst degradation", func(t *testing.T) {
+		setupSub2APIBalanceTest(t)
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if calls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"balance": 6.18, "remaining": 6.18, "isValid": true, "unit": "USD"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"balance": 6.18,
+				"remaining": 6.18,
+				"isValid": true,
+				"usage": {
+					"today": {"actual_cost": 15.02},
+					"total": {"actual_cost": 182.21}
+				}
+			}`))
+		}))
+		defer server.Close()
+
+		channel := newSub2APITestChannel(t, server.URL)
+		result, err := updateChannelSub2APIBalance(channel)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), calls.Load())
+		require.NotNil(t, result.UpstreamUsageSynced)
+		assert.True(t, *result.UpstreamUsageSynced)
+		require.NotNil(t, result.UpstreamUsed)
+		require.NotNil(t, result.UpstreamTodayUsed)
+		assert.InDelta(t, 182.21, *result.UpstreamUsed, 1e-9)
+		assert.InDelta(t, 15.02, *result.UpstreamTodayUsed, 1e-9)
+	})
+
+	t.Run("reports upstream_usage_synced=false when usage stays omitted and keeps prior balance on retry error", func(t *testing.T) {
+		setupSub2APIBalanceTest(t)
+		originalCache := common.MemoryCacheEnabled
+		common.MemoryCacheEnabled = false
+		t.Cleanup(func() { common.MemoryCacheEnabled = originalCache })
+
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"balance": 6.19, "remaining": 6.19, "isValid": true, "unit": "USD"}`))
+				return
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer server.Close()
+
+		channel := newSub2APITestChannel(t, server.URL)
+		oldUsed := 145.9
+		oldToday := 6.61
+		require.NoError(t, model.DB.Model(channel).Updates(map[string]any{
+			"upstream_used":              oldUsed,
+			"upstream_today_used":        oldToday,
+			"upstream_used_updated_time": int64(1700000000),
+		}).Error)
+
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}}
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/update_balance/"+strconv.Itoa(channel.Id), nil)
+
+		UpdateChannelBalance(ctx)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var resp struct {
+			Success                 bool     `json:"success"`
+			Balance                 float64  `json:"balance"`
+			UpstreamUsed            *float64 `json:"upstream_used"`
+			UpstreamTodayUsed       *float64 `json:"upstream_today_used"`
+			UpstreamUsageSynced     *bool    `json:"upstream_usage_synced"`
+			UpstreamUsedUpdatedTime int64    `json:"upstream_used_updated_time"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+		assert.True(t, resp.Success)
+		assert.InDelta(t, 6.19, resp.Balance, 1e-9)
+		assert.Nil(t, resp.UpstreamUsed)
+		assert.Nil(t, resp.UpstreamTodayUsed)
+		require.NotNil(t, resp.UpstreamUsageSynced)
+		assert.False(t, *resp.UpstreamUsageSynced)
+		assert.Equal(t, int64(1700000000), resp.UpstreamUsedUpdatedTime)
+	})
 }

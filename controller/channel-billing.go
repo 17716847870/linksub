@@ -56,11 +56,17 @@ type OpenAICreditGrants struct {
 const maxAdvancedCustomBalanceResponseBytes = 256 << 10
 
 type channelBalanceResult struct {
-	Balance           float64
-	UpstreamUsed      *float64
-	UpstreamTodayUsed *float64
-	RawResponse       string
+	Balance             float64
+	UpstreamUsed        *float64
+	UpstreamTodayUsed   *float64
+	RawResponse         string
+	UpstreamUsageSynced *bool
 }
+
+// sub2apiUsageRetryBackoff is the base delay before retrying a Sub2API
+// /v1/usage request that returned a valid balance without usage metrics
+// (which Sub2API can omit under rapid burst queries). Tests override it to 0.
+var sub2apiUsageRetryBackoff = 1500 * time.Millisecond
 
 func finiteNonNegativeFloatPtr(value *float64) *float64 {
 	if value == nil {
@@ -476,10 +482,6 @@ func updateChannelSub2APIBalance(channel *model.Channel) (channelBalanceResult, 
 		return channelBalanceResult{}, errors.New("Sub2API channel is missing base_url")
 	}
 	url := fmt.Sprintf("%s/v1/usage", strings.TrimRight(baseURL, "/"))
-	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
-	if err != nil {
-		return channelBalanceResult{}, err
-	}
 
 	type sub2apiUsageMetrics struct {
 		Cost       *float64 `json:"cost"`
@@ -506,35 +508,79 @@ func updateChannelSub2APIBalance(channel *model.Channel) (channelBalanceResult, 
 			Total *sub2apiUsageMetrics `json:"total"`
 		} `json:"usage"`
 	}
-	usage := sub2apiUsageResponse{}
-	if err := common.Unmarshal(body, &usage); err != nil {
-		return channelBalanceResult{}, err
-	}
-	if usage.IsValid != nil && !*usage.IsValid {
-		return channelBalanceResult{}, errors.New("Sub2API key is invalid (isValid=false)")
+
+	extractSpend := func(resp *sub2apiUsageResponse) (*float64, *float64) {
+		var usageTotalActual, usageTotalCost, quotaUsed *float64
+		var usageTodayActual, usageTodayCost, subDailyUsage *float64
+		if resp.Usage != nil {
+			if resp.Usage.Total != nil {
+				usageTotalActual = resp.Usage.Total.ActualCost
+				usageTotalCost = resp.Usage.Total.Cost
+			}
+			if resp.Usage.Today != nil {
+				usageTodayActual = resp.Usage.Today.ActualCost
+				usageTodayCost = resp.Usage.Today.Cost
+			}
+		}
+		if resp.Quota != nil {
+			quotaUsed = resp.Quota.Used
+		}
+		if resp.Subscription != nil {
+			subDailyUsage = resp.Subscription.DailyUsageUSD
+		}
+		// Prefer actual_cost (net cost after upstream group multipliers) over list-price cost.
+		return firstFiniteNonNegativeFloat(usageTotalActual, usageTotalCost, quotaUsed, resp.TotalUsed),
+			firstFiniteNonNegativeFloat(usageTodayActual, usageTodayCost, subDailyUsage)
 	}
 
-	var usageTotalActual, usageTotalCost, quotaUsed *float64
-	var usageTodayActual, usageTodayCost, subDailyUsage *float64
-	if usage.Usage != nil {
-		if usage.Usage.Total != nil {
-			usageTotalActual = usage.Usage.Total.ActualCost
-			usageTotalCost = usage.Usage.Total.Cost
+	fetchUsage := func() (sub2apiUsageResponse, error) {
+		body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
+		if err != nil {
+			return sub2apiUsageResponse{}, err
 		}
-		if usage.Usage.Today != nil {
-			usageTodayActual = usage.Usage.Today.ActualCost
-			usageTodayCost = usage.Usage.Today.Cost
+		var parsed sub2apiUsageResponse
+		if err := common.Unmarshal(body, &parsed); err != nil {
+			return sub2apiUsageResponse{}, err
+		}
+		if parsed.IsValid != nil && !*parsed.IsValid {
+			return sub2apiUsageResponse{}, errors.New("Sub2API key is invalid (isValid=false)")
+		}
+		return parsed, nil
+	}
+
+	usage, err := fetchUsage()
+	if err != nil {
+		return channelBalanceResult{}, err
+	}
+	upstreamUsed, upstreamTodayUsed := extractSpend(&usage)
+
+	// Sub2API /v1/usage can drop the usage block under burst queries to the same
+	// upstream host while still returning balance/remaining. Retry with short
+	// backoff so balance+spend sync stays complete without failing the balance
+	// update if a retry encounters a transient error.
+	if upstreamUsed == nil && upstreamTodayUsed == nil {
+		maxRetries := 1
+		if channel.UpstreamUsed != nil || channel.UpstreamTodayUsed != nil {
+			maxRetries = 2
+		}
+		for attempt := 1; attempt <= maxRetries; attempt++ {
+			if delay := time.Duration(attempt) * sub2apiUsageRetryBackoff; delay > 0 {
+				time.Sleep(delay)
+			}
+			retryUsage, retryErr := fetchUsage()
+			if retryErr != nil {
+				break
+			}
+			retryUsed, retryToday := extractSpend(&retryUsage)
+			if retryUsed != nil || retryToday != nil {
+				usage = retryUsage
+				upstreamUsed = retryUsed
+				upstreamTodayUsed = retryToday
+				break
+			}
 		}
 	}
-	if usage.Quota != nil {
-		quotaUsed = usage.Quota.Used
-	}
-	if usage.Subscription != nil {
-		subDailyUsage = usage.Subscription.DailyUsageUSD
-	}
-	// Prefer actual_cost (net cost after upstream group multipliers) over list-price cost.
-	upstreamUsed := firstFiniteNonNegativeFloat(usageTotalActual, usageTotalCost, quotaUsed, usage.TotalUsed)
-	upstreamTodayUsed := firstFiniteNonNegativeFloat(usageTodayActual, usageTodayCost, subDailyUsage)
+	usageSynced := upstreamUsed != nil || upstreamTodayUsed != nil
 
 	balance := usage.Remaining
 	if balance == nil && usage.Quota != nil {
@@ -544,12 +590,13 @@ func updateChannelSub2APIBalance(channel *model.Channel) (channelBalanceResult, 
 		balance = usage.Balance
 	}
 	if balance == nil {
-		if upstreamUsed != nil || upstreamTodayUsed != nil {
+		if usageSynced {
 			channel.UpdateUpstreamUsage(upstreamUsed, upstreamTodayUsed)
 			return channelBalanceResult{
-				Balance:           channel.Balance,
-				UpstreamUsed:      upstreamUsed,
-				UpstreamTodayUsed: upstreamTodayUsed,
+				Balance:             channel.Balance,
+				UpstreamUsed:        upstreamUsed,
+				UpstreamTodayUsed:   upstreamTodayUsed,
+				UpstreamUsageSynced: &usageSynced,
 			}, nil
 		}
 		return channelBalanceResult{}, errors.New("Sub2API /v1/usage response is missing remaining and balance fields (the key may belong to a subscription group without an available balance)")
@@ -559,21 +606,23 @@ func updateChannelSub2APIBalance(channel *model.Channel) (channelBalanceResult, 
 	// the unlimited case from the subscription limits rather than the value.
 	subscription := usage.Subscription
 	if subscription != nil && subscription.DailyLimitUSD == nil && subscription.WeeklyLimitUSD == nil && subscription.MonthlyLimitUSD == nil {
-		if upstreamUsed != nil || upstreamTodayUsed != nil {
+		if usageSynced {
 			channel.UpdateUpstreamUsage(upstreamUsed, upstreamTodayUsed)
 			return channelBalanceResult{
-				Balance:           channel.Balance,
-				UpstreamUsed:      upstreamUsed,
-				UpstreamTodayUsed: upstreamTodayUsed,
+				Balance:             channel.Balance,
+				UpstreamUsed:        upstreamUsed,
+				UpstreamTodayUsed:   upstreamTodayUsed,
+				UpstreamUsageSynced: &usageSynced,
 			}, nil
 		}
 		return channelBalanceResult{}, errors.New("Sub2API /v1/usage reports an unlimited subscription without a finite balance")
 	}
 	channel.UpdateBalanceWithUsage(*balance, upstreamUsed, upstreamTodayUsed)
 	return channelBalanceResult{
-		Balance:           *balance,
-		UpstreamUsed:      upstreamUsed,
-		UpstreamTodayUsed: upstreamTodayUsed,
+		Balance:             *balance,
+		UpstreamUsed:        upstreamUsed,
+		UpstreamTodayUsed:   upstreamTodayUsed,
+		UpstreamUsageSynced: &usageSynced,
 	}, nil
 }
 
@@ -878,6 +927,9 @@ func UpdateChannelBalance(c *gin.Context) {
 		}
 		if result.UpstreamTodayUsed != nil {
 			response["upstream_today_used"] = *result.UpstreamTodayUsed
+		}
+		if result.UpstreamUsageSynced != nil {
+			response["upstream_usage_synced"] = *result.UpstreamUsageSynced
 		}
 		if channel.UpstreamUsedUpdatedTime > 0 {
 			response["upstream_used_updated_time"] = channel.UpstreamUsedUpdatedTime

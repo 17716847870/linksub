@@ -105,10 +105,42 @@ describe('computeChannelProfit', () => {
     const summary = computeChannelProfit(ch, 500_000, nowMs)
     expect(summary.history.upstreamUSD).toBe(0)
     expect(summary.history.profitUSD).toBeCloseTo(5)
+    expect(summary.history.isStale).toBe(true)
 
     expect(summary.today.upstreamUSD).toBeNull()
     expect(summary.today.profitUSD).toBeNull()
     expect(summary.today.isStale).toBe(true)
+  })
+
+  it('marks tag history as stale when any synced child has prior-day upstream spend', () => {
+    const freshChild = makeChannel({
+      id: 20,
+      tag: 'shunapi',
+      used_quota: 5_000_000, // $10
+      today_used_quota: 1_095_000, // $2.19
+      upstream_used: 5,
+      upstream_today_used: 1.12,
+      upstream_used_updated_time: todayTs,
+    })
+    const staleChild = makeChannel({
+      id: 21,
+      tag: 'shunapi',
+      used_quota: 50_000_000, // $100
+      today_used_quota: 30_800_000, // $61.60
+      upstream_used: 40,
+      upstream_today_used: 6.61,
+      upstream_used_updated_time: yesterdayTs,
+    })
+
+    const [tagRow] = aggregateChannelsByTag([freshChild, staleChild])
+    const summary = computeChannelProfit(tagRow, 500_000, nowMs)
+
+    expect(summary.today.syncedCount).toBe(1)
+    expect(summary.today.matchedSiteUSD).toBeCloseTo(2.19)
+    expect(summary.today.siteUSD).toBeCloseTo(63.79)
+    expect(summary.today.profitUSD).toBeCloseTo(1.07)
+    expect(summary.history.syncedCount).toBe(2)
+    expect(summary.history.isStale).toBe(true)
   })
 
   it('computes tag aggregate profit strictly over synced children to avoid overstating profit', () => {

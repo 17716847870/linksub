@@ -92,6 +92,7 @@ export function computeChannelProfit(
     let historyMatchedSiteQuota = 0
     let historyUpstream = 0
     let historySyncedCount = 0
+    let historyHasStale = false
 
     let todaySiteQuota = 0
     let todayMatchedSiteQuota = 0
@@ -115,6 +116,9 @@ export function computeChannelProfit(
         historyUpstream += child.upstream_used
         historyMatchedSiteQuota += childHistoryQuota
         historySyncedCount += 1
+        if (!isUpstreamUsageFreshToday(childUpdated, nowMs)) {
+          historyHasStale = true
+        }
       }
 
       if (isValidSpend(child.upstream_today_used)) {
@@ -159,7 +163,7 @@ export function computeChannelProfit(
         profitUSD: historyProfitUSD,
         syncedCount: historySyncedCount,
         totalCount,
-        isStale: false,
+        isStale: historyHasStale,
       },
       updatedTime,
     }
@@ -197,7 +201,8 @@ export function computeChannelProfit(
       profitUSD: historyProfitUSD,
       syncedCount: hasHistoryUpstream ? 1 : 0,
       totalCount: 1,
-      isStale: false,
+      isStale:
+        hasHistoryUpstream && !isUpstreamUsageFreshToday(updatedTime, nowMs),
     },
     updatedTime,
   }

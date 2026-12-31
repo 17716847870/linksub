@@ -758,14 +758,32 @@ export function ProfitCell({ channel }: { channel: Channel }) {
       ? formatCompactSigned(profit.history.profitUSD)
       : '-'
 
+  const todayIsPartial =
+    profit.today.syncedCount > 0 &&
+    profit.today.syncedCount < profit.today.totalCount
+  const todayTooltipSiteUSD = todayIsPartial
+    ? profit.today.matchedSiteUSD
+    : profit.today.siteUSD
+  const todaySiteLabel = todayIsPartial
+    ? t('Site Sold (Synced)')
+    : t('Site Sold')
   const todayTooltipLine =
     profit.today.upstreamUSD !== null && profit.today.profitUSD !== null
-      ? `${t('Today')}: ${t('Site Sold')} ${formatPrecise(profit.today.siteUSD)} / ${t('Upstream Spent')} ${formatPrecise(profit.today.upstreamUSD)} / ${t('Profit')} ${formatPreciseSigned(profit.today.profitUSD)}`
+      ? `${t('Today')}: ${todaySiteLabel} ${formatPrecise(todayTooltipSiteUSD)} / ${t('Upstream Spent')} ${formatPrecise(profit.today.upstreamUSD)} / ${t('Profit')} ${formatPreciseSigned(profit.today.profitUSD)}`
       : `${t('Today')}: ${t('Site Sold')} ${formatPrecise(profit.today.siteUSD)}`
 
+  const historyIsPartial =
+    profit.history.syncedCount > 0 &&
+    profit.history.syncedCount < profit.history.totalCount
+  const historyTooltipSiteUSD = historyIsPartial
+    ? profit.history.matchedSiteUSD
+    : profit.history.siteUSD
+  const historySiteLabel = historyIsPartial
+    ? t('Site Sold (Synced)')
+    : t('Site Sold')
   const historyTooltipLine =
     profit.history.upstreamUSD !== null && profit.history.profitUSD !== null
-      ? `${t('History')}: ${t('Site Sold')} ${formatPrecise(profit.history.siteUSD)} / ${t('Upstream Spent')} ${formatPrecise(profit.history.upstreamUSD)} / ${t('Profit')} ${formatPreciseSigned(profit.history.profitUSD)}`
+      ? `${t('History')}: ${historySiteLabel} ${formatPrecise(historyTooltipSiteUSD)} / ${t('Upstream Spent')} ${formatPrecise(profit.history.upstreamUSD)} / ${t('Profit')} ${formatPreciseSigned(profit.history.profitUSD)}`
       : `${t('History')}: ${t('Site Sold')} ${formatPrecise(profit.history.siteUSD)}`
 
   const tooltipContent = (
