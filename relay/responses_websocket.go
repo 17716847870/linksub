@@ -281,6 +281,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	common.SetContextKey(c, appconstant.ContextKeyRequestStartTime, time.Now())
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
+	var outboundPayload []byte
 	if s.lockedChannelID != 0 {
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
@@ -301,6 +302,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
+		outboundPayload = payload
 	} else {
 		retry := &service.RetryParam{Ctx: c, TokenGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), ModelName: modelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
 		for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
@@ -353,6 +355,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
+			outboundPayload = payload
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
 			s.lockedRoute, _ = channel.GetOtherSettings().AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
@@ -379,6 +382,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 	}
 
+	rawDataCapture := service.BeginUpstreamRawDataWS(c, info, outboundPayload)
+	defer rawDataCapture.Cancel()
 	accumulator := service.NewResponsesUsageAccumulator(info)
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
@@ -404,6 +409,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return nil
 			}
 			info.SetFirstResponseTime()
+			rawIncoming := incoming.body
 			incoming.body = helper.MaskUpstreamErrorPayload(c, incoming.body)
 			var event struct {
 				dto.ResponsesStreamResponse
@@ -449,6 +455,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 							info.StreamStatus.MarkFailed(code, rejection.Error.Type, rejection.Status)
 						}
 						accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+						rawDataCapture.AddFrame(rawIncoming)
+						rawDataCapture.Finish(false)
 						incoming.body = service.RewriteResponseModelPayload(c, incoming.body)
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 						s.lastResponseID = responseID
@@ -459,6 +467,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						ConsumeResponsesQuota(c, info, accumulator.Finish())
 						return nil
 					}
+					rawDataCapture.AddFrame(rawIncoming)
+					rawDataCapture.Finish(false)
 					if rejection.Error == nil {
 						// An error frame without an error object still describes the
 						// rejected request; keep the client-facing type stable.
@@ -481,10 +491,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				rawDataCapture.AddFrame(rawIncoming)
 			}
 			incoming.body = service.RewriteResponseModelPayload(c, incoming.body)
 			switch event.Type {
 			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+				rawDataCapture.Finish(event.Type == "response.completed" || event.Type == "response.done")
 				if event.Response != nil {
 					s.lastResponseID = event.Response.ID
 				}

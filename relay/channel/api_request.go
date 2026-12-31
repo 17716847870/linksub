@@ -486,14 +486,18 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	rawDataCapture := service.BeginUpstreamRawDataHTTP(c, req, info)
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		rawDataCapture.Cancel()
 		logger.LogError(c, common2.LogText("do request failed: %s", err.Error()))
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
+		rawDataCapture.Cancel()
 		return nil, errors.New("resp is nil")
 	}
+	rawDataCapture.AttachResponse(resp)
 	service.ObserveChannelUpstreamResponse(c, resp)
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
