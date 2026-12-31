@@ -450,5 +450,82 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
         }),
       ])
     ).toBe(200)
+
+    // Mixed hosts in one tag: 5 Sub2API children on z.tasksetly.com deduplicated
+    // to their latest shared wallet balance while adding distinct host balance
+    expect(
+      computeTagAggregateBalance([
+        makeChannel({
+          id: 159,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 646.88,
+          balance_updated_time: 2000,
+        }),
+        makeChannel({
+          id: 160,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 646.88,
+          balance_updated_time: 1999,
+        }),
+        makeChannel({
+          id: 167,
+          type: 59,
+          status: 2,
+          base_url: 'https://z.tasksetly.com',
+          balance: 538.93,
+          balance_updated_time: 1000,
+        }),
+        makeChannel({
+          id: 168,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 646.88,
+          balance_updated_time: 2000,
+        }),
+        makeChannel({
+          id: 174,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 646.88,
+          balance_updated_time: 1997,
+        }),
+        makeChannel({
+          id: 211,
+          type: 59,
+          base_url: 'https://api.yanyuapi.com',
+          balance: -0.003,
+          balance_updated_time: 1999,
+        }),
+      ])
+    ).toBeCloseTo(646.88)
+
+    // Mixed hosts where second host also has positive balance -> deduplicate per host then sum
+    expect(
+      computeTagAggregateBalance([
+        makeChannel({
+          id: 301,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 646.88,
+          balance_updated_time: 2000,
+        }),
+        makeChannel({
+          id: 302,
+          type: 59,
+          base_url: 'https://z.tasksetly.com',
+          balance: 646.88,
+          balance_updated_time: 1999,
+        }),
+        makeChannel({
+          id: 303,
+          type: 59,
+          base_url: 'https://api.yanyuapi.com',
+          balance: 100,
+          balance_updated_time: 2000,
+        }),
+      ])
+    ).toBeCloseTo(746.88)
   })
 })

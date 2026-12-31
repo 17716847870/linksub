@@ -312,23 +312,24 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
     let successCount = 0
     let failCount = 0
     let usageMissingCount = 0
-    let previousHost = ''
+    const lastHostRequestAt = new Map<string, number>()
 
     try {
       for (let i = 0; i < queryableChildren.length; i += 1) {
         const child = queryableChildren[i]
         const currentHost = normalizeUpstreamHost(child.base_url)
-        if (
-          i > 0 &&
-          sameHostDelayMs > 0 &&
-          currentHost !== '' &&
-          currentHost === previousHost
-        ) {
-          await new Promise<void>((resolve) => {
-            window.setTimeout(resolve, sameHostDelayMs)
-          })
+        if (sameHostDelayMs > 0 && currentHost !== '') {
+          const prevAt = lastHostRequestAt.get(currentHost)
+          if (prevAt !== undefined) {
+            const remainingMs = sameHostDelayMs - (Date.now() - prevAt)
+            if (remainingMs > 0) {
+              await new Promise<void>((resolve) => {
+                window.setTimeout(resolve, remainingMs)
+              })
+            }
+          }
+          lastHostRequestAt.set(currentHost, Date.now())
         }
-        previousHost = currentHost
         setRefreshProgress({ current: i + 1, total: queryableChildren.length })
         try {
           const response = await updateChannelBalance(child.id)

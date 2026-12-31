@@ -637,55 +637,35 @@ function normalizeUpstreamBaseUrl(raw: string | null | undefined): string {
   return (raw ?? '').trim().replace(/\/+$/, '').toLowerCase()
 }
 
-/**
- * Computes the effective balance for a TagRow representing multiple sub-channels.
- *
- * When all sub-channels point to the same custom upstream host and share one
- * upstream wallet (e.g. Sub2API multi-group keys on one account, or multiple
- * unlimited-quota tokens on the same New API account reporting nearly identical
- * balances), summing each child's balance multiplies the real balance by N.
- * In that case, pick the most recently updated child's balance instead.
- * Independent accounts or distinct per-key budgets continue to sum.
- */
-export function computeTagAggregateBalance(children: Channel[]): number {
-  if (children.length === 0) return 0
-  if (children.length === 1) {
-    return Number.isFinite(children[0].balance) && children[0].balance > 0
-      ? children[0].balance
-      : 0
+function clampPositiveBalance(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function computeUpstreamBucketBalance(bucket: Channel[]): number {
+  if (bucket.length === 0) return 0
+  if (bucket.length === 1) {
+    return clampPositiveBalance(bucket[0].balance)
   }
 
-  const firstType = children[0].type
-  const firstBaseUrl = normalizeUpstreamBaseUrl(children[0].base_url)
-  const sameUpstream =
-    firstBaseUrl !== '' &&
-    children.every(
-      (child) =>
-        child.type === firstType &&
-        normalizeUpstreamBaseUrl(child.base_url) === firstBaseUrl
-    )
-
   let isSharedWallet = false
-  if (sameUpstream) {
-    if (firstType === SUB2API_CHANNEL_TYPE) {
-      isSharedWallet = true
-    } else {
-      const positives = children
-        .map((child) => child.balance)
-        .filter((val) => Number.isFinite(val) && val > 0)
-      if (positives.length >= 2) {
-        const minBal = Math.min(...positives)
-        const maxBal = Math.max(...positives)
-        const tolerance = Math.max(0.5, maxBal * 0.01)
-        if (maxBal - minBal <= tolerance) {
-          isSharedWallet = true
-        }
+  if (bucket[0].type === SUB2API_CHANNEL_TYPE) {
+    isSharedWallet = true
+  } else {
+    const positives = bucket
+      .map((child) => child.balance)
+      .filter((val) => Number.isFinite(val) && val > 0)
+    if (positives.length >= 2) {
+      const minBal = Math.min(...positives)
+      const maxBal = Math.max(...positives)
+      const tolerance = Math.max(0.5, maxBal * 0.01)
+      if (maxBal - minBal <= tolerance) {
+        isSharedWallet = true
       }
     }
   }
 
   if (isSharedWallet) {
-    const queried = children.filter(
+    const queried = bucket.filter(
       (child) =>
         (child.balance_updated_time || 0) > 0 ||
         (Number.isFinite(child.balance) && child.balance > 0)
@@ -705,16 +685,52 @@ export function computeTagAggregateBalance(children: Channel[]): number {
         latest = candidate
       }
     }
-    return Number.isFinite(latest.balance) && latest.balance > 0
-      ? latest.balance
-      : 0
+    return clampPositiveBalance(latest.balance)
   }
 
   let total = 0
+  for (const child of bucket) {
+    total += clampPositiveBalance(child.balance)
+  }
+  return total
+}
+
+/**
+ * Computes the effective balance for a TagRow representing multiple sub-channels.
+ *
+ * Sub-channels are grouped by `(type, normalizedBaseUrl)` first so shared
+ * upstream wallets (e.g. Sub2API multi-group keys on the same host, or
+ * unlimited-quota New API tokens reporting nearly identical balances) are
+ * deduplicated per upstream host even when a tag also contains sub-channels
+ * pointing to a different upstream host or channel type. Independent hosts and
+ * distinct per-key budgets continue to sum.
+ */
+export function computeTagAggregateBalance(children: Channel[]): number {
+  if (children.length === 0) return 0
+  if (children.length === 1) {
+    return clampPositiveBalance(children[0].balance)
+  }
+
+  const buckets = new Map<string, Channel[]>()
+  let total = 0
+
   for (const child of children) {
-    if (Number.isFinite(child.balance) && child.balance > 0) {
-      total += child.balance
+    const baseUrl = normalizeUpstreamBaseUrl(child.base_url)
+    if (baseUrl === '') {
+      total += clampPositiveBalance(child.balance)
+      continue
     }
+    const key = `${child.type}|${baseUrl}`
+    const existing = buckets.get(key)
+    if (existing) {
+      existing.push(child)
+    } else {
+      buckets.set(key, [child])
+    }
+  }
+
+  for (const bucket of buckets.values()) {
+    total += computeUpstreamBucketBalance(bucket)
   }
   return total
 }
