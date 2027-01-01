@@ -28,7 +28,7 @@ import (
 
 const (
 	defaultUpstreamRawDataMaxFiles      = 100
-	defaultUpstreamRawDataMaxPerModel   = 20
+	defaultUpstreamRawDataMaxPerModel   = 0
 	defaultUpstreamRawDataMaxPerSession = 1
 	defaultUpstreamRawDataMaxBodyMB     = 64
 	upstreamRawDataQueueSize            = 64
