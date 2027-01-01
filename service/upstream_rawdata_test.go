@@ -76,10 +76,11 @@ func TestUpstreamRawDataHTTPCapturePreservesRawFieldsAndRedactsAPIKeys(t *testin
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:     true,
-		Dir:         dir,
-		MaxFiles:    10,
-		MaxPerModel: 5,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         10,
+		MaxPerModel:      5,
+		IncludeNonStream: true,
 	})
 	t.Cleanup(restore)
 
@@ -253,10 +254,11 @@ func TestUpstreamRawDataWSCapture(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:     true,
-		Dir:         dir,
-		MaxFiles:    10,
-		MaxPerModel: 5,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         10,
+		MaxPerModel:      5,
+		IncludeNonStream: true,
 	})
 	t.Cleanup(restore)
 
@@ -300,11 +302,12 @@ func TestUpstreamRawDataCapsConcurrencyErrorsAndRestartSeeding(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:       true,
-		Dir:           dir,
-		MaxFiles:      5,
-		MaxPerModel:   2,
-		IncludeErrors: false,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         5,
+		MaxPerModel:      2,
+		IncludeErrors:    false,
+		IncludeNonStream: true,
 	})
 
 	// Channel test calls must never be captured.
@@ -376,10 +379,11 @@ func TestUpstreamRawDataCapsConcurrencyErrorsAndRestartSeeding(t *testing.T) {
 	// Restarting with the same dir and MaxFiles=6 must seed the 5 existing files
 	// and allow only 1 more file.
 	flush2, restore2 := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:     true,
-		Dir:         dir,
-		MaxFiles:    6,
-		MaxPerModel: 5,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         6,
+		MaxPerModel:      5,
+		IncludeNonStream: true,
 	})
 	t.Cleanup(restore2)
 
@@ -447,6 +451,16 @@ func TestUpstreamRawDataStreamSequenceIntegrityAndPrematureClose(t *testing.T) {
 		require.NoError(t, resp.Body.Close())
 	}
 
+	// 0. Non-stream HTTP request must be skipped by default (IncludeNonStream=false).
+	cNonStream, _ := gin.CreateTestContext(httptest.NewRecorder())
+	reqNonStream, err := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", strings.NewReader(`{"model":"gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hello"}]}`))
+	require.NoError(t, err)
+	assert.Nil(t, BeginUpstreamRawDataHTTP(cNonStream, reqNonStream, &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6.3-astra",
+		IsStream:        false,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+	}))
+
 	// 1. Sequence skip (1 -> 3, missing 2) must be rejected and release its slot.
 	skippedSSE := "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n" +
 		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"sequence_number\":1}\n\n" +
@@ -495,11 +509,12 @@ func TestUpstreamRawDataSessionCapAndRestartSeeding(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:       true,
-		Dir:           dir,
-		MaxFiles:      10,
-		MaxPerModel:   5,
-		MaxPerSession: 1,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         10,
+		MaxPerModel:      5,
+		MaxPerSession:    1,
+		IncludeNonStream: true,
 	})
 
 	sendReq := func(reqID, model string, headers map[string]string, body string, useTee bool) bool {
@@ -562,11 +577,12 @@ func TestUpstreamRawDataSessionCapAndRestartSeeding(t *testing.T) {
 
 	// Restarting must seed session counts from existing JSON files on disk.
 	flush2, restore2 := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:       true,
-		Dir:           dir,
-		MaxFiles:      10,
-		MaxPerModel:   5,
-		MaxPerSession: 1,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         10,
+		MaxPerModel:      5,
+		MaxPerSession:    1,
+		IncludeNonStream: true,
 	})
 	t.Cleanup(restore2)
 
@@ -585,11 +601,12 @@ func TestUpstreamRawDataFiltersProbesAndContextChannelTests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
-		Enabled:       true,
-		Dir:           dir,
-		MaxFiles:      10,
-		MaxPerModel:   5,
-		IncludeProbes: false,
+		Enabled:          true,
+		Dir:              dir,
+		MaxFiles:         10,
+		MaxPerModel:      5,
+		IncludeProbes:    false,
+		IncludeNonStream: true,
 	})
 	t.Cleanup(restore)
 
