@@ -406,6 +406,8 @@ func SetApiRouter(router *gin.Engine) {
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)
 		dataRoute.GET("/admin/operations", middleware.AdminAuth(), controller.GetAdminOperationsDashboard)
+		dataRoute.GET("/admin/operations/channel-profit", middleware.AdminAuth(), controller.GetAdminOperationsChannelProfit)
+		dataRoute.PUT("/admin/operations/channel-profit/config", middleware.AdminAuth(), controller.UpdateAdminOperationsChannelProfitConfig)
 
 		logRoute.GET("/token", middleware.CORS(), middleware.TokenAuthReadOnly(), middleware.TokenReadRateLimit(), controller.GetLogByKey)
 		groupRoute := apiRouter.Group("/group")

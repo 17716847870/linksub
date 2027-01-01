@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -33,7 +34,12 @@ func setupSub2APIBalanceTest(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.Channel{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Option{}))
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	common.OptionMapRWMutex.Unlock()
 	model.DB = database
 	t.Cleanup(func() {
 		model.DB = originalDB
@@ -409,4 +415,111 @@ func TestUpdateChannelSub2APIRetriesDegradedResponseMissingUsage(t *testing.T) {
 		assert.False(t, *resp.UpstreamUsageSynced)
 		assert.Equal(t, int64(1700000000), resp.UpstreamUsedUpdatedTime)
 	})
+}
+
+func TestGetAdminOperationsChannelProfitUsesSharedCacheAndOmitsSecrets(t *testing.T) {
+	setupSub2APIBalanceTest(t)
+
+	originalLoader := queryChannelsUsedQuota
+	originalWait := channelTodayQuotaWait
+	t.Cleanup(func() {
+		queryChannelsUsedQuota = originalLoader
+		channelTodayQuotaWait = originalWait
+		channelTodayQuotaCacheMu.Lock()
+		channelTodayQuotaCache = make(map[channelTodayQuotaCacheKey]channelTodayQuotaCacheEntry)
+		channelTodayQuotaFlight = make(map[channelTodayQuotaCacheKey]chan struct{})
+		channelTodayQuotaCacheMu.Unlock()
+	})
+
+	tag := "shunapi"
+	baseURL := "https://api.shunapi.xyz"
+	upstreamUsed := 42.5
+	upstreamToday := 5.25
+	ch := &model.Channel{
+		Type:                    constant.ChannelTypeSub2API,
+		Status:                  common.ChannelStatusEnabled,
+		Name:                    "gpt-007",
+		Key:                     "sk-must-never-leak-secret",
+		Group:                   "default",
+		Tag:                     &tag,
+		BaseURL:                 &baseURL,
+		Balance:                 12.34,
+		BalanceUpdatedTime:      1798800000,
+		UsedQuota:               50000000,
+		UpstreamUsed:            &upstreamUsed,
+		UpstreamTodayUsed:       &upstreamToday,
+		UpstreamUsedUpdatedTime: 1798800000,
+	}
+	require.NoError(t, model.DB.Create(ch).Error)
+
+	var loaderCalls atomic.Int32
+	queryChannelsUsedQuota = func(startTime int64, endTime int64) (map[int]int64, error) {
+		loaderCalls.Add(1)
+		return map[int]int64{ch.Id: 7500000}, nil
+	}
+
+	gin.SetMode(gin.TestMode)
+	for range 2 {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/admin/operations/channel-profit?tz_offset=480", nil)
+		GetAdminOperationsChannelProfit(ctx)
+
+		require.Equal(t, http.StatusOK, recorder.Code)
+		body := recorder.Body.String()
+		assert.NotContains(t, body, "sk-must-never-leak-secret")
+
+		var resp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				GeneratedAt int64                              `json:"generated_at"`
+				Channels    []AdminOperationsChannelProfitItem `json:"channels"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+		assert.True(t, resp.Success)
+		assert.Greater(t, resp.Data.GeneratedAt, int64(0))
+		require.Len(t, resp.Data.Channels, 1)
+		item := resp.Data.Channels[0]
+		assert.Equal(t, ch.Id, item.Id)
+		assert.Equal(t, int64(50000000), item.UsedQuota)
+		assert.Equal(t, int64(7500000), item.TodayUsedQuota)
+		require.NotNil(t, item.UpstreamUsed)
+		require.NotNil(t, item.UpstreamTodayUsed)
+		assert.InDelta(t, 42.5, *item.UpstreamUsed, 1e-9)
+		assert.InDelta(t, 5.25, *item.UpstreamTodayUsed, 1e-9)
+	}
+	assert.Equal(t, int32(1), loaderCalls.Load(), "second request must reuse SWR cache without re-querying logs")
+
+	// Persisting channel profit selection filters invalid/duplicate IDs and returns them on subsequent reads.
+	saveRec := httptest.NewRecorder()
+	saveCtx, _ := gin.CreateTestContext(saveRec)
+	saveCtx.Request = httptest.NewRequest(http.MethodPut, "/api/data/admin/operations/channel-profit/config", strings.NewReader(`{"channel_ids":[189,0,-2,159,189]}`))
+	UpdateAdminOperationsChannelProfitConfig(saveCtx)
+	require.Equal(t, http.StatusOK, saveRec.Code)
+
+	var saveResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			SelectedChannelIDs []int `json:"selected_channel_ids"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(saveRec.Body.Bytes(), &saveResp))
+	assert.True(t, saveResp.Success)
+	assert.Equal(t, []int{159, 189}, saveResp.Data.SelectedChannelIDs)
+
+	readRec := httptest.NewRecorder()
+	readCtx, _ := gin.CreateTestContext(readRec)
+	readCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/admin/operations/channel-profit?tz_offset=480", nil)
+	GetAdminOperationsChannelProfit(readCtx)
+	require.Equal(t, http.StatusOK, readRec.Code)
+
+	var readResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			SelectedChannelIDs []int `json:"selected_channel_ids"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(readRec.Body.Bytes(), &readResp))
+	assert.Equal(t, []int{159, 189}, readResp.Data.SelectedChannelIDs)
 }

@@ -17,8 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import { Loader2, RefreshCw, DollarSign } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { DollarSign, Loader2, RefreshCw } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -30,29 +30,19 @@ import { Dialog } from '@/components/dialog'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { IconBadge } from '@/components/ui/icon-badge'
-import { Separator } from '@/components/ui/separator'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatCurrencyFromUSD, getCurrencyLabel } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
-import { cn } from '@/lib/utils'
-import {
-  DEFAULT_CURRENCY_CONFIG,
-  useSystemConfigStore,
-} from '@/stores/system-config-store'
 
 import { getCodexUsage, updateChannelBalance } from '../../api'
 import { CHANNEL_STATUS } from '../../constants'
 import {
   channelsQueryKeys,
-  computeChannelProfit,
   computeTagAggregateBalance,
-  formatSignedCurrencyFromUSD,
-  getProfitToneClass,
   isMultiKeyChannel,
   isTagAggregateRow,
-  type ChannelProfitPeriod,
   type TagRow,
 } from '../../lib'
 import type { Channel } from '../../types'
@@ -75,101 +65,10 @@ type BalanceQueryDialogProps = {
   sameHostRefreshDelayMs?: number
 }
 
-type ProfitPeriodCardProps = {
-  title: string
-  period: ChannelProfitPeriod
-  formatAmount: (amountUSD: number) => string
-  formatProfit: (profitUSD: number) => string
-  emptyUpstreamLabel: string
-  partialSyncLabel?: string
-}
-
-function ProfitPeriodCard(props: ProfitPeriodCardProps) {
-  const { t } = useTranslation()
-  const isPartialSync =
-    props.period.syncedCount > 0 &&
-    props.period.syncedCount < props.period.totalCount
-  const displayedSiteUSD = isPartialSync
-    ? props.period.matchedSiteUSD
-    : props.period.siteUSD
-  const siteSoldLabel = isPartialSync ? t('Site Sold (Synced)') : t('Site Sold')
-  const upstreamDisplay =
-    props.period.upstreamUSD !== null
-      ? props.formatAmount(props.period.upstreamUSD)
-      : props.emptyUpstreamLabel
-  const profitDisplay =
-    props.period.profitUSD !== null
-      ? props.formatProfit(props.period.profitUSD)
-      : '-'
-
-  return (
-    <div className='bg-muted/40 flex flex-col gap-2.5 rounded-lg border p-3.5'>
-      <div className='flex items-center justify-between gap-2'>
-        <span className='text-sm font-semibold'>{props.title}</span>
-        {props.partialSyncLabel && (
-          <span className='text-muted-foreground text-[11px]'>
-            {props.partialSyncLabel}
-          </span>
-        )}
-      </div>
-
-      <dl className='space-y-1.5 text-sm tabular-nums'>
-        <div className='flex items-center justify-between gap-2'>
-          <dt className='text-muted-foreground text-xs'>{siteSoldLabel}</dt>
-          <dd className='font-medium'>
-            {props.formatAmount(displayedSiteUSD)}
-          </dd>
-        </div>
-        <div className='flex items-center justify-between gap-2'>
-          <dt className='text-muted-foreground text-xs'>
-            {t('Upstream Spent')}
-          </dt>
-          <dd
-            className={cn(
-              props.period.upstreamUSD !== null
-                ? 'font-medium'
-                : 'text-muted-foreground text-xs'
-            )}
-          >
-            {upstreamDisplay}
-          </dd>
-        </div>
-      </dl>
-
-      <Separator />
-
-      <div className='flex items-baseline justify-between gap-2 tabular-nums'>
-        <span className='text-muted-foreground text-xs font-medium'>
-          {t('Profit')}
-        </span>
-        <span
-          className={cn(
-            'text-lg font-bold',
-            getProfitToneClass(props.period.profitUSD)
-          )}
-        >
-          {profitDisplay}
-        </span>
-      </div>
-
-      {isPartialSync && (
-        <div className='text-muted-foreground flex items-center justify-between gap-2 text-[11px] tabular-nums'>
-          <span>{t('All Sub-channels Sold')}</span>
-          <span>{props.formatAmount(props.period.siteUSD)}</span>
-        </div>
-      )}
-    </div>
-  )
-}
-
 export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
   const { t, i18n } = useTranslation()
   const { currentRow, setCurrentRow } = useChannels()
   const queryClient = useQueryClient()
-  const quotaPerUnit = useSystemConfigStore(
-    (s) =>
-      s.config?.currency?.quotaPerUnit ?? DEFAULT_CURRENCY_CONFIG.quotaPerUnit
-  )
   const [isQuerying, setIsQuerying] = useState(false)
   const [refreshProgress, setRefreshProgress] = useState<{
     current: number
@@ -199,23 +98,6 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
       : formatted
   }
 
-  const formatProfit = (profitUSD: number) => {
-    const formatted = formatSignedCurrencyFromUSD(profitUSD, {
-      digitsLarge: 2,
-      digitsSmall: 4,
-      abbreviate: false,
-      locale,
-    })
-    return tokenSuffix && formatted !== '-'
-      ? `${formatted}${tokenSuffix}`
-      : formatted
-  }
-
-  const profitSummary = useMemo(() => {
-    if (!currentRow) return null
-    return computeChannelProfit(currentRow, quotaPerUnit)
-  }, [currentRow, quotaPerUnit])
-
   const handleQueryCodexUsage = async () => {
     const row = currentRow
     if (!row) return
@@ -240,7 +122,7 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.open, isCodex])
 
-  if (!currentRow || !profitSummary) return null
+  if (!currentRow) return null
 
   const applyBalanceUpdate = (
     target: Channel,
@@ -436,46 +318,7 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
     )
   }
 
-  const todayEmptyLabel = profitSummary.today.isStale
-    ? t('Needs refresh today')
-    : t('Not queried / Unsupported')
-  const historyEmptyLabel = t('Not queried / Unsupported')
-
-  let todaySyncLabel: string | undefined
-  if (
-    isTagRow &&
-    profitSummary.today.syncedCount > 0 &&
-    profitSummary.today.syncedCount < profitSummary.today.totalCount
-  ) {
-    todaySyncLabel = t('{{synced}}/{{total}} synced', {
-      synced: profitSummary.today.syncedCount,
-      total: profitSummary.today.totalCount,
-    })
-  }
-
-  let historySyncLabel: string | undefined
-  if (
-    isTagRow &&
-    profitSummary.history.syncedCount > 0 &&
-    profitSummary.history.syncedCount < profitSummary.history.totalCount
-  ) {
-    historySyncLabel = t('{{synced}}/{{total}} synced', {
-      synced: profitSummary.history.syncedCount,
-      total: profitSummary.history.totalCount,
-    })
-  } else if (
-    profitSummary.history.upstreamUSD !== null &&
-    profitSummary.history.isStale
-  ) {
-    historySyncLabel = t('Contains stale upstream data')
-  }
-
-  const lastUpdatedTimestamp = Math.max(
-    profitSummary.updatedTime,
-    currentRow.balance_updated_time || 0
-  )
-
-  let refreshButtonLabel = t('Refresh Balance & Spend')
+  let refreshButtonLabel = t('Query Balance')
   if (isQuerying && refreshProgress) {
     refreshButtonLabel = t('Querying {{current}}/{{total}}...', {
       current: refreshProgress.current,
@@ -491,7 +334,7 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
     <Dialog
       open={props.open}
       onOpenChange={handleClose}
-      title={t('Balance & Profit')}
+      title={t('Query Balance')}
       description={
         <span className='inline-flex items-center gap-1.5'>
           <strong>{currentRow.name}</strong>
@@ -502,7 +345,7 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
           )}
         </span>
       }
-      maxWidth='lg'
+      maxWidth='md'
       contentHeight='auto'
       bodyClassName='space-y-4'
       footer={
@@ -534,28 +377,7 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
           </>
         ) : (
           <>
-            {/* Today & History Profit Cards */}
-            <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
-              <ProfitPeriodCard
-                title={t('Today')}
-                period={profitSummary.today}
-                formatAmount={formatAmount}
-                formatProfit={formatProfit}
-                emptyUpstreamLabel={todayEmptyLabel}
-                partialSyncLabel={todaySyncLabel}
-              />
-              <ProfitPeriodCard
-                title={t('History')}
-                period={profitSummary.history}
-                formatAmount={formatAmount}
-                formatProfit={formatProfit}
-                emptyUpstreamLabel={historyEmptyLabel}
-                partialSyncLabel={historySyncLabel}
-              />
-            </div>
-
-            {/* Current Balance Strip */}
-            <div className='bg-muted/30 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5'>
+            <div className='bg-muted/30 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-3'>
               <div className='flex items-center gap-2'>
                 <IconBadge tone='success' size='xs'>
                   <DollarSign />
@@ -568,11 +390,11 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
                 </span>
               </div>
               <div className='text-muted-foreground text-xs'>
-                {t('Last updated:')} {formatDate(lastUpdatedTimestamp)}
+                {t('Last updated:')}{' '}
+                {formatDate(currentRow.balance_updated_time)}
               </div>
             </div>
 
-            {/* Sub-channel Breakdown for Multi-Group Tag Rows */}
             {isTagAggregateRow(currentRow) &&
               currentRow.children.length > 0 && (
                 <div className='space-y-1.5'>
@@ -580,61 +402,30 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
                     {t('Sub-channel Breakdown')}
                   </div>
                   <div className='max-h-48 divide-y overflow-y-auto rounded-lg border text-xs'>
-                    {currentRow.children.map((child) => {
-                      const childProfit = computeChannelProfit(
-                        child,
-                        quotaPerUnit
-                      )
-                      return (
-                        <div
-                          key={child.id}
-                          className='flex items-center justify-between gap-3 px-3 py-2 tabular-nums'
-                        >
-                          <span className='min-w-0 flex-1 truncate font-medium'>
-                            {child.name}
+                    {currentRow.children.map((child) => (
+                      <div
+                        key={child.id}
+                        className='flex items-center justify-between gap-3 px-3 py-2 tabular-nums'
+                      >
+                        <span className='min-w-0 flex-1 truncate font-medium'>
+                          {child.name}
+                        </span>
+                        <div className='flex shrink-0 items-center gap-3'>
+                          <span className='font-mono font-medium'>
+                            {formatAmount(child.balance)}
                           </span>
-                          <div className='flex shrink-0 items-center gap-3'>
-                            <span className='text-muted-foreground'>
-                              {t('Today')}{' '}
-                              <span
-                                className={cn(
-                                  'font-medium',
-                                  getProfitToneClass(
-                                    childProfit.today.profitUSD
-                                  )
-                                )}
-                              >
-                                {childProfit.today.profitUSD !== null
-                                  ? formatProfit(childProfit.today.profitUSD)
-                                  : '-'}
-                              </span>
-                            </span>
-                            <span className='text-muted-foreground'>
-                              {t('History')}{' '}
-                              <span
-                                className={cn(
-                                  'font-medium',
-                                  getProfitToneClass(
-                                    childProfit.history.profitUSD
-                                  )
-                                )}
-                              >
-                                {childProfit.history.profitUSD !== null
-                                  ? formatProfit(childProfit.history.profitUSD)
-                                  : '-'}
-                              </span>
-                            </span>
-                          </div>
+                          <span className='text-muted-foreground text-[11px]'>
+                            {formatDate(child.balance_updated_time)}
+                          </span>
                         </div>
-                      )
-                    })}
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
           </>
         )}
 
-        {/* Refresh Button */}
         <Button
           className='w-full'
           onClick={handleRefresh}

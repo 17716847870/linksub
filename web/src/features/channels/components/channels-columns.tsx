@@ -60,10 +60,6 @@ import {
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn, truncateText } from '@/lib/utils'
-import {
-  DEFAULT_CURRENCY_CONFIG,
-  useSystemConfigStore,
-} from '@/stores/system-config-store'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -89,9 +85,6 @@ import {
   handleUpdateTagField,
   createChannelFieldUpdateScheduler,
   isTagAggregateRow,
-  computeChannelProfit,
-  formatSignedCurrencyFromUSD,
-  getProfitToneClass,
   type TagRow,
 } from '../lib'
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
@@ -673,201 +666,6 @@ export function BalanceCell({ channel }: { channel: Channel }) {
           }}
         />
       )}
-    </TooltipProvider>
-  )
-}
-
-/**
- * Dedicated profit column cell showing Today and History profit
- * (Site Sold - Upstream Spent). Clicking opens the Balance & Profit dialog.
- */
-export function ProfitCell({ channel }: { channel: Channel }) {
-  const { t, i18n } = useTranslation()
-  const layout = useContext(ChannelRowActionsLayoutContext)
-  const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
-  const quotaPerUnit = useSystemConfigStore(
-    (s) =>
-      s.config?.currency?.quotaPerUnit ?? DEFAULT_CURRENCY_CONFIG.quotaPerUnit
-  )
-  const profit = useMemo(
-    () => computeChannelProfit(channel, quotaPerUnit),
-    [channel, quotaPerUnit]
-  )
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const currencyLabel = getCurrencyLabel()
-  const tokenSuffix = currencyLabel === 'Tokens' ? ' Tokens' : ''
-  const withSuffix = (value: string) =>
-    tokenSuffix && value !== '-' ? `${value}${tokenSuffix}` : value
-
-  const formatCompactSigned = (amountUSD: number) => {
-    const full = withSuffix(
-      formatSignedCurrencyFromUSD(amountUSD, {
-        digitsLarge: 2,
-        digitsSmall: 4,
-        abbreviate: true,
-        locale,
-        showSymbol: layout !== 'card',
-      })
-    )
-    if (full.length > MAX_INLINE_BALANCE_CHARS + 1) {
-      return withSuffix(
-        formatSignedCurrencyFromUSD(amountUSD, {
-          compact: true,
-          locale,
-          showSymbol: layout !== 'card',
-        })
-      )
-    }
-    return full
-  }
-
-  const formatPrecise = (amountUSD: number) =>
-    withSuffix(
-      formatCurrencyFromUSD(amountUSD, {
-        digitsLarge: 2,
-        digitsSmall: 4,
-        abbreviate: false,
-        locale,
-      })
-    )
-
-  const formatPreciseSigned = (amountUSD: number) =>
-    withSuffix(
-      formatSignedCurrencyFromUSD(amountUSD, {
-        digitsLarge: 2,
-        digitsSmall: 4,
-        abbreviate: false,
-        locale,
-      })
-    )
-
-  const openProfitDialog = () => {
-    setCurrentRow(channel)
-    setOpen('balance-query')
-  }
-
-  const hasAnyProfit =
-    profit.today.profitUSD !== null || profit.history.profitUSD !== null
-
-  const todayProfitText =
-    profit.today.profitUSD !== null
-      ? formatCompactSigned(profit.today.profitUSD)
-      : '-'
-  const historyProfitText =
-    profit.history.profitUSD !== null
-      ? formatCompactSigned(profit.history.profitUSD)
-      : '-'
-
-  const todayIsPartial =
-    profit.today.syncedCount > 0 &&
-    profit.today.syncedCount < profit.today.totalCount
-  const todayTooltipSiteUSD = todayIsPartial
-    ? profit.today.matchedSiteUSD
-    : profit.today.siteUSD
-  const todaySiteLabel = todayIsPartial
-    ? t('Site Sold (Synced)')
-    : t('Site Sold')
-  const todayTooltipLine =
-    profit.today.upstreamUSD !== null && profit.today.profitUSD !== null
-      ? `${t('Today')}: ${todaySiteLabel} ${formatPrecise(todayTooltipSiteUSD)} / ${t('Upstream Spent')} ${formatPrecise(profit.today.upstreamUSD)} / ${t('Profit')} ${formatPreciseSigned(profit.today.profitUSD)}`
-      : `${t('Today')}: ${t('Site Sold')} ${formatPrecise(profit.today.siteUSD)}`
-
-  const historyIsPartial =
-    profit.history.syncedCount > 0 &&
-    profit.history.syncedCount < profit.history.totalCount
-  const historyTooltipSiteUSD = historyIsPartial
-    ? profit.history.matchedSiteUSD
-    : profit.history.siteUSD
-  const historySiteLabel = historyIsPartial
-    ? t('Site Sold (Synced)')
-    : t('Site Sold')
-  const historyTooltipLine =
-    profit.history.upstreamUSD !== null && profit.history.profitUSD !== null
-      ? `${t('History')}: ${historySiteLabel} ${formatPrecise(historyTooltipSiteUSD)} / ${t('Upstream Spent')} ${formatPrecise(profit.history.upstreamUSD)} / ${t('Profit')} ${formatPreciseSigned(profit.history.profitUSD)}`
-      : `${t('History')}: ${t('Site Sold')} ${formatPrecise(profit.history.siteUSD)}`
-
-  const tooltipContent = (
-    <TooltipContent>
-      {sensitiveVisible ? (
-        <div className='space-y-1 text-xs tabular-nums'>
-          <p>{todayTooltipLine}</p>
-          <p>{historyTooltipLine}</p>
-          <p className='text-muted-foreground'>
-            {t('Click to view balance & profit details')}
-          </p>
-        </div>
-      ) : (
-        <p>{`${t('Profit')}: ${SENSITIVE_MASK}`}</p>
-      )}
-    </TooltipContent>
-  )
-
-  if (!hasAnyProfit) {
-    return (
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type='button'
-                onClick={openProfitDialog}
-                aria-label={t('Balance & Profit')}
-                className='text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center text-xs transition-colors'
-              >
-                -
-              </button>
-            }
-          />
-          {tooltipContent}
-        </Tooltip>
-      </TooltipProvider>
-    )
-  }
-
-  return (
-    <TooltipProvider>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <button
-              type='button'
-              onClick={openProfitDialog}
-              className={cn(
-                'flex w-fit cursor-pointer flex-col gap-0.5 rounded text-left text-xs leading-tight whitespace-nowrap tabular-nums transition-opacity hover:opacity-80',
-                layout === 'card' ? 'px-0' : '-ml-1 px-1'
-              )}
-            >
-              <span className='inline-flex items-center gap-1.5'>
-                <span className='text-muted-foreground text-[11px]'>
-                  {t('Today')}
-                </span>
-                <span
-                  className={cn(
-                    'font-medium',
-                    getProfitToneClass(profit.today.profitUSD)
-                  )}
-                >
-                  {sensitiveVisible ? todayProfitText : SENSITIVE_MASK}
-                </span>
-              </span>
-              <span className='inline-flex items-center gap-1.5'>
-                <span className='text-muted-foreground text-[11px]'>
-                  {t('History')}
-                </span>
-                <span
-                  className={cn(
-                    'font-medium',
-                    getProfitToneClass(profit.history.profitUSD)
-                  )}
-                >
-                  {sensitiveVisible ? historyProfitText : SENSITIVE_MASK}
-                </span>
-              </span>
-            </button>
-          }
-        />
-        {tooltipContent}
-      </Tooltip>
     </TooltipProvider>
   )
 }
@@ -1534,16 +1332,6 @@ export function useChannelsColumns(
         header: t('Used / Remaining'),
         cell: ({ row }) => <BalanceCell channel={row.original} />,
         size: 180,
-      },
-
-      // Profit column (Today / History)
-      {
-        id: 'profit',
-        header: t('Profit'),
-        meta: { mobileHidden: true },
-        cell: ({ row }) => <ProfitCell channel={row.original} />,
-        size: 150,
-        enableSorting: false,
       },
 
       // Response Time column

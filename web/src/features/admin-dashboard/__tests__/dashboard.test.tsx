@@ -26,7 +26,10 @@ import { api } from '@/lib/api'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { AdminOperationsDashboard } from '../index'
-import type { AdminOperationsDashboardData } from '../types'
+import type {
+  AdminOperationsChannelProfitData,
+  AdminOperationsDashboardData,
+} from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({
   VChart: () => <div data-testid='mock-vchart' />,
@@ -233,6 +236,66 @@ function buildFixture(days = 14): AdminOperationsDashboardData {
   }
 }
 
+function buildChannelProfitFixture(
+  nowSec = Math.floor(Date.now() / 1000)
+): AdminOperationsChannelProfitData {
+  return {
+    generated_at: nowSec,
+    channels: [
+      {
+        id: 188,
+        name: 'gpt-007',
+        type: 59,
+        status: 1,
+        group: 'GPT6.3-福利',
+        tag: 'shunapi',
+        base_url: 'https://api.shunapi.xyz',
+        balance: 6.19,
+        balance_updated_time: nowSec,
+        used_quota: 100_000_000, // $200
+        today_used_quota: 15_000_000, // $30
+        upstream_used: 140,
+        upstream_today_used: 15,
+        upstream_used_updated_time: nowSec,
+        is_multi_key: false,
+      },
+      {
+        id: 209,
+        name: 'gpt-0.1',
+        type: 59,
+        status: 1,
+        group: 'GPT-PRO',
+        tag: 'shunapi',
+        base_url: 'https://api.shunapi.xyz',
+        balance: 6.19,
+        balance_updated_time: nowSec,
+        used_quota: 25_000_000, // $50
+        today_used_quota: 5_000_000, // $10
+        upstream_used: 30,
+        upstream_today_used: 6,
+        upstream_used_updated_time: nowSec,
+        is_multi_key: false,
+      },
+      {
+        id: 300,
+        name: 'standalone-openai',
+        type: 1,
+        status: 1,
+        group: 'default',
+        base_url: 'https://api.openai.com',
+        balance: 50,
+        balance_updated_time: nowSec,
+        used_quota: 10_000_000, // $20
+        today_used_quota: 2_500_000, // $5
+        upstream_used: null,
+        upstream_today_used: null,
+        upstream_used_updated_time: 0,
+        is_multi_key: false,
+      },
+    ],
+  }
+}
+
 let queryClient: QueryClient
 
 beforeEach(() => {
@@ -259,11 +322,20 @@ function renderDashboard() {
 }
 
 describe('AdminOperationsDashboard', () => {
-  it('loads and renders business KPIs, platform snapshot, and breakdown tables', async () => {
-    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: buildFixture(14) },
+  it('loads and renders business KPIs, platform snapshot, channel profit summary, and breakdown tables', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url, cfg) => {
+      if (url === '/api/data/admin/operations/channel-profit') {
+        return {
+          data: { success: true, data: buildChannelProfitFixture() },
+        } as never
+      }
+      const days = Number(cfg?.params?.days ?? 14)
+      return {
+        data: { success: true, data: buildFixture(days) },
+      } as never
     })
 
+    const user = userEvent.setup()
     renderDashboard()
 
     await waitFor(() => {
@@ -280,24 +352,46 @@ describe('AdminOperationsDashboard', () => {
     expect(screen.getByText('card-buyer (#8)')).toBeTruthy()
     expect(screen.getByText('vip-client (#9)')).toBeTruthy()
     expect(screen.getByText('claude-sonnet-4-5')).toBeTruthy()
+
+    // Channel profit summary loads independently and expands multi-group sub-channels.
+    expect(await screen.findByText('shunapi')).toBeTruthy()
+    expect(screen.getByText('standalone-openai')).toBeTruthy()
+    expect(screen.getAllByText('+$19').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('+$80').length).toBeGreaterThanOrEqual(1)
+
+    await user.click(
+      screen.getByRole('button', { name: /Expand sub-channels for shunapi/i })
+    )
+    expect(await screen.findByText('gpt-007')).toBeTruthy()
+    expect(screen.getByText('gpt-0.1')).toBeTruthy()
+
     expect(getSpy).toHaveBeenCalledWith(
       '/api/data/admin/operations',
       expect.objectContaining({
         params: expect.objectContaining({ days: 14 }),
       })
     )
+    expect(getSpy).toHaveBeenCalledWith(
+      '/api/data/admin/operations/channel-profit',
+      expect.objectContaining({
+        params: expect.objectContaining({ tz_offset: expect.any(Number) }),
+      })
+    )
   })
 
-  it('requests updated range when switching between 7d, 14d, and 30d tabs', async () => {
+  it('requests updated range when switching between 7d, 14d, and 30d tabs without refetching channel profit', async () => {
     const user = userEvent.setup()
-    const getSpy = vi
-      .spyOn(api, 'get')
-      .mockImplementation(async (_url, cfg) => {
-        const days = Number(cfg?.params?.days ?? 14)
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url, cfg) => {
+      if (url === '/api/data/admin/operations/channel-profit') {
         return {
-          data: { success: true, data: buildFixture(days) },
-        }
-      })
+          data: { success: true, data: buildChannelProfitFixture() },
+        } as never
+      }
+      const days = Number(cfg?.params?.days ?? 14)
+      return {
+        data: { success: true, data: buildFixture(days) },
+      } as never
+    })
 
     renderDashboard()
     await waitFor(() => {
@@ -314,16 +408,50 @@ describe('AdminOperationsDashboard', () => {
         })
       )
     })
+
+    const channelProfitCalls = getSpy.mock.calls.filter(
+      ([url]) => url === '/api/data/admin/operations/channel-profit'
+    )
+    expect(channelProfitCalls).toHaveLength(1)
+  })
+
+  it('keeps main operations dashboard visible even when channel profit endpoint fails', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/data/admin/operations/channel-profit') {
+        throw new Error('channel profit failed')
+      }
+      return {
+        data: { success: true, data: buildFixture(14) },
+      } as never
+    })
+
+    renderDashboard()
+
+    await waitFor(() => {
+      expect(screen.getByText('42')).toBeTruthy()
+    })
+    expect(
+      await screen.findByText('Failed to load channel profit summary')
+    ).toBeTruthy()
   })
 
   it('displays error state and retries when API request fails', async () => {
     const user = userEvent.setup()
-    const getSpy = vi
-      .spyOn(api, 'get')
-      .mockRejectedValueOnce(new Error('network error'))
-      .mockResolvedValueOnce({
+    let mainCalls = 0
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/data/admin/operations/channel-profit') {
+        return {
+          data: { success: true, data: buildChannelProfitFixture() },
+        } as never
+      }
+      mainCalls += 1
+      if (mainCalls === 1) {
+        throw new Error('network error')
+      }
+      return {
         data: { success: true, data: buildFixture(14) },
-      })
+      } as never
+    })
 
     renderDashboard()
 
@@ -335,28 +463,103 @@ describe('AdminOperationsDashboard', () => {
     await waitFor(() => {
       expect(screen.getByText('42')).toBeTruthy()
     })
-    expect(getSpy).toHaveBeenCalledTimes(2)
+    const mainEndpointCalls = getSpy.mock.calls.filter(
+      ([url]) => url === '/api/data/admin/operations'
+    )
+    expect(mainEndpointCalls).toHaveLength(2)
   })
 
   it('passes refresh=1 to bypass backend cache only when clicking Refresh', async () => {
     const user = userEvent.setup()
-    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: buildFixture(14) },
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/data/admin/operations/channel-profit') {
+        return {
+          data: { success: true, data: buildChannelProfitFixture() },
+        } as never
+      }
+      return {
+        data: { success: true, data: buildFixture(14) },
+      } as never
     })
 
     renderDashboard()
     await waitFor(() => {
       expect(screen.getByText('42')).toBeTruthy()
     })
-    expect(getSpy.mock.calls[0]?.[1]?.params).not.toHaveProperty('refresh')
+    const initialMainCalls = getSpy.mock.calls.filter(
+      ([url]) => url === '/api/data/admin/operations'
+    )
+    expect(initialMainCalls).toHaveLength(1)
+    expect(initialMainCalls[0]?.[1]?.params).not.toHaveProperty('refresh')
 
-    await user.click(screen.getByRole('button', { name: /refresh|刷新/i }))
+    await user.click(screen.getByRole('button', { name: /^refresh$|^刷新$/i }))
     await waitFor(() => {
-      expect(getSpy).toHaveBeenCalledTimes(2)
+      const mainCalls = getSpy.mock.calls.filter(
+        ([url]) => url === '/api/data/admin/operations'
+      )
+      expect(mainCalls).toHaveLength(2)
+      expect(mainCalls[1]?.[1]?.params).toMatchObject({
+        days: 14,
+        refresh: 1,
+      })
     })
-    expect(getSpy.mock.calls[1]?.[1]?.params).toMatchObject({
-      days: 14,
-      refresh: 1,
+  })
+
+  it('filters channel profit statistics by configured channels and saves updated selection', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/data/admin/operations/channel-profit') {
+        return {
+          data: {
+            success: true,
+            data: {
+              ...buildChannelProfitFixture(),
+              selected_channel_ids: [188],
+            },
+          },
+        } as never
+      }
+      return {
+        data: { success: true, data: buildFixture(14) },
+      } as never
     })
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({
+      data: {
+        success: true,
+        data: { selected_channel_ids: [188, 209] },
+      },
+    } as never)
+
+    renderDashboard()
+
+    // With only channel #188 configured, today profit is $30 - $15 = +$15 and
+    // unconfigured standalone-openai is excluded from the table.
+    expect((await screen.findAllByText('+$15')).length).toBeGreaterThanOrEqual(
+      1
+    )
+    expect(screen.queryByText('standalone-openai')).toBeNull()
+
+    await user.click(
+      screen.getByRole('button', { name: /Configure Channels/i })
+    )
+    expect(
+      await screen.findByText('Configure Profit Channels')
+    ).toBeInTheDocument()
+
+    // Toggle gpt-0.1 (#209) into the selection and save.
+    await user.click(screen.getByText('gpt-0.1'))
+    await user.click(screen.getByRole('button', { name: /^Save$/i }))
+
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        '/api/data/admin/operations/channel-profit/config',
+        { channel_ids: [188, 209] }
+      )
+    })
+
+    // Immediately reflects combined profit of #188 + #209 ($40 - $21 = +$19).
+    expect((await screen.findAllByText('+$19')).length).toBeGreaterThanOrEqual(
+      1
+    )
   })
 })

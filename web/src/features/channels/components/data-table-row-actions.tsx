@@ -296,9 +296,9 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuShortcut>
           </DropdownMenuItem>
 
-          {/* Balance & Profit */}
+          {/* Query Balance */}
           <DropdownMenuItem onClick={handleQueryBalance}>
-            {t('Balance & Profit')}
+            {t('Query Balance')}
             <DropdownMenuShortcut>
               <DollarSign size={16} />
             </DropdownMenuShortcut>

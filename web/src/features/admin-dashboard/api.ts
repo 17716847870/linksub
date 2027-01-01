@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
-import type { AdminOperationsDashboardData, OperationsRangeDays } from './types'
+import type {
+  AdminOperationsChannelProfitData,
+  AdminOperationsDashboardData,
+  OperationsRangeDays,
+} from './types'
 
 export async function getAdminOperationsDashboard(params: {
   days: OperationsRangeDays
@@ -43,4 +47,39 @@ export async function getAdminOperationsDashboard(params: {
     throw new Error('Missing operations dashboard data')
   }
   return payload.data
+}
+
+export async function getAdminOperationsChannelProfit(params: {
+  tzOffsetMinutes: number
+}): Promise<AdminOperationsChannelProfitData> {
+  const res = await api.get<{
+    success: boolean
+    message?: string
+    data?: AdminOperationsChannelProfitData
+  }>('/api/data/admin/operations/channel-profit', {
+    params: {
+      tz_offset: params.tzOffsetMinutes,
+    },
+  })
+
+  const payload = requireServerSuccess(res.data)
+  if (!payload.data) {
+    throw new Error('Missing channel profit data')
+  }
+  return payload.data
+}
+
+export async function updateAdminOperationsChannelProfitConfig(
+  channelIds: number[]
+): Promise<number[]> {
+  const res = await api.put<{
+    success: boolean
+    message?: string
+    data?: { selected_channel_ids?: number[] }
+  }>('/api/data/admin/operations/channel-profit/config', {
+    channel_ids: channelIds,
+  })
+
+  const payload = requireServerSuccess(res.data)
+  return payload.data?.selected_channel_ids ?? []
 }

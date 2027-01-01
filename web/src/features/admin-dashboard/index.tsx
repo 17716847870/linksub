@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import {
   Activity,
   CreditCard,
@@ -61,6 +65,7 @@ import {
 import { cn } from '@/lib/utils'
 
 import { getAdminOperationsDashboard } from './api'
+import { ChannelProfitPanel } from './components/channel-profit-panel'
 import { OperationsBreakdowns } from './components/operations-breakdowns'
 import { OperationsTrendChart } from './components/operations-trend-chart'
 import {
@@ -138,6 +143,7 @@ function formatQuotaValue(
 
 export function AdminOperationsDashboard() {
   const { t, i18n } = useTranslation()
+  const queryClient = useQueryClient()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [days, setDays] = useState<OperationsRangeDays>(14)
   const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), [])
@@ -354,6 +360,9 @@ export function AdminOperationsDashboard() {
             onClick={() => {
               forceRefreshRef.current = true
               void query.refetch()
+              void queryClient.invalidateQueries({
+                queryKey: ['admin-operations-channel-profit'],
+              })
             }}
             disabled={query.isFetching}
           >
@@ -518,6 +527,11 @@ export function AdminOperationsDashboard() {
                   })}
                 </div>
               </div>
+            </FadeIn>
+
+            {/* Channel Profit Summary (independent non-blocking query) */}
+            <FadeIn delay={0.06}>
+              <ChannelProfitPanel tzOffsetMinutes={tzOffsetMinutes} />
             </FadeIn>
 
             {/* Interactive Business Trend Chart */}

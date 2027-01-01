@@ -150,3 +150,27 @@ export interface AdminOperationsDashboardData {
 export type OperationsRangeDays = 7 | 14 | 30
 
 export type OperationsTrendTab = 'revenue' | 'consumption' | 'users'
+
+export interface AdminOperationsChannelProfitItem {
+  id: number
+  name: string
+  type: number
+  status: number
+  group: string
+  tag?: string | null
+  base_url?: string | null
+  balance: number
+  balance_updated_time: number
+  used_quota: number
+  today_used_quota: number
+  upstream_used?: number | null
+  upstream_today_used?: number | null
+  upstream_used_updated_time: number
+  is_multi_key: boolean
+}
+
+export interface AdminOperationsChannelProfitData {
+  generated_at: number
+  selected_channel_ids?: number[]
+  channels: AdminOperationsChannelProfitItem[]
+}

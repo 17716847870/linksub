@@ -29,7 +29,6 @@ import { api } from '@/lib/api'
 
 import { aggregateChannelsByTag, computeTagAggregateBalance } from '../../lib'
 import type { Channel } from '../../types'
-import { ProfitCell } from '../channels-columns'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { BalanceQueryDialog } from '../dialogs/balance-query-dialog'
 
@@ -98,58 +97,8 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('ProfitCell and BalanceQueryDialog profit display', () => {
-  it('renders today and history profit in ProfitCell and opens dialog on click', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    clients.push(client)
-
-    const nowSec = Math.floor(Date.now() / 1000)
-    const ch = makeChannel({
-      used_quota: 50_000_000, // $100
-      today_used_quota: 10_000_000, // $20
-      upstream_used: 60,
-      upstream_today_used: 12,
-      upstream_used_updated_time: nowSec,
-    })
-
-    function CellWithDialog() {
-      const { open, setOpen } = useChannels()
-      return (
-        <>
-          <ProfitCell channel={ch} />
-          <BalanceQueryDialog
-            open={open === 'balance-query'}
-            onOpenChange={(v) => !v && setOpen(null)}
-          />
-        </>
-      )
-    }
-
-    render(
-      <I18nextProvider i18n={i18n}>
-        <QueryClientProvider client={client}>
-          <ChannelsProvider>
-            <CellWithDialog />
-          </ChannelsProvider>
-        </QueryClientProvider>
-      </I18nextProvider>
-    )
-
-    expect(screen.getByText('+$8')).toBeInTheDocument()
-    expect(screen.getByText('+$40')).toBeInTheDocument()
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole('button', { name: /Today/i }))
-
-    expect(await screen.findByText('Balance & Profit')).toBeInTheDocument()
-    expect(screen.getAllByText('Site Sold')).toHaveLength(2)
-    expect(screen.getAllByText('Upstream Spent')).toHaveLength(2)
-  })
-
-  it('refreshes single channel upstream spend and updates today and history profit in dialog', async () => {
+describe('BalanceQueryDialog and tag balance aggregation', () => {
+  it('refreshes single channel balance without showing profit cards on channels page', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -160,10 +109,11 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       data: {
         success: true,
         balance: 85,
-        used_quota: 60_000_000, // $120
-        today_used_quota: 15_000_000, // $30
+        used_quota: 60_000_000,
+        today_used_quota: 15_000_000,
         upstream_used: 75,
         upstream_today_used: 18,
+        upstream_usage_synced: true,
         upstream_used_updated_time: nowSec,
       },
     } as never)
@@ -179,7 +129,7 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
     )
 
     const refreshBtn = await screen.findByRole('button', {
-      name: /Refresh Balance & Spend/i,
+      name: /Query Balance/i,
     })
     await userEvent.setup().click(refreshBtn)
 
@@ -192,12 +142,12 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       )
     })
 
-    expect(await screen.findByText('+$12')).toBeInTheDocument()
-    expect(screen.getByText('+$45')).toBeInTheDocument()
-    expect(screen.getByText('$85')).toBeInTheDocument()
+    expect(await screen.findByText('$85')).toBeInTheDocument()
+    expect(screen.queryByText('Upstream Spent')).not.toBeInTheDocument()
+    expect(screen.queryByText('Site Sold')).not.toBeInTheDocument()
   })
 
-  it('aggregates and refreshes sub-channels when opened on a multi-group tag row', async () => {
+  it('refreshes multi-group sub-channel balances, deduplicates shared wallet, and warns when upstream spend is omitted', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -209,18 +159,17 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       name: 'group-a',
       tag: 'upstream-pool',
       base_url: 'https://z.tasksetly.com',
-      used_quota: 20_000_000, // $40
-      today_used_quota: 5_000_000, // $10
     })
     const childB = makeChannel({
       id: 202,
       name: 'group-b',
       tag: 'upstream-pool',
       base_url: 'https://z.tasksetly.com',
-      used_quota: 30_000_000, // $60
-      today_used_quota: 10_000_000, // $20
     })
     const [tagRow] = aggregateChannelsByTag([childA, childB])
+
+    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
 
     vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === '/api/channel/update_balance/201') {
@@ -228,96 +177,6 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
           data: {
             success: true,
             balance: 213.94,
-            used_quota: 20_000_000,
-            today_used_quota: 5_000_000,
-            upstream_used: 25,
-            upstream_today_used: 6,
-            upstream_used_updated_time: nowSec,
-          },
-        } as never
-      }
-      return {
-        data: {
-          success: true,
-          balance: 213.93,
-          used_quota: 30_000_000,
-          today_used_quota: 10_000_000,
-          upstream_used: 35,
-          upstream_today_used: 12,
-          upstream_used_updated_time: nowSec,
-        },
-      } as never
-    })
-
-    render(
-      <I18nextProvider i18n={i18n}>
-        <QueryClientProvider client={client}>
-          <ChannelsProvider>
-            <DialogHarness initialRow={tagRow} />
-          </ChannelsProvider>
-        </QueryClientProvider>
-      </I18nextProvider>
-    )
-
-    expect(await screen.findByText('Sub-channel Breakdown')).toBeInTheDocument()
-    await userEvent
-      .setup()
-      .click(screen.getByRole('button', { name: /Refresh All Sub-channels/i }))
-
-    // Aggregated today profit: ($10 + $20) - ($6 + $12) = +$12
-    // Aggregated history profit: ($40 + $60) - ($25 + $35) = +$40
-    // Shared Sub2API account wallet balance must NOT be multiplied by sub-channel count ($213.93, not $427.87)
-    expect(await screen.findByText('+$12')).toBeInTheDocument()
-    expect(screen.getByText('+$40')).toBeInTheDocument()
-    expect(screen.getByText('$213.93')).toBeInTheDocument()
-    expect(screen.queryByText('$427.87')).not.toBeInTheDocument()
-  })
-
-  it('shows matched synced sales separately from all sub-channels and warns on missing upstream spend', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    clients.push(client)
-
-    const nowSec = Math.floor(Date.now() / 1000)
-    const twoDaysAgoSec = nowSec - 2 * 86400
-    const childSynced = makeChannel({
-      id: 209,
-      name: 'gpt-0.1',
-      tag: 'shunapi',
-      base_url: 'https://api.shunapi.xyz',
-      used_quota: 12_000_000, // $24
-      today_used_quota: 1_095_000, // $2.19
-      upstream_used: 11.61,
-      upstream_today_used: 1.12,
-      upstream_used_updated_time: nowSec,
-    })
-    const childStale = makeChannel({
-      id: 188,
-      name: 'gpt-007',
-      tag: 'shunapi',
-      base_url: 'https://api.shunapi.xyz',
-      used_quota: 100_000_000, // $200
-      today_used_quota: 30_800_000, // $61.60
-      upstream_used: 145.9,
-      upstream_today_used: 6.61,
-      upstream_used_updated_time: twoDaysAgoSec,
-    })
-    const [tagRow] = aggregateChannelsByTag([childSynced, childStale])
-
-    const warnSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
-    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
-
-    vi.spyOn(api, 'get').mockImplementation(async (url) => {
-      if (url === '/api/channel/update_balance/209') {
-        return {
-          data: {
-            success: true,
-            balance: 6.19,
-            used_quota: 12_000_000,
-            today_used_quota: 1_095_000,
-            upstream_used: 11.61,
-            upstream_today_used: 1.12,
             upstream_usage_synced: true,
             upstream_used_updated_time: nowSec,
           },
@@ -326,11 +185,8 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       return {
         data: {
           success: true,
-          balance: 6.19,
-          used_quota: 100_000_000,
-          today_used_quota: 30_800_000,
+          balance: 213.93,
           upstream_usage_synced: false,
-          upstream_used_updated_time: twoDaysAgoSec,
         },
       } as never
     })
@@ -345,18 +201,16 @@ describe('ProfitCell and BalanceQueryDialog profit display', () => {
       </I18nextProvider>
     )
 
-    // Partial sync card shows matched synced site sold ($2.19) to align with
-    // upstream spent ($1.12) and profit (+$1.07), plus total all-sub-channels sold ($63.79).
-    expect(await screen.findByText('Site Sold (Synced)')).toBeInTheDocument()
-    expect(screen.getByText('$2.19')).toBeInTheDocument()
-    expect(screen.getByText('All Sub-channels Sold')).toBeInTheDocument()
-    expect(screen.getByText('$63.79')).toBeInTheDocument()
-    expect(screen.getByText('Contains stale upstream data')).toBeInTheDocument()
-
+    expect(await screen.findByText('Sub-channel Breakdown')).toBeInTheDocument()
     await userEvent
       .setup()
       .click(screen.getByRole('button', { name: /Refresh All Sub-channels/i }))
 
+    // Shared Sub2API account wallet balance must NOT be multiplied by sub-channel count ($213.93, not $427.87)
+    expect(
+      (await screen.findAllByText('$213.93')).length
+    ).toBeGreaterThanOrEqual(1)
+    expect(screen.queryByText('$427.87')).not.toBeInTheDocument()
     await waitFor(() => {
       expect(warnSpy).toHaveBeenCalled()
     })
