@@ -125,15 +125,16 @@ var (
 )
 
 type UpstreamRawDataConfig struct {
-	Enabled       bool
-	Dir           string
-	MaxFiles      int
-	MaxPerModel   int
-	MaxPerSession int
-	MaxBodyBytes  int
-	IncludeErrors bool
-	IncludeProbes bool
-	Models        []string
+	Enabled          bool
+	Dir              string
+	MaxFiles         int
+	MaxPerModel      int
+	MaxPerSession    int
+	MaxBodyBytes     int
+	IncludeErrors    bool
+	IncludeProbes    bool
+	IncludeNonStream bool
+	Models           []string
 }
 
 type upstreamRawDataRecord struct {
@@ -213,6 +214,7 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 	}
 	includeErrors := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_ERRORS", false)
 	includeProbes := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_PROBES", false)
+	includeNonStream := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_NON_STREAM", false)
 
 	var models []string
 	if rawModels := strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_MODELS")); rawModels != "" {
@@ -224,15 +226,16 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 	}
 
 	return UpstreamRawDataConfig{
-		Enabled:       enabled,
-		Dir:           dir,
-		MaxFiles:      maxFiles,
-		MaxPerModel:   maxPerModel,
-		MaxPerSession: maxPerSession,
-		MaxBodyBytes:  maxBodyMB * 1024 * 1024,
-		IncludeErrors: includeErrors,
-		IncludeProbes: includeProbes,
-		Models:        models,
+		Enabled:          enabled,
+		Dir:              dir,
+		MaxFiles:         maxFiles,
+		MaxPerModel:      maxPerModel,
+		MaxPerSession:    maxPerSession,
+		MaxBodyBytes:     maxBodyMB * 1024 * 1024,
+		IncludeErrors:    includeErrors,
+		IncludeProbes:    includeProbes,
+		IncludeNonStream: includeNonStream,
+		Models:           models,
 	}
 }
 
@@ -610,6 +613,9 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 	}
 	rec := getUpstreamRawDataRecorder()
 	if !rec.cfg.Enabled {
+		return nil
+	}
+	if !rec.cfg.IncludeNonStream && !info.IsStream {
 		return nil
 	}
 	canonicalModel, ok := rec.matchModel(info.OriginModelName, info.UpstreamModelName)
