@@ -27,58 +27,64 @@ import (
 )
 
 const (
-	defaultUpstreamRawDataMaxFiles    = 100
-	defaultUpstreamRawDataMaxPerModel = 20
-	defaultUpstreamRawDataMaxBodyMB   = 64
-	upstreamRawDataQueueSize          = 64
-	upstreamRawDataRedacted           = "[REDACTED]"
+	defaultUpstreamRawDataMaxFiles      = 100
+	defaultUpstreamRawDataMaxPerModel   = 20
+	defaultUpstreamRawDataMaxPerSession = 1
+	defaultUpstreamRawDataMaxBodyMB     = 64
+	upstreamRawDataQueueSize            = 64
+	upstreamRawDataRedacted             = "[REDACTED]"
 )
 
 var (
 	rawDataDateSuffixPattern = regexp.MustCompile(`-(?:20\d{2}-?\d{2}-?\d{2}|20\d{6})$`)
 
 	// defaultUpstreamRawDataCanonicalModels maps normalized model aliases to
-	// canonical keys for the 13 requested model families.
+	// canonical keys for the 7 requested model families.
 	defaultUpstreamRawDataCanonicalModels = map[string]string{
-		"gpt-6-astra":      "gpt-6-astra",
-		"gpt-6.2-astra":    "gpt-6.2-astra",
-		"gpt-6-2-astra":    "gpt-6.2-astra",
-		"gpt-6.2-sol":      "gpt-6.2-sol",
-		"gpt-6-2-sol":      "gpt-6.2-sol",
-		"gpt-6.1-sol":      "gpt-6.1-sol",
-		"gpt-6-1-sol":      "gpt-6.1-sol",
-		"gpt-6.3-astra":    "gpt-6.3-astra",
-		"gpt-6-3-astra":    "gpt-6.3-astra",
-		"claude-fable-5":   "claude-fable-5",
-		"fable5":           "claude-fable-5",
-		"fable-5":          "claude-fable-5",
-		"claude-fable-5-1": "claude-fable-5-1",
-		"claude-fable-5.1": "claude-fable-5-1",
-		"fable5.1":         "claude-fable-5-1",
-		"fable-5.1":        "claude-fable-5-1",
-		"fable-5-1":        "claude-fable-5-1",
-		"claude-fable-5-2": "claude-fable-5-2",
-		"claude-fable-5.2": "claude-fable-5-2",
-		"fable5.2":         "claude-fable-5-2",
-		"fable-5.2":        "claude-fable-5-2",
-		"fable-5-2":        "claude-fable-5-2",
-		"claude-opus-5":    "claude-opus-5",
-		"opus5":            "claude-opus-5",
-		"opus-5":           "claude-opus-5",
-		"claude-opus-5-5":  "claude-opus-5-5",
-		"claude-opus-5.5":  "claude-opus-5-5",
-		"opus5.5":          "claude-opus-5-5",
-		"opus-5.5":         "claude-opus-5-5",
-		"opus-5-5":         "claude-opus-5-5",
-		"claude-opus-5-6":  "claude-opus-5-6",
-		"claude-opus-5.6":  "claude-opus-5-6",
-		"opus5.6":          "claude-opus-5-6",
-		"opus-5.6":         "claude-opus-5-6",
-		"opus-5-6":         "claude-opus-5-6",
-		"gemini-4-carbon":  "gemini-4-carbon",
-		"gemini-carbon":    "gemini-4-carbon",
-		"gemini-4-neon":    "gemini-4-neon",
-		"gemini-neon":      "gemini-4-neon",
+		"gpt-6-astra":     "gpt-6-astra",
+		"gpt-6.2-astra":   "gpt-6.2-astra",
+		"gpt-6-2-astra":   "gpt-6.2-astra",
+		"gpt-6.2-sol":     "gpt-6.2-sol",
+		"gpt-6-2-sol":     "gpt-6.2-sol",
+		"gpt-6.1-sol":     "gpt-6.1-sol",
+		"gpt-6-1-sol":     "gpt-6.1-sol",
+		"gpt-6.3-astra":   "gpt-6.3-astra",
+		"gpt-6-3-astra":   "gpt-6.3-astra",
+		"gemini-4-carbon": "gemini-4-carbon",
+		"gemini-carbon":   "gemini-4-carbon",
+		"gemini-4-neon":   "gemini-4-neon",
+		"gemini-neon":     "gemini-4-neon",
+	}
+
+	rawDataSessionHeaderPriority = []string{
+		"x-claude-code-session-id",
+		"session-id",
+		"x-session-id",
+		"x-session-affinity",
+		"conversation-id",
+		"x-conversation-id",
+		"thread-id",
+	}
+
+	rawDataExplicitProbeTexts = map[string]struct{}{
+		"ping":         {},
+		"healthcheck":  {},
+		"health check": {},
+	}
+
+	rawDataShortProbeTexts = map[string]struct{}{
+		"hi":       {},
+		"hello":    {},
+		"hey":      {},
+		"test":     {},
+		"ok":       {},
+		"1":        {},
+		"你好":       {},
+		"测试":       {},
+		"say hi":   {},
+		"say ok":   {},
+		"reply hi": {},
+		"reply ok": {},
 	}
 
 	rawDataSensitiveHeadersExact = map[string]struct{}{
@@ -123,8 +129,10 @@ type UpstreamRawDataConfig struct {
 	Dir           string
 	MaxFiles      int
 	MaxPerModel   int
+	MaxPerSession int
 	MaxBodyBytes  int
 	IncludeErrors bool
+	IncludeProbes bool
 	Models        []string
 }
 
@@ -167,10 +175,11 @@ type upstreamRawDataRecorder struct {
 	cfg           UpstreamRawDataConfig
 	allowedModels map[string]string
 
-	mu            sync.Mutex
-	reservedTotal int
-	reservedModel map[string]int
-	fileSeq       atomic.Uint64
+	mu              sync.Mutex
+	reservedTotal   int
+	reservedModel   map[string]int
+	reservedSession map[string]int
+	fileSeq         atomic.Uint64
 
 	closed   bool
 	jobs     chan upstreamRawDataWriteJob
@@ -197,11 +206,13 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 	}
 	maxFiles := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_FILES", defaultUpstreamRawDataMaxFiles)
 	maxPerModel := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_PER_MODEL", defaultUpstreamRawDataMaxPerModel)
+	maxPerSession := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_PER_SESSION", defaultUpstreamRawDataMaxPerSession)
 	maxBodyMB := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_BODY_MB", defaultUpstreamRawDataMaxBodyMB)
 	if maxBodyMB <= 0 {
 		maxBodyMB = defaultUpstreamRawDataMaxBodyMB
 	}
 	includeErrors := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_ERRORS", false)
+	includeProbes := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_PROBES", false)
 
 	var models []string
 	if rawModels := strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_MODELS")); rawModels != "" {
@@ -217,8 +228,10 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 		Dir:           dir,
 		MaxFiles:      maxFiles,
 		MaxPerModel:   maxPerModel,
+		MaxPerSession: maxPerSession,
 		MaxBodyBytes:  maxBodyMB * 1024 * 1024,
 		IncludeErrors: includeErrors,
+		IncludeProbes: includeProbes,
 		Models:        models,
 	}
 }
@@ -248,9 +261,10 @@ func newUpstreamRawDataRecorder(cfg UpstreamRawDataConfig) *upstreamRawDataRecor
 	}
 
 	rec := &upstreamRawDataRecorder{
-		cfg:           cfg,
-		allowedModels: allowed,
-		reservedModel: make(map[string]int),
+		cfg:             cfg,
+		allowedModels:   allowed,
+		reservedModel:   make(map[string]int),
+		reservedSession: make(map[string]int),
 	}
 	if cfg.Enabled && cfg.Dir != "" {
 		rec.seedExistingCounts()
@@ -300,17 +314,31 @@ func (r *upstreamRawDataRecorder) seedExistingCounts() {
 	for _, canonical := range r.allowedModels {
 		canonicalSet[canonical] = struct{}{}
 	}
+	var jsonNames []string
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		r.reservedTotal++
 		name := entry.Name()
+		jsonNames = append(jsonNames, name)
+		r.reservedTotal++
 		for canonical := range canonicalSet {
 			if strings.Contains(name, "_"+canonical+"_") {
 				r.reservedModel[canonical]++
 				break
 			}
+		}
+	}
+	if r.cfg.MaxPerSession <= 0 || r.reservedTotal >= r.cfg.MaxFiles {
+		return
+	}
+	for _, name := range jsonNames {
+		raw, readErr := os.ReadFile(filepath.Join(r.cfg.Dir, name))
+		if readErr != nil {
+			continue
+		}
+		if sessionKey := extractUpstreamRawDataSessionKeyFromRecord(raw); sessionKey != "" {
+			r.reservedSession[sessionKey]++
 		}
 	}
 }
@@ -395,7 +423,7 @@ func normalizeUpstreamRawDataModel(raw string) string {
 	return s
 }
 
-func (r *upstreamRawDataRecorder) tryReserve(canonicalModel string) bool {
+func (r *upstreamRawDataRecorder) tryReserve(canonicalModel, sessionKey string) bool {
 	if !r.cfg.Enabled || r.cfg.MaxFiles <= 0 {
 		return false
 	}
@@ -407,12 +435,31 @@ func (r *upstreamRawDataRecorder) tryReserve(canonicalModel string) bool {
 	if r.cfg.MaxPerModel > 0 && r.reservedModel[canonicalModel] >= r.cfg.MaxPerModel {
 		return false
 	}
+	if sessionKey != "" && r.cfg.MaxPerSession > 0 && r.reservedSession[sessionKey] >= r.cfg.MaxPerSession {
+		return false
+	}
 	r.reservedTotal++
 	r.reservedModel[canonicalModel]++
+	if sessionKey != "" {
+		r.reservedSession[sessionKey]++
+	}
 	return true
 }
 
-func (r *upstreamRawDataRecorder) release(canonicalModel string) {
+func (r *upstreamRawDataRecorder) tryAttachSession(sessionKey string) bool {
+	if sessionKey == "" {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cfg.MaxPerSession > 0 && r.reservedSession[sessionKey] >= r.cfg.MaxPerSession {
+		return false
+	}
+	r.reservedSession[sessionKey]++
+	return true
+}
+
+func (r *upstreamRawDataRecorder) release(canonicalModel, sessionKey string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.reservedTotal > 0 {
@@ -421,9 +468,12 @@ func (r *upstreamRawDataRecorder) release(canonicalModel string) {
 	if r.reservedModel[canonicalModel] > 0 {
 		r.reservedModel[canonicalModel]--
 	}
+	if sessionKey != "" && r.reservedSession[sessionKey] > 0 {
+		r.reservedSession[sessionKey]--
+	}
 }
 
-func (r *upstreamRawDataRecorder) enqueue(canonicalModel, requestID string, record upstreamRawDataRecord) {
+func (r *upstreamRawDataRecorder) enqueue(canonicalModel, sessionKey, requestID string, record upstreamRawDataRecord) {
 	seq := r.fileSeq.Add(1)
 	safeModel := sanitizeRawDataFileSegment(canonicalModel)
 	safeReqID := strconv.FormatUint(seq, 10)
@@ -440,6 +490,9 @@ func (r *upstreamRawDataRecorder) enqueue(canonicalModel, requestID string, reco
 		}
 		if r.reservedModel[canonicalModel] > 0 {
 			r.reservedModel[canonicalModel]--
+		}
+		if sessionKey != "" && r.reservedSession[sessionKey] > 0 {
+			r.reservedSession[sessionKey]--
 		}
 		r.mu.Unlock()
 		return
@@ -467,6 +520,9 @@ func (r *upstreamRawDataRecorder) enqueue(canonicalModel, requestID string, reco
 		}
 		if r.reservedModel[canonicalModel] > 0 {
 			r.reservedModel[canonicalModel]--
+		}
+		if sessionKey != "" && r.reservedSession[sessionKey] > 0 {
+			r.reservedSession[sessionKey]--
 		}
 	}
 	r.mu.Unlock()
@@ -526,6 +582,7 @@ func (r *upstreamRawDataRecorder) writeRecordFile(filename string, record upstre
 type UpstreamRawDataHTTPCapture struct {
 	recorder       *upstreamRawDataRecorder
 	canonicalModel string
+	sessionKey     string
 	requestedModel string
 	upstreamModel  string
 	requestID      string
@@ -548,7 +605,7 @@ type UpstreamRawDataHTTPCapture struct {
 // when enabled, within quota, and matching a target model. Returns nil with
 // near-zero overhead otherwise.
 func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycommon.RelayInfo) *UpstreamRawDataHTTPCapture {
-	if req == nil || info == nil || info.IsChannelTest {
+	if req == nil || info == nil || info.IsChannelTest || (c != nil && common.GetContextKeyBool(c, constant.ContextKeyIsChannelTest)) {
 		return nil
 	}
 	rec := getUpstreamRawDataRecorder()
@@ -559,7 +616,8 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 	if !ok {
 		return nil
 	}
-	if !rec.tryReserve(canonicalModel) {
+	sessionKey := extractUpstreamRawDataSessionKey(req.Header, nil)
+	if !rec.tryReserve(canonicalModel, sessionKey) {
 		return nil
 	}
 
@@ -575,6 +633,7 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 	capture := &UpstreamRawDataHTTPCapture{
 		recorder:       rec,
 		canonicalModel: canonicalModel,
+		sessionKey:     sessionKey,
 		requestedModel: info.OriginModelName,
 		upstreamModel:  info.UpstreamModelName,
 		requestID:      reqID,
@@ -592,6 +651,19 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 		if rc, err := req.GetBody(); err == nil && rc != nil {
 			capture.reqBody, capture.reqTruncated = readBoundedBytes(rc, rec.cfg.MaxBodyBytes)
 			_ = rc.Close()
+		}
+		if !rec.cfg.IncludeProbes && isUpstreamRawDataProbeRequest(capture.reqBody) {
+			rec.release(canonicalModel, capture.sessionKey)
+			return nil
+		}
+		if capture.sessionKey == "" {
+			if bodySession := extractUpstreamRawDataSessionKey(nil, capture.reqBody); bodySession != "" {
+				if !rec.tryAttachSession(bodySession) {
+					rec.release(canonicalModel, "")
+					return nil
+				}
+				capture.sessionKey = bodySession
+			}
 		}
 	} else if req.Body != nil && req.Body != http.NoBody {
 		tee := &rawDataRequestTeeReadCloser{
@@ -611,7 +683,7 @@ func (cap *UpstreamRawDataHTTPCapture) Cancel() {
 		return
 	}
 	cap.doneOnce.Do(func() {
-		cap.recorder.release(cap.canonicalModel)
+		cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 	})
 }
 
@@ -633,29 +705,54 @@ func (cap *UpstreamRawDataHTTPCapture) AttachResponse(resp *http.Response) {
 	statusCode := resp.StatusCode
 	respHeaders := sanitizeRawDataHeaders(resp.Header, cap.apiKey)
 	contentEncoding := resp.Header.Get("Content-Encoding")
+	contentType := resp.Header.Get("Content-Type")
 
 	resp.Body = &rawDataResponseReadCloser{
 		rc:       resp.Body,
 		maxBytes: cap.recorder.cfg.MaxBodyBytes,
-		onDone: func(rawResp []byte, respTruncated bool) {
-			cap.finish(statusCode, respHeaders, contentEncoding, rawResp, respTruncated)
+		onDone: func(rawResp []byte, respTruncated bool, readErr error, eof bool) {
+			cap.finish(statusCode, respHeaders, contentEncoding, contentType, rawResp, respTruncated, readErr, eof)
 		},
 	}
 }
 
-func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.Header, contentEncoding string, rawResp []byte, respTruncated bool) {
+func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.Header, contentEncoding, contentType string, rawResp []byte, respTruncated bool, readErr error, eof bool) {
 	cap.doneOnce.Do(func() {
+		if !cap.recorder.cfg.IncludeErrors && readErr != nil {
+			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
+			return
+		}
 		if len(rawResp) == 0 && statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
-			cap.recorder.release(cap.canonicalModel)
+			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}
 		reqBody := cap.reqBody
 		reqTruncated := cap.reqTruncated
 		if cap.reqTee != nil {
 			reqBody, reqTruncated = cap.reqTee.snapshot()
+			if !cap.recorder.cfg.IncludeProbes && isUpstreamRawDataProbeRequest(reqBody) {
+				cap.recorder.release(cap.canonicalModel, cap.sessionKey)
+				return
+			}
+			if cap.sessionKey == "" {
+				if bodySession := extractUpstreamRawDataSessionKey(nil, reqBody); bodySession != "" {
+					if !cap.recorder.tryAttachSession(bodySession) {
+						cap.recorder.release(cap.canonicalModel, "")
+						return
+					}
+					cap.sessionKey = bodySession
+				}
+			}
 		}
 
 		decodedResp := maybeDecompressRawDataResponse(contentEncoding, rawResp, cap.recorder.cfg.MaxBodyBytes)
+		isStreamResp := cap.isStream || strings.Contains(strings.ToLower(contentType), "text/event-stream")
+		if isStreamResp && !cap.recorder.cfg.IncludeErrors {
+			if !eof || respTruncated || !hasValidRawDataStreamSequence(decodedResp) {
+				cap.recorder.release(cap.canonicalModel, cap.sessionKey)
+				return
+			}
+		}
 		reqBody = scrubChannelAPIKeyInBytes(reqBody, cap.apiKey)
 		decodedResp = scrubChannelAPIKeyInBytes(decodedResp, cap.apiKey)
 
@@ -684,7 +781,7 @@ func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.H
 				BodyTruncated: respTruncated,
 			},
 		}
-		cap.recorder.enqueue(cap.canonicalModel, cap.requestID, record)
+		cap.recorder.enqueue(cap.canonicalModel, cap.sessionKey, cap.requestID, record)
 	})
 }
 
@@ -692,6 +789,7 @@ func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.H
 type UpstreamRawDataWSCapture struct {
 	recorder       *upstreamRawDataRecorder
 	canonicalModel string
+	sessionKey     string
 	requestedModel string
 	upstreamModel  string
 	requestID      string
@@ -713,7 +811,7 @@ type UpstreamRawDataWSCapture struct {
 // BeginUpstreamRawDataWS starts capturing a gateway-to-upstream Responses
 // WebSocket turn. Returns nil when disabled, full, or non-matching.
 func BeginUpstreamRawDataWS(c *gin.Context, info *relaycommon.RelayInfo, outboundPayload []byte) *UpstreamRawDataWSCapture {
-	if info == nil || info.IsChannelTest {
+	if info == nil || info.IsChannelTest || (c != nil && common.GetContextKeyBool(c, constant.ContextKeyIsChannelTest)) {
 		return nil
 	}
 	rec := getUpstreamRawDataRecorder()
@@ -724,7 +822,15 @@ func BeginUpstreamRawDataWS(c *gin.Context, info *relaycommon.RelayInfo, outboun
 	if !ok {
 		return nil
 	}
-	if !rec.tryReserve(canonicalModel) {
+	if !rec.cfg.IncludeProbes && isUpstreamRawDataProbeRequest(outboundPayload) {
+		return nil
+	}
+	var reqHeaders http.Header
+	if c != nil && c.Request != nil {
+		reqHeaders = c.Request.Header
+	}
+	sessionKey := extractUpstreamRawDataSessionKey(reqHeaders, outboundPayload)
+	if !rec.tryReserve(canonicalModel, sessionKey) {
 		return nil
 	}
 
@@ -750,6 +856,7 @@ func BeginUpstreamRawDataWS(c *gin.Context, info *relaycommon.RelayInfo, outboun
 	return &UpstreamRawDataWSCapture{
 		recorder:       rec,
 		canonicalModel: canonicalModel,
+		sessionKey:     sessionKey,
 		requestedModel: info.OriginModelName,
 		upstreamModel:  info.UpstreamModelName,
 		requestID:      reqID,
@@ -790,7 +897,7 @@ func (cap *UpstreamRawDataWSCapture) Finish(succeeded bool) {
 	}
 	cap.doneOnce.Do(func() {
 		if !succeeded && !cap.recorder.cfg.IncludeErrors {
-			cap.recorder.release(cap.canonicalModel)
+			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}
 		cap.framesMu.Lock()
@@ -798,7 +905,11 @@ func (cap *UpstreamRawDataWSCapture) Finish(succeeded bool) {
 		truncated := cap.framesTruncated
 		cap.framesMu.Unlock()
 		if len(frames) == 0 {
-			cap.recorder.release(cap.canonicalModel)
+			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
+			return
+		}
+		if !cap.recorder.cfg.IncludeErrors && (truncated || !hasValidRawDataWSFrames(frames)) {
+			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}
 
@@ -830,7 +941,7 @@ func (cap *UpstreamRawDataWSCapture) Finish(succeeded bool) {
 				BodyTruncated: truncated,
 			},
 		}
-		cap.recorder.enqueue(cap.canonicalModel, cap.requestID, record)
+		cap.recorder.enqueue(cap.canonicalModel, cap.sessionKey, cap.requestID, record)
 	})
 }
 
@@ -840,7 +951,7 @@ func (cap *UpstreamRawDataWSCapture) Cancel() {
 		return
 	}
 	cap.doneOnce.Do(func() {
-		cap.recorder.release(cap.canonicalModel)
+		cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 	})
 }
 
@@ -888,15 +999,17 @@ type rawDataResponseReadCloser struct {
 	buf       bytes.Buffer
 	maxBytes  int
 	truncated bool
+	readErr   error
+	eof       bool
 	once      sync.Once
-	onDone    func(raw []byte, truncated bool)
+	onDone    func(raw []byte, truncated bool, readErr error, eof bool)
 }
 
 func (r *rawDataResponseReadCloser) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
-	if n > 0 {
+	if n > 0 || err != nil {
 		r.mu.Lock()
-		if !r.truncated {
+		if n > 0 && !r.truncated {
 			remaining := r.maxBytes - r.buf.Len()
 			if n <= remaining {
 				_, _ = r.buf.Write(p[:n])
@@ -906,6 +1019,11 @@ func (r *rawDataResponseReadCloser) Read(p []byte) (int, error) {
 				}
 				r.truncated = true
 			}
+		}
+		if err == io.EOF {
+			r.eof = true
+		} else if err != nil && r.readErr == nil {
+			r.readErr = err
 		}
 		r.mu.Unlock()
 	}
@@ -926,9 +1044,11 @@ func (r *rawDataResponseReadCloser) emit() {
 		r.mu.Lock()
 		raw := bytes.Clone(r.buf.Bytes())
 		truncated := r.truncated
+		readErr := r.readErr
+		eof := r.eof
 		r.mu.Unlock()
 		if r.onDone != nil {
-			r.onDone(raw, truncated)
+			r.onDone(raw, truncated, readErr, eof)
 		}
 	})
 }
@@ -1092,4 +1212,271 @@ func sanitizeRawDataFileSegment(s string) string {
 		out = out[:64]
 	}
 	return out
+}
+
+func extractUpstreamRawDataSessionKey(headers http.Header, body []byte) string {
+	if len(headers) > 0 {
+		normalized := make(map[string]string, len(headers))
+		for name, values := range headers {
+			key := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "_", "-")
+			for _, val := range values {
+				if trimmed := strings.TrimSpace(val); trimmed != "" {
+					normalized[key] = trimmed
+					break
+				}
+			}
+		}
+		for _, key := range rawDataSessionHeaderPriority {
+			if val := normalized[key]; val != "" {
+				return val
+			}
+		}
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !ojson.ValidBytes(trimmed) {
+		return ""
+	}
+	for _, path := range []string{"session_id", "prompt_cache_key", "conversation_id", "metadata.session_id"} {
+		if res := ojson.GetBytes(trimmed, path); res.Exists() && res.Type == ojson.String {
+			if val := strings.TrimSpace(res.String()); val != "" {
+				return val
+			}
+		}
+	}
+	if userID := ojson.GetBytes(trimmed, "metadata.user_id"); userID.Exists() && userID.Type == ojson.String {
+		if _, after, ok := strings.Cut(userID.String(), "_session_"); ok {
+			if val := strings.TrimSpace(after); val != "" {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+func extractUpstreamRawDataSessionKeyFromRecord(raw []byte) string {
+	if len(raw) == 0 || !ojson.ValidBytes(raw) {
+		return ""
+	}
+	var headers http.Header
+	if hdrRes := ojson.GetBytes(raw, "request.headers"); hdrRes.Exists() && hdrRes.IsObject() {
+		headers = make(http.Header)
+		hdrRes.ForEach(func(key, val ojson.Result) bool {
+			if val.IsArray() {
+				for _, elem := range val.Array() {
+					if elem.Type == ojson.String {
+						headers.Add(key.String(), elem.String())
+					}
+				}
+			} else if val.Type == ojson.String {
+				headers.Add(key.String(), val.String())
+			}
+			return true
+		})
+	}
+	var body []byte
+	if bodyRes := ojson.GetBytes(raw, "request.body"); bodyRes.Exists() && bodyRes.IsObject() {
+		body = []byte(bodyRes.Raw)
+	}
+	return extractUpstreamRawDataSessionKey(headers, body)
+}
+
+// isUpstreamRawDataProbeRequest identifies synthetic health-check/ping probes
+// (such as external 5-minute `{"messages":[{"role":"user","content":"hi"}],"max_tokens":16}`
+// checks) so they do not pollute captured upstream rawdata samples.
+func isUpstreamRawDataProbeRequest(reqBody []byte) bool {
+	trimmed := bytes.TrimSpace(reqBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !ojson.ValidBytes(trimmed) {
+		return false
+	}
+	if tools := ojson.GetBytes(trimmed, "tools"); tools.Exists() && tools.IsArray() && len(tools.Array()) > 0 {
+		return false
+	}
+	for _, sysPath := range []string{"system", "instructions", "systemInstruction", "system_instruction", "previous_response_id"} {
+		res := ojson.GetBytes(trimmed, sysPath)
+		if !res.Exists() || res.Type == ojson.Null {
+			continue
+		}
+		if res.Type == ojson.String && strings.TrimSpace(res.String()) != "" {
+			return false
+		}
+		if (res.IsArray() && len(res.Array()) > 0) || (res.IsObject() && len(strings.TrimSpace(res.Raw)) > 2) {
+			return false
+		}
+	}
+
+	var maxTokens int64
+	for _, tokPath := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig.maxOutputTokens", "generation_config.max_output_tokens"} {
+		if res := ojson.GetBytes(trimmed, tokPath); res.Exists() && res.Type == ojson.Number && res.Int() > 0 {
+			maxTokens = res.Int()
+			break
+		}
+	}
+
+	var promptText string
+	var singleTurn bool
+	switch {
+	case ojson.GetBytes(trimmed, "messages").IsArray():
+		items := ojson.GetBytes(trimmed, "messages").Array()
+		if len(items) == 1 {
+			role := strings.ToLower(strings.TrimSpace(items[0].Get("role").String()))
+			if role == "" || role == "user" {
+				content := items[0].Get("content")
+				if content.Type == ojson.String {
+					promptText = content.String()
+					singleTurn = true
+				} else if content.IsArray() {
+					parts := content.Array()
+					if len(parts) == 1 {
+						partType := strings.ToLower(strings.TrimSpace(parts[0].Get("type").String()))
+						if partType == "" || partType == "text" || partType == "input_text" {
+							if txt := parts[0].Get("text"); txt.Type == ojson.String {
+								promptText = txt.String()
+								singleTurn = true
+							}
+						}
+					}
+				}
+			}
+		}
+	case ojson.GetBytes(trimmed, "input").Exists():
+		inp := ojson.GetBytes(trimmed, "input")
+		if inp.Type == ojson.String {
+			promptText = inp.String()
+			singleTurn = true
+		} else if inp.IsArray() {
+			items := inp.Array()
+			if len(items) == 1 {
+				role := strings.ToLower(strings.TrimSpace(items[0].Get("role").String()))
+				if role == "" || role == "user" {
+					content := items[0].Get("content")
+					if content.Type == ojson.String {
+						promptText = content.String()
+						singleTurn = true
+					} else if content.IsArray() {
+						parts := content.Array()
+						if len(parts) == 1 {
+							partType := strings.ToLower(strings.TrimSpace(parts[0].Get("type").String()))
+							if partType == "" || partType == "text" || partType == "input_text" {
+								if txt := parts[0].Get("text"); txt.Type == ojson.String {
+									promptText = txt.String()
+									singleTurn = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	case ojson.GetBytes(trimmed, "contents").IsArray():
+		items := ojson.GetBytes(trimmed, "contents").Array()
+		if len(items) == 1 {
+			role := strings.ToLower(strings.TrimSpace(items[0].Get("role").String()))
+			if role == "" || role == "user" {
+				parts := items[0].Get("parts").Array()
+				if len(parts) == 1 && !parts[0].Get("inlineData").Exists() && !parts[0].Get("fileData").Exists() && !parts[0].Get("functionCall").Exists() && !parts[0].Get("functionResponse").Exists() {
+					if txt := parts[0].Get("text"); txt.Type == ojson.String {
+						promptText = txt.String()
+						singleTurn = true
+					}
+				}
+			}
+		}
+	}
+	if !singleTurn {
+		return false
+	}
+
+	normalized := strings.ToLower(strings.TrimSpace(promptText))
+	normalized = strings.TrimRight(normalized, ".!！?？")
+	normalized = strings.TrimSpace(normalized)
+	if normalized == "" {
+		return false
+	}
+	if _, ok := rawDataExplicitProbeTexts[normalized]; ok {
+		return true
+	}
+	if maxTokens > 0 && maxTokens <= 32 {
+		if _, ok := rawDataShortProbeTexts[normalized]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// hasValidRawDataStreamSequence verifies that an SSE stream has valid JSON data
+// frames and strictly contiguous sequence_number values (0, 1, 2, ...) whenever
+// sequence_number is present on events (e.g. OpenAI Responses streams).
+func hasValidRawDataStreamSequence(raw []byte) bool {
+	var expectedSeq int64
+	var eventData bytes.Buffer
+
+	checkPayload := func(payload []byte) bool {
+		payload = bytes.TrimSpace(payload)
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+			return true
+		}
+		if payload[0] == '{' || payload[0] == '[' {
+			if !ojson.ValidBytes(payload) {
+				return false
+			}
+			seqVal := ojson.GetBytes(payload, "sequence_number")
+			if seqVal.Exists() {
+				if seqVal.Type != ojson.Number || seqVal.Int() != expectedSeq {
+					return false
+				}
+				expectedSeq++
+			}
+		}
+		return true
+	}
+
+	for line := range bytes.SplitSeq(raw, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(bytes.TrimSpace(line)) == 0 {
+			if eventData.Len() > 0 {
+				if !checkPayload(eventData.Bytes()) {
+					return false
+				}
+				eventData.Reset()
+			}
+			continue
+		}
+		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			data = bytes.TrimPrefix(data, []byte(" "))
+			if eventData.Len() > 0 {
+				eventData.WriteByte('\n')
+			}
+			eventData.Write(data)
+		}
+	}
+	if eventData.Len() > 0 {
+		return checkPayload(eventData.Bytes())
+	}
+	return true
+}
+
+// hasValidRawDataWSFrames verifies that captured WebSocket frames are valid
+// JSON when structured and carry strictly contiguous sequence_number values
+// (0, 1, 2, ...) whenever sequence_number is present.
+func hasValidRawDataWSFrames(frames [][]byte) bool {
+	var expectedSeq int64
+	for _, frame := range frames {
+		trimmed := bytes.TrimSpace(frame)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			if !ojson.ValidBytes(trimmed) {
+				return false
+			}
+			seqVal := ojson.GetBytes(trimmed, "sequence_number")
+			if seqVal.Exists() {
+				if seqVal.Type != ojson.Number || seqVal.Int() != expectedSeq {
+					return false
+				}
+				expectedSeq++
+			}
+		}
+	}
+	return true
 }
