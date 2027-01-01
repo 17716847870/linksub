@@ -42,19 +42,6 @@ func TestUpstreamRawDataModelMatching(t *testing.T) {
 		{name: "gpt-6.2-sol", origin: "gpt-6.2-sol", wantKey: "gpt-6.2-sol", wantOK: true},
 		{name: "gpt-6.1-sol", origin: "gpt-6.1-sol", wantKey: "gpt-6.1-sol", wantOK: true},
 		{name: "gpt-6.3-astra", origin: "gpt-6.3-astra", wantKey: "gpt-6.3-astra", wantOK: true},
-		{name: "fable 5 alias", origin: "Fable5", wantKey: "claude-fable-5", wantOK: true},
-		{name: "fable 5 server", origin: "claude-fable-5", wantKey: "claude-fable-5", wantOK: true},
-		{name: "fable 5.1 alias", origin: "Fable5.1", wantKey: "claude-fable-5-1", wantOK: true},
-		{name: "fable 5.1 server", origin: "claude-fable-5-1", wantKey: "claude-fable-5-1", wantOK: true},
-		{name: "fable 5.2 alias", origin: "Fable5.2", wantKey: "claude-fable-5-2", wantOK: true},
-		{name: "fable 5.2 server", origin: "claude-fable-5-2", wantKey: "claude-fable-5-2", wantOK: true},
-		{name: "opus 5 alias", origin: "Opus5", wantKey: "claude-opus-5", wantOK: true},
-		{name: "opus 5 server", origin: "claude-opus-5", wantKey: "claude-opus-5", wantOK: true},
-		{name: "opus 5.5 alias", origin: "Opus5.5", wantKey: "claude-opus-5-5", wantOK: true},
-		{name: "opus 5.5 prefixed", origin: "anthropic/claude-opus-5.5", wantKey: "claude-opus-5-5", wantOK: true},
-		{name: "opus 5.5 server", origin: "claude-opus-5-5", wantKey: "claude-opus-5-5", wantOK: true},
-		{name: "opus 5.6 alias", origin: "Opus5.6", wantKey: "claude-opus-5-6", wantOK: true},
-		{name: "opus 5.6 server", origin: "claude-opus-5-6", wantKey: "claude-opus-5-6", wantOK: true},
 		{name: "gemini carbon alias", origin: "Gemini carbon", wantKey: "gemini-4-carbon", wantOK: true},
 		{name: "gemini carbon server", origin: "gemini-4-carbon", wantKey: "gemini-4-carbon", wantOK: true},
 		{name: "gemini carbon tagged high", origin: "[官逆]gemini-4-carbon-high", wantKey: "gemini-4-carbon", wantOK: true},
@@ -62,13 +49,15 @@ func TestUpstreamRawDataModelMatching(t *testing.T) {
 		{name: "gemini neon alias", origin: "Gemini neon", wantKey: "gemini-4-neon", wantOK: true},
 		{name: "gemini neon server", origin: "gemini-4-neon", wantKey: "gemini-4-neon", wantOK: true},
 		{name: "gemini neon tagged medium", origin: "[官逆]gemini-4-neon-medium", wantKey: "gemini-4-neon", wantOK: true},
-		// Non-matching models must be excluded.
+		// Non-matching models (including Claude models) must be excluded by default.
+		{name: "exclude claude-opus-5", origin: "claude-opus-5", wantOK: false},
+		{name: "exclude claude-opus-5-5", origin: "claude-opus-5-5", wantOK: false},
+		{name: "exclude claude-opus-5-6", origin: "claude-opus-5-6", wantOK: false},
+		{name: "exclude claude-fable-5", origin: "claude-fable-5", wantOK: false},
+		{name: "exclude claude-fable-5-1", origin: "claude-fable-5-1", wantOK: false},
+		{name: "exclude claude-fable-5-2", origin: "claude-fable-5-2", wantOK: false},
 		{name: "exclude gpt-6-sol", origin: "gpt-6-sol", wantOK: false},
 		{name: "exclude sonnet-5", origin: "claude-sonnet-5", wantOK: false},
-		{name: "exclude sonnet-5-5", origin: "claude-sonnet-5-5", wantOK: false},
-		{name: "exclude sonnet-5-6", origin: "claude-sonnet-5-6", wantOK: false},
-		{name: "exclude fable-5-3", origin: "claude-fable-5-3", wantOK: false},
-		{name: "exclude opus-5-1", origin: "claude-opus-5-1", wantOK: false},
 		{name: "exclude gemini-4-argon", origin: "[官逆]gemini-4-argon-high", wantOK: false},
 		{name: "exclude gemini-4-hydrogen", origin: "gemini-4-hydrogen", wantOK: false},
 		{name: "exclude gemini-helium", origin: "gemini-helium", wantOK: false},
@@ -95,17 +84,17 @@ func TestUpstreamRawDataHTTPCapturePreservesRawFieldsAndRedactsAPIKeys(t *testin
 	t.Cleanup(restore)
 
 	const secretKey = "sk-live-super-secret-upstream-key-987654"
-	const reqJSON = `{"model":"claude-opus-5-6","messages":[{"role":"user","content":"Email me at alice@example.com phone 13800138000"}],"metadata":{"custom_field":"keep-me"},"max_tokens":128}`
-	const respJSON = `{"id":"msg_123","type":"message","model":"claude-opus-5-6-20261101","content":[{"type":"text","text":"Reply to alice@example.com"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":8},"upstream_extra":{"trace":42}}`
+	const reqJSON = `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"Email me at alice@example.com phone 13800138000"}],"metadata":{"custom_field":"keep-me"},"max_tokens":128}`
+	const respJSON = `{"id":"msg_123","type":"message","model":"gpt-6.2-sol-20261101","content":[{"type":"text","text":"Reply to alice@example.com"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":8},"upstream_extra":{"trace":42}}`
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Set(common.RequestIdKey, "req-json-001")
 	info := &relaycommon.RelayInfo{
-		OriginModelName: "claude-opus-5-6",
+		OriginModelName: "gpt-6.2-sol",
 		ChannelMeta: &relaycommon.ChannelMeta{
 			ChannelId:         168,
 			ChannelType:       constant.ChannelTypeSub2API,
-			UpstreamModelName: "claude-opus-5-6",
+			UpstreamModelName: "gpt-6.2-sol",
 			ApiKey:            secretKey,
 		},
 	}
@@ -232,10 +221,10 @@ func TestUpstreamRawDataHTTPCapturePreservesRawFieldsAndRedactsAPIKeys(t *testin
 	nonStreamRaw := byReqID["req-json-001"]
 	require.NotEmpty(t, nonStreamRaw)
 	assert.Equal(t, "http", ojson.GetBytes(nonStreamRaw, "transport").Str)
-	assert.Equal(t, "claude-opus-5-6", ojson.GetBytes(nonStreamRaw, "matched_model").Str)
+	assert.Equal(t, "gpt-6.2-sol", ojson.GetBytes(nonStreamRaw, "matched_model").Str)
 	assert.Equal(t, "keep-me", ojson.GetBytes(nonStreamRaw, "request.body.metadata.custom_field").Str)
 	assert.Equal(t, "Email me at alice@example.com phone 13800138000", ojson.GetBytes(nonStreamRaw, "request.body.messages.0.content").Str)
-	assert.Equal(t, "claude-opus-5-6-20261101", ojson.GetBytes(nonStreamRaw, "response.body.model").Str)
+	assert.Equal(t, "gpt-6.2-sol-20261101", ojson.GetBytes(nonStreamRaw, "response.body.model").Str)
 	assert.Equal(t, int64(42), ojson.GetBytes(nonStreamRaw, "response.body.upstream_extra.trace").Int())
 	assert.Equal(t, upstreamRawDataRedacted, ojson.GetBytes(nonStreamRaw, "request.headers.Authorization.0").Str)
 	assert.Equal(t, upstreamRawDataRedacted, ojson.GetBytes(nonStreamRaw, "request.headers.X-Api-Key.0").Str)
@@ -341,7 +330,7 @@ func TestUpstreamRawDataCapsConcurrencyErrorsAndRestartSeeding(t *testing.T) {
 	})
 
 	// Concurrent captures across 3 target models: per-model cap = 2, total cap = 5.
-	models := []string{"gpt-6-astra", "claude-fable-5-2", "gemini-4-carbon"}
+	models := []string{"gpt-6-astra", "gpt-6.2-astra", "gemini-4-carbon"}
 	var wg sync.WaitGroup
 	for _, m := range models {
 		for range 8 {
@@ -417,4 +406,275 @@ func TestUpstreamRawDataCapsConcurrencyErrorsAndRestartSeeding(t *testing.T) {
 	entriesAfterRestart, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Len(t, entriesAfterRestart, 6)
+}
+
+func TestUpstreamRawDataStreamSequenceIntegrityAndPrematureClose(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
+		Enabled:       true,
+		Dir:           dir,
+		MaxFiles:      3,
+		MaxPerModel:   3,
+		IncludeErrors: false,
+	})
+	t.Cleanup(restore)
+
+	captureStream := func(reqID, sseBody string, readToEOF bool) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set(common.RequestIdKey, reqID)
+		req, err := http.NewRequest(http.MethodPost, "https://api.example.com/v1/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true,"input":"explain quicksort"}`))
+		require.NoError(t, err)
+		cap := BeginUpstreamRawDataHTTP(c, req, &relaycommon.RelayInfo{
+			OriginModelName: "gpt-6.3-astra",
+			IsStream:        true,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+		})
+		require.NotNil(t, cap)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+		cap.AttachResponse(resp)
+		if readToEOF {
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+		} else {
+			buf := make([]byte, 32)
+			_, _ = resp.Body.Read(buf)
+		}
+		require.NoError(t, resp.Body.Close())
+	}
+
+	// 1. Sequence skip (1 -> 3, missing 2) must be rejected and release its slot.
+	skippedSSE := "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n" +
+		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"sequence_number\":1}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3}\n\n"
+	captureStream("req-seq-skip", skippedSSE, true)
+
+	// 2. Out-of-order keepalive (2 -> 0 -> 1 -> 3) must be rejected and release its slot.
+	outOfOrderSSE := "event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":2}\n\n" +
+		"event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n" +
+		"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":1}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3}\n\n"
+	captureStream("req-seq-ooo", outOfOrderSSE, true)
+
+	// 3. Premature close before EOF must be rejected and release its slot.
+	validSSE := "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n" +
+		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"sequence_number\":1}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2}\n\n"
+	captureStream("req-premature-close", validSSE, false)
+
+	// 4. WebSocket stream with sequence skip (0 -> 2) must be rejected and release its slot.
+	cWS, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cWS.Set(common.RequestIdKey, "req-ws-skip")
+	wsCap := BeginUpstreamRawDataWS(cWS, &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6.3-astra",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6.3-astra"},
+	}, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":"write tests"}`))
+	require.NotNil(t, wsCap)
+	wsCap.AddFrame([]byte(`{"type":"response.created","sequence_number":0}`))
+	wsCap.AddFrame([]byte(`{"type":"response.completed","sequence_number":2}`))
+	wsCap.Finish(true)
+
+	// 5. Valid contiguous SSE stream (0, 1, 2) must succeed and be persisted.
+	captureStream("req-seq-valid", validSSE, true)
+
+	flush()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	raw, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	require.NoError(t, err)
+	assert.Equal(t, "req-seq-valid", ojson.GetBytes(raw, "request_id").Str)
+}
+
+func TestUpstreamRawDataSessionCapAndRestartSeeding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
+		Enabled:       true,
+		Dir:           dir,
+		MaxFiles:      10,
+		MaxPerModel:   5,
+		MaxPerSession: 1,
+	})
+
+	sendReq := func(reqID, model string, headers map[string]string, body string, useTee bool) bool {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set(common.RequestIdKey, reqID)
+		var bodyReader io.Reader = strings.NewReader(body)
+		if useTee {
+			bodyReader = io.NopCloser(strings.NewReader(body))
+		}
+		req, err := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", bodyReader)
+		require.NoError(t, err)
+		if useTee {
+			req.GetBody = nil
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		cap := BeginUpstreamRawDataHTTP(c, req, &relaycommon.RelayInfo{
+			OriginModelName: model,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: model},
+		})
+		if cap == nil {
+			return false
+		}
+		if useTee {
+			_, err = io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.NoError(t, req.Body.Close())
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"ok","model":"` + model + `"}`)),
+		}
+		cap.AttachResponse(resp)
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		return true
+	}
+
+	const sharedSession = "b1a7e0d9-2c29-4eb2-b693-6d5263d08dd3"
+	// Same X-Claude-Code-Session-Id across 3 GPT models: only the first must be captured.
+	assert.True(t, sendReq("req-s1-sol", "gpt-6.2-sol", map[string]string{"X-Claude-Code-Session-Id": sharedSession}, `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"refactor auth"}]}`, false))
+	assert.False(t, sendReq("req-s1-astra62", "gpt-6.2-astra", map[string]string{"X-Claude-Code-Session-Id": sharedSession}, `{"model":"gpt-6.2-astra","messages":[{"role":"user","content":"security check"}]}`, false))
+	assert.False(t, sendReq("req-s1-astra6", "gpt-6-astra", map[string]string{"X-Claude-Code-Session-Id": sharedSession}, `{"model":"gpt-6-astra","messages":[{"role":"user","content":"summarize page"}]}`, false))
+
+	// Body prompt_cache_key session cap across both GetBody and reqTee paths.
+	assert.True(t, sendReq("req-pck-1", "gpt-6.3-astra", nil, `{"model":"gpt-6.3-astra","prompt_cache_key":"ses_abc","input":"first turn"}`, false))
+	assert.False(t, sendReq("req-pck-2", "gpt-6.3-astra", nil, `{"model":"gpt-6.3-astra","prompt_cache_key":"ses_abc","input":"second turn"}`, false))
+	// reqTee path reserves initially and drops on finish when body session is already seen.
+	assert.True(t, sendReq("req-pck-3-tee", "gpt-6.3-astra", nil, `{"model":"gpt-6.3-astra","prompt_cache_key":"ses_abc","input":"third turn"}`, true))
+
+	flush()
+	restore()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+
+	// Restarting must seed session counts from existing JSON files on disk.
+	flush2, restore2 := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
+		Enabled:       true,
+		Dir:           dir,
+		MaxFiles:      10,
+		MaxPerModel:   5,
+		MaxPerSession: 1,
+	})
+	t.Cleanup(restore2)
+
+	assert.False(t, sendReq("req-s1-after-restart", "gpt-6-astra", map[string]string{"X-Claude-Code-Session-Id": sharedSession}, `{"model":"gpt-6-astra","messages":[{"role":"user","content":"after restart"}]}`, false))
+	assert.False(t, sendReq("req-pck-after-restart", "gpt-6.3-astra", nil, `{"model":"gpt-6.3-astra","prompt_cache_key":"ses_abc","input":"after restart"}`, false))
+	assert.True(t, sendReq("req-new-session", "gpt-6-astra", map[string]string{"X-Claude-Code-Session-Id": "fresh-session-id"}, `{"model":"gpt-6-astra","messages":[{"role":"user","content":"different user session"}]}`, false))
+
+	flush2()
+
+	entriesAfter, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entriesAfter, 3)
+}
+
+func TestUpstreamRawDataFiltersProbesAndContextChannelTests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	flush, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
+		Enabled:       true,
+		Dir:           dir,
+		MaxFiles:      10,
+		MaxPerModel:   5,
+		IncludeProbes: false,
+	})
+	t.Cleanup(restore)
+
+	// External periodic health-check probe: {"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":16}.
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantDrop bool
+	}{
+		{
+			name:     "chat hi max_tokens 16 probe",
+			body:     `{"model":"gpt-6-astra","messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":16}`,
+			wantDrop: true,
+		},
+		{
+			name:     "responses hi max_output_tokens 16 probe",
+			body:     `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hi"}],"max_output_tokens":16}`,
+			wantDrop: true,
+		},
+		{
+			name:     "explicit ping probe without max_tokens",
+			body:     `{"model":"gpt-6-astra","messages":[{"role":"user","content":"ping"}],"stream":false}`,
+			wantDrop: true,
+		},
+		{
+			name:     "gemini hi maxOutputTokens 16 probe",
+			body:     `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}`,
+			wantDrop: true,
+		},
+		{
+			name:     "real user request with normal max_tokens",
+			body:     `{"model":"gpt-6-astra","messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4096}`,
+			wantDrop: false,
+		},
+		{
+			name:     "real request with tools even if short prompt",
+			body:     `{"model":"gpt-6-astra","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"max_tokens":16}`,
+			wantDrop: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.wantDrop, isUpstreamRawDataProbeRequest([]byte(tc.body)))
+		})
+	}
+
+	// Verify BeginUpstreamRawDataHTTP skips probes (both GetBody and tee paths) and ContextKeyIsChannelTest.
+	cCtxTest, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(cCtxTest, constant.ContextKeyIsChannelTest, true)
+	reqCtxTest, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-astra","messages":[{"role":"user","content":"real question"}]}`))
+	assert.Nil(t, BeginUpstreamRawDataHTTP(cCtxTest, reqCtxTest, &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6-astra",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6-astra"},
+	}))
+
+	cProbe, _ := gin.CreateTestContext(httptest.NewRecorder())
+	reqProbe, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-astra","messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":16}`))
+	assert.Nil(t, BeginUpstreamRawDataHTTP(cProbe, reqProbe, &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6-astra",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6-astra"},
+	}))
+
+	// Tee path probe must also be dropped in finish() without writing a file.
+	cTeeProbe, _ := gin.CreateTestContext(httptest.NewRecorder())
+	reqTeeProbe, _ := http.NewRequest(http.MethodPost, "https://api.example.com/v1/chat/completions", io.NopCloser(strings.NewReader(`{"model":"gpt-6-astra","messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":16}`)))
+	reqTeeProbe.GetBody = nil
+	teeCap := BeginUpstreamRawDataHTTP(cTeeProbe, reqTeeProbe, &relaycommon.RelayInfo{
+		OriginModelName: "gpt-6-astra",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6-astra"},
+	})
+	require.NotNil(t, teeCap)
+	_, err := io.ReadAll(reqTeeProbe.Body)
+	require.NoError(t, err)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"Hi!"}}]}`)),
+	}
+	teeCap.AttachResponse(resp)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	flush()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
 }
