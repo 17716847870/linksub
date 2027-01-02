@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -126,6 +127,7 @@ var (
 
 type UpstreamRawDataConfig struct {
 	Enabled          bool
+	StorageMode      string
 	Dir              string
 	MaxFiles         int
 	MaxPerModel      int
@@ -135,6 +137,8 @@ type UpstreamRawDataConfig struct {
 	IncludeProbes    bool
 	IncludeNonStream bool
 	Models           []string
+	JSONL            UpstreamRawDataJSONLConfig
+	S3               UpstreamRawDataS3Config
 }
 
 type upstreamRawDataRecord struct {
@@ -168,19 +172,22 @@ type upstreamRawDataResponse struct {
 }
 
 type upstreamRawDataWriteJob struct {
-	filename string
-	record   upstreamRawDataRecord
+	canonicalModel string
+	filename       string
+	record         upstreamRawDataRecord
 }
 
 type upstreamRawDataRecorder struct {
-	cfg           UpstreamRawDataConfig
-	allowedModels map[string]string
-
 	mu              sync.Mutex
+	cfg             UpstreamRawDataConfig
+	allowedModels   map[string]string
 	reservedTotal   int
 	reservedModel   map[string]int
 	reservedSession map[string]int
 	fileSeq         atomic.Uint64
+
+	s3Client *rawDataS3Client
+	jsonl    *upstreamRawDataJSONLManager
 
 	closed   bool
 	jobs     chan upstreamRawDataWriteJob
@@ -195,6 +202,10 @@ var (
 func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 	defaultEnabled := flag.Lookup("test.v") == nil
 	enabled := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_ENABLED", defaultEnabled)
+	storageMode := strings.ToLower(strings.TrimSpace(common.GetEnvOrDefaultString("UPSTREAM_RAWDATA_STORAGE_MODE", UpstreamRawDataStorageModeJSONL)))
+	if storageMode != UpstreamRawDataStorageModeJSON && storageMode != UpstreamRawDataStorageModeJSONL {
+		storageMode = UpstreamRawDataStorageModeJSONL
+	}
 	dir := strings.TrimSpace(common.GetEnvOrDefaultString("UPSTREAM_RAWDATA_DIR", ""))
 	if dir == "" {
 		if info, err := os.Stat("/data"); err == nil && info.IsDir() {
@@ -205,7 +216,11 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 			dir = filepath.Join(".", "logs", "upstream_rawdata")
 		}
 	}
-	maxFiles := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_FILES", defaultUpstreamRawDataMaxFiles)
+	defaultMaxFiles := defaultUpstreamRawDataMaxFiles
+	if storageMode == UpstreamRawDataStorageModeJSONL {
+		defaultMaxFiles = 0
+	}
+	maxFiles := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_FILES", defaultMaxFiles)
 	maxPerModel := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_PER_MODEL", defaultUpstreamRawDataMaxPerModel)
 	maxPerSession := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_PER_SESSION", defaultUpstreamRawDataMaxPerSession)
 	maxBodyMB := common.GetEnvOrDefault("UPSTREAM_RAWDATA_MAX_BODY_MB", defaultUpstreamRawDataMaxBodyMB)
@@ -216,6 +231,16 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 	includeProbes := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_PROBES", false)
 	includeNonStream := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_INCLUDE_NON_STREAM", false)
 
+	maxFileGB := common.GetEnvOrDefault("UPSTREAM_RAWDATA_JSONL_MAX_GB", defaultUpstreamRawDataMaxFileSizeGB)
+	if maxFileGB <= 0 {
+		maxFileGB = defaultUpstreamRawDataMaxFileSizeGB
+	}
+	tz := strings.TrimSpace(common.GetEnvOrDefaultString("UPSTREAM_RAWDATA_TIMEZONE", defaultUpstreamRawDataTimezone))
+	if tz == "" {
+		tz = defaultUpstreamRawDataTimezone
+	}
+	deleteLocal := common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_DELETE_LOCAL_AFTER_UPLOAD", true)
+
 	var models []string
 	if rawModels := strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_MODELS")); rawModels != "" {
 		for item := range strings.SplitSeq(rawModels, ",") {
@@ -225,8 +250,25 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 		}
 	}
 
+	s3Cfg := UpstreamRawDataS3Config{
+		Enabled:         common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_S3_ENABLED", false),
+		DryRun:          common.GetEnvOrDefaultBool("UPSTREAM_RAWDATA_S3_DRY_RUN", false),
+		Provider:        strings.TrimSpace(common.GetEnvOrDefaultString("UPSTREAM_RAWDATA_S3_PROVIDER", defaultUpstreamRawDataS3Provider)),
+		Bucket:          strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_BUCKET")),
+		Region:          strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_REGION")),
+		Endpoint:        strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_ENDPOINT")),
+		Prefix:          strings.Trim(strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_PREFIX")), "/"),
+		AccessKeyID:     strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_ACCESS_KEY_ID")),
+		SecretAccessKey: strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_SECRET_ACCESS_KEY")),
+		SessionToken:    strings.TrimSpace(os.Getenv("UPSTREAM_RAWDATA_S3_SESSION_TOKEN")),
+	}
+	if s3Cfg.Provider == "" {
+		s3Cfg.Provider = defaultUpstreamRawDataS3Provider
+	}
+
 	return UpstreamRawDataConfig{
 		Enabled:          enabled,
+		StorageMode:      storageMode,
 		Dir:              dir,
 		MaxFiles:         maxFiles,
 		MaxPerModel:      maxPerModel,
@@ -236,40 +278,67 @@ func loadUpstreamRawDataConfigFromEnv() UpstreamRawDataConfig {
 		IncludeProbes:    includeProbes,
 		IncludeNonStream: includeNonStream,
 		Models:           models,
+		JSONL: UpstreamRawDataJSONLConfig{
+			MaxFileSizeBytes:       int64(maxFileGB) * 1024 * 1024 * 1024,
+			Timezone:               tz,
+			DeleteLocalAfterUpload: deleteLocal,
+		},
+		S3: s3Cfg,
 	}
+}
+
+func buildAllowedModelsMap(models []string) map[string]string {
+	allowed := make(map[string]string, len(defaultUpstreamRawDataCanonicalModels))
+	if len(models) == 0 {
+		for alias, canonical := range defaultUpstreamRawDataCanonicalModels {
+			allowed[alias] = canonical
+		}
+		return allowed
+	}
+	for _, raw := range models {
+		norm := normalizeUpstreamRawDataModel(raw)
+		if norm == "" {
+			continue
+		}
+		canonical := norm
+		if known, ok := defaultUpstreamRawDataCanonicalModels[norm]; ok {
+			canonical = known
+		}
+		allowed[norm] = canonical
+		allowed[strings.ToLower(strings.TrimSpace(raw))] = canonical
+	}
+	return allowed
 }
 
 func newUpstreamRawDataRecorder(cfg UpstreamRawDataConfig) *upstreamRawDataRecorder {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultUpstreamRawDataMaxBodyMB * 1024 * 1024
 	}
-	allowed := make(map[string]string, len(defaultUpstreamRawDataCanonicalModels))
-	if len(cfg.Models) == 0 {
-		for alias, canonical := range defaultUpstreamRawDataCanonicalModels {
-			allowed[alias] = canonical
-		}
-	} else {
-		for _, raw := range cfg.Models {
-			norm := normalizeUpstreamRawDataModel(raw)
-			if norm == "" {
-				continue
-			}
-			canonical := norm
-			if known, ok := defaultUpstreamRawDataCanonicalModels[norm]; ok {
-				canonical = known
-			}
-			allowed[norm] = canonical
-			allowed[strings.ToLower(strings.TrimSpace(raw))] = canonical
-		}
+	if cfg.StorageMode == "" {
+		cfg.StorageMode = UpstreamRawDataStorageModeJSON
+	}
+	if cfg.JSONL.MaxFileSizeBytes <= 0 {
+		cfg.JSONL.MaxFileSizeBytes = defaultUpstreamRawDataMaxFileSizeBytes
+	}
+	if strings.TrimSpace(cfg.JSONL.Timezone) == "" {
+		cfg.JSONL.Timezone = defaultUpstreamRawDataTimezone
+	}
+	if strings.TrimSpace(cfg.S3.Provider) == "" {
+		cfg.S3.Provider = defaultUpstreamRawDataS3Provider
 	}
 
+	s3Client := newRawDataS3Client()
 	rec := &upstreamRawDataRecorder{
 		cfg:             cfg,
-		allowedModels:   allowed,
+		allowedModels:   buildAllowedModelsMap(cfg.Models),
 		reservedModel:   make(map[string]int),
 		reservedSession: make(map[string]int),
+		s3Client:        s3Client,
 	}
-	if cfg.Enabled && cfg.Dir != "" {
+	if cfg.StorageMode == UpstreamRawDataStorageModeJSONL && cfg.Dir != "" {
+		rec.jsonl = newUpstreamRawDataJSONLManager(cfg.Dir, cfg.JSONL, cfg.S3, s3Client)
+	}
+	if cfg.Enabled && cfg.Dir != "" && cfg.StorageMode == UpstreamRawDataStorageModeJSON {
 		rec.seedExistingCounts()
 	}
 	return rec
@@ -346,29 +415,162 @@ func (r *upstreamRawDataRecorder) seedExistingCounts() {
 	}
 }
 
+func (r *upstreamRawDataRecorder) configSnapshot() UpstreamRawDataConfig {
+	r.mu.Lock()
+	cfg := r.cfg
+	if len(r.cfg.Models) > 0 {
+		cfg.Models = slices.Clone(r.cfg.Models)
+	}
+	r.mu.Unlock()
+	return cfg
+}
+
+func (r *upstreamRawDataRecorder) updateConfigInPlace(cfg UpstreamRawDataConfig) {
+	r.mu.Lock()
+	r.cfg = cfg
+	r.allowedModels = buildAllowedModelsMap(cfg.Models)
+	jsonl := r.jsonl
+	r.mu.Unlock()
+	if jsonl != nil {
+		jsonl.updateSettings(cfg.JSONL, cfg.S3)
+	}
+}
+
+func (r *upstreamRawDataRecorder) statusView() UpstreamRawDataStatusView {
+	cfg := r.configSnapshot()
+
+	displayModels := cfg.Models
+	if len(displayModels) == 0 {
+		seen := make(map[string]struct{}, len(defaultUpstreamRawDataCanonicalModels))
+		for _, canonical := range defaultUpstreamRawDataCanonicalModels {
+			if _, ok := seen[canonical]; !ok {
+				seen[canonical] = struct{}{}
+				displayModels = append(displayModels, canonical)
+			}
+		}
+		slices.Sort(displayModels)
+	}
+
+	maxBodyMB := cfg.MaxBodyBytes / (1024 * 1024)
+	if maxBodyMB <= 0 {
+		maxBodyMB = defaultUpstreamRawDataMaxBodyMB
+	}
+	maxFileBytes := cfg.JSONL.MaxFileSizeBytes
+	if maxFileBytes <= 0 {
+		maxFileBytes = defaultUpstreamRawDataMaxFileSizeBytes
+	}
+
+	cfgView := UpstreamRawDataConfigView{
+		Enabled:                cfg.Enabled,
+		StorageMode:            cfg.StorageMode,
+		Dir:                    cfg.Dir,
+		MaxFiles:               cfg.MaxFiles,
+		MaxPerModel:            cfg.MaxPerModel,
+		MaxPerSession:          cfg.MaxPerSession,
+		MaxBodyMB:              maxBodyMB,
+		IncludeErrors:          cfg.IncludeErrors,
+		IncludeProbes:          cfg.IncludeProbes,
+		IncludeNonStream:       cfg.IncludeNonStream,
+		Models:                 displayModels,
+		MaxFileSizeGB:          float64(maxFileBytes) / (1024 * 1024 * 1024),
+		MaxFileSizeBytes:       maxFileBytes,
+		Timezone:               cfg.JSONL.Timezone,
+		DeleteLocalAfterUpload: cfg.JSONL.DeleteLocalAfterUpload,
+		S3Enabled:              cfg.S3.Enabled,
+		S3DryRun:               cfg.S3.DryRun,
+		S3Provider:             cfg.S3.Provider,
+		S3Bucket:               cfg.S3.Bucket,
+		S3Region:               cfg.S3.Region,
+		S3Endpoint:             cfg.S3.Endpoint,
+		S3Prefix:               cfg.S3.Prefix,
+		S3AccessKeyID:          cfg.S3.AccessKeyID,
+		HasSecretAccessKey:     strings.TrimSpace(cfg.S3.SecretAccessKey) != "",
+		HasSessionToken:        strings.TrimSpace(cfg.S3.SessionToken) != "",
+	}
+
+	var summary UpstreamRawDataSummaryView
+	var buffers []UpstreamRawDataActiveBufferView
+	var history []UpstreamRawDataUploadHistoryItem
+	if r.jsonl != nil {
+		summary, buffers, history = r.jsonl.snapshot()
+	} else {
+		buffers = []UpstreamRawDataActiveBufferView{}
+		history = []UpstreamRawDataUploadHistoryItem{}
+	}
+
+	if cfg.Dir != "" {
+		if entries, err := os.ReadDir(cfg.Dir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+					summary.LegacyJSONFiles++
+				}
+			}
+		}
+	}
+
+	loc, err := time.LoadLocation(cfg.JSONL.Timezone)
+	if err != nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	now := time.Now().In(loc)
+	dateStr := now.Format("2006-01-02")
+	timeStr := now.Format("150405")
+	previews := make([]UpstreamRawDataPathPreview, 0, min(len(displayModels), 4))
+	for i, modelName := range displayModels {
+		if i >= 4 {
+			break
+		}
+		safeModel := sanitizeRawDataFileSegment(modelName)
+		filename := fmt.Sprintf("%s-%s-%s.jsonl", safeModel, dateStr, timeStr)
+		objKey := BuildUpstreamRawDataS3ObjectKey(cfg.S3.Prefix, dateStr, safeModel, filename)
+		previews = append(previews, UpstreamRawDataPathPreview{
+			Model:     safeModel,
+			Date:      dateStr,
+			Filename:  filename,
+			ObjectKey: objKey,
+			S3URI:     BuildUpstreamRawDataS3URI(cfg.S3.Bucket, objKey),
+		})
+	}
+
+	return UpstreamRawDataStatusView{
+		Config:        cfgView,
+		Summary:       summary,
+		ActiveBuffers: buffers,
+		UploadHistory: history,
+		PathPreviews:  previews,
+	}
+}
+
 func (r *upstreamRawDataRecorder) flushAndClose() {
 	r.mu.Lock()
 	r.closed = true
 	jobs := r.jobs
 	r.jobs = nil
+	jsonl := r.jsonl
 	r.mu.Unlock()
 	if jobs != nil {
 		close(jobs)
 		r.workerWG.Wait()
 	}
+	if jsonl != nil {
+		jsonl.close()
+	}
 }
 
 func (r *upstreamRawDataRecorder) matchModel(originModel, upstreamModel string) (string, bool) {
+	r.mu.Lock()
+	allowed := r.allowedModels
+	r.mu.Unlock()
 	for _, candidate := range [2]string{originModel, upstreamModel} {
 		trimmed := strings.TrimSpace(candidate)
 		if trimmed == "" {
 			continue
 		}
-		if canonical, ok := r.allowedModels[strings.ToLower(trimmed)]; ok {
+		if canonical, ok := allowed[strings.ToLower(trimmed)]; ok {
 			return canonical, true
 		}
 		norm := normalizeUpstreamRawDataModel(trimmed)
-		if canonical, ok := r.allowedModels[norm]; ok {
+		if canonical, ok := allowed[norm]; ok {
 			return canonical, true
 		}
 	}
@@ -427,12 +629,15 @@ func normalizeUpstreamRawDataModel(raw string) string {
 }
 
 func (r *upstreamRawDataRecorder) tryReserve(canonicalModel, sessionKey string) bool {
-	if !r.cfg.Enabled || r.cfg.MaxFiles <= 0 {
-		return false
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.reservedTotal >= r.cfg.MaxFiles {
+	if !r.cfg.Enabled {
+		return false
+	}
+	if r.cfg.StorageMode == UpstreamRawDataStorageModeJSON && r.cfg.MaxFiles <= 0 {
+		return false
+	}
+	if r.cfg.MaxFiles > 0 && r.reservedTotal >= r.cfg.MaxFiles {
 		return false
 	}
 	if r.cfg.MaxPerModel > 0 && r.reservedModel[canonicalModel] >= r.cfg.MaxPerModel {
@@ -505,6 +710,12 @@ func (r *upstreamRawDataRecorder) enqueue(canonicalModel, sessionKey, requestID 
 		r.jobs = jobs
 		r.workerWG.Go(func() {
 			for job := range jobs {
+				if r.jsonl != nil {
+					if err := r.jsonl.appendRecord(job.canonicalModel, job.record); err != nil {
+						common.SysError(common.LogText("failed to append upstream rawdata JSONL for %s: %s", job.canonicalModel, err.Error()))
+					}
+					continue
+				}
 				if err := r.writeRecordFile(job.filename, job.record); err != nil {
 					common.SysError(common.LogText("failed to write upstream rawdata file %s: %s", job.filename, err.Error()))
 				}
@@ -513,7 +724,7 @@ func (r *upstreamRawDataRecorder) enqueue(canonicalModel, sessionKey, requestID 
 	}
 	enqueued := false
 	select {
-	case r.jobs <- upstreamRawDataWriteJob{filename: filename, record: record}:
+	case r.jobs <- upstreamRawDataWriteJob{canonicalModel: canonicalModel, filename: filename, record: record}:
 		enqueued = true
 	default:
 	}
@@ -612,10 +823,11 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 		return nil
 	}
 	rec := getUpstreamRawDataRecorder()
-	if !rec.cfg.Enabled {
+	cfg := rec.configSnapshot()
+	if !cfg.Enabled {
 		return nil
 	}
-	if !rec.cfg.IncludeNonStream && !info.IsStream {
+	if !cfg.IncludeNonStream && !info.IsStream {
 		return nil
 	}
 	canonicalModel, ok := rec.matchModel(info.OriginModelName, info.UpstreamModelName)
@@ -655,10 +867,10 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 
 	if req.GetBody != nil {
 		if rc, err := req.GetBody(); err == nil && rc != nil {
-			capture.reqBody, capture.reqTruncated = readBoundedBytes(rc, rec.cfg.MaxBodyBytes)
+			capture.reqBody, capture.reqTruncated = readBoundedBytes(rc, cfg.MaxBodyBytes)
 			_ = rc.Close()
 		}
-		if !rec.cfg.IncludeProbes && isUpstreamRawDataProbeRequest(capture.reqBody) {
+		if !cfg.IncludeProbes && isUpstreamRawDataProbeRequest(capture.reqBody) {
 			rec.release(canonicalModel, capture.sessionKey)
 			return nil
 		}
@@ -674,7 +886,7 @@ func BeginUpstreamRawDataHTTP(c *gin.Context, req *http.Request, info *relaycomm
 	} else if req.Body != nil && req.Body != http.NoBody {
 		tee := &rawDataRequestTeeReadCloser{
 			rc:       req.Body,
-			maxBytes: rec.cfg.MaxBodyBytes,
+			maxBytes: cfg.MaxBodyBytes,
 		}
 		capture.reqTee = tee
 		req.Body = tee
@@ -703,7 +915,8 @@ func (cap *UpstreamRawDataHTTPCapture) AttachResponse(resp *http.Response) {
 		cap.Cancel()
 		return
 	}
-	if !cap.recorder.cfg.IncludeErrors && resp.StatusCode >= http.StatusBadRequest {
+	cfg := cap.recorder.configSnapshot()
+	if !cfg.IncludeErrors && resp.StatusCode >= http.StatusBadRequest {
 		cap.Cancel()
 		return
 	}
@@ -715,7 +928,7 @@ func (cap *UpstreamRawDataHTTPCapture) AttachResponse(resp *http.Response) {
 
 	resp.Body = &rawDataResponseReadCloser{
 		rc:       resp.Body,
-		maxBytes: cap.recorder.cfg.MaxBodyBytes,
+		maxBytes: cfg.MaxBodyBytes,
 		onDone: func(rawResp []byte, respTruncated bool, readErr error, eof bool) {
 			cap.finish(statusCode, respHeaders, contentEncoding, contentType, rawResp, respTruncated, readErr, eof)
 		},
@@ -724,7 +937,8 @@ func (cap *UpstreamRawDataHTTPCapture) AttachResponse(resp *http.Response) {
 
 func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.Header, contentEncoding, contentType string, rawResp []byte, respTruncated bool, readErr error, eof bool) {
 	cap.doneOnce.Do(func() {
-		if !cap.recorder.cfg.IncludeErrors && readErr != nil {
+		cfg := cap.recorder.configSnapshot()
+		if !cfg.IncludeErrors && readErr != nil {
 			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}
@@ -736,7 +950,7 @@ func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.H
 		reqTruncated := cap.reqTruncated
 		if cap.reqTee != nil {
 			reqBody, reqTruncated = cap.reqTee.snapshot()
-			if !cap.recorder.cfg.IncludeProbes && isUpstreamRawDataProbeRequest(reqBody) {
+			if !cfg.IncludeProbes && isUpstreamRawDataProbeRequest(reqBody) {
 				cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 				return
 			}
@@ -751,9 +965,9 @@ func (cap *UpstreamRawDataHTTPCapture) finish(statusCode int, respHeaders http.H
 			}
 		}
 
-		decodedResp := maybeDecompressRawDataResponse(contentEncoding, rawResp, cap.recorder.cfg.MaxBodyBytes)
+		decodedResp := maybeDecompressRawDataResponse(contentEncoding, rawResp, cfg.MaxBodyBytes)
 		isStreamResp := cap.isStream || strings.Contains(strings.ToLower(contentType), "text/event-stream")
-		if isStreamResp && !cap.recorder.cfg.IncludeErrors {
+		if isStreamResp && !cfg.IncludeErrors {
 			if !eof || respTruncated || !hasValidRawDataStreamSequence(decodedResp) {
 				cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 				return
@@ -821,14 +1035,15 @@ func BeginUpstreamRawDataWS(c *gin.Context, info *relaycommon.RelayInfo, outboun
 		return nil
 	}
 	rec := getUpstreamRawDataRecorder()
-	if !rec.cfg.Enabled {
+	cfg := rec.configSnapshot()
+	if !cfg.Enabled {
 		return nil
 	}
 	canonicalModel, ok := rec.matchModel(info.OriginModelName, info.UpstreamModelName)
 	if !ok {
 		return nil
 	}
-	if !rec.cfg.IncludeProbes && isUpstreamRawDataProbeRequest(outboundPayload) {
+	if !cfg.IncludeProbes && isUpstreamRawDataProbeRequest(outboundPayload) {
 		return nil
 	}
 	var reqHeaders http.Header
@@ -854,8 +1069,8 @@ func BeginUpstreamRawDataWS(c *gin.Context, info *relaycommon.RelayInfo, outboun
 
 	reqBody := bytes.Clone(outboundPayload)
 	reqTruncated := false
-	if len(reqBody) > rec.cfg.MaxBodyBytes {
-		reqBody = reqBody[:rec.cfg.MaxBodyBytes]
+	if len(reqBody) > cfg.MaxBodyBytes {
+		reqBody = reqBody[:cfg.MaxBodyBytes]
 		reqTruncated = true
 	}
 
@@ -887,7 +1102,8 @@ func (cap *UpstreamRawDataWSCapture) AddFrame(frame []byte) {
 	if cap.framesTruncated {
 		return
 	}
-	if cap.framesBytes+len(frame) > cap.recorder.cfg.MaxBodyBytes {
+	maxBodyBytes := cap.recorder.configSnapshot().MaxBodyBytes
+	if cap.framesBytes+len(frame) > maxBodyBytes {
 		cap.framesTruncated = true
 		return
 	}
@@ -902,7 +1118,8 @@ func (cap *UpstreamRawDataWSCapture) Finish(succeeded bool) {
 		return
 	}
 	cap.doneOnce.Do(func() {
-		if !succeeded && !cap.recorder.cfg.IncludeErrors {
+		cfg := cap.recorder.configSnapshot()
+		if !succeeded && !cfg.IncludeErrors {
 			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}
@@ -914,7 +1131,7 @@ func (cap *UpstreamRawDataWSCapture) Finish(succeeded bool) {
 			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}
-		if !cap.recorder.cfg.IncludeErrors && (truncated || !hasValidRawDataWSFrames(frames)) {
+		if !cfg.IncludeErrors && (truncated || !hasValidRawDataWSFrames(frames)) {
 			cap.recorder.release(cap.canonicalModel, cap.sessionKey)
 			return
 		}

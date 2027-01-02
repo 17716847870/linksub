@@ -49,6 +49,7 @@ import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenti
 import { Route as AuthenticatedModelsSectionRouteImport } from './routes/_authenticated/models/$section'
 import { Route as AuthenticatedPlaygroundIndexRouteImport } from './routes/_authenticated/playground/index'
 import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authenticated/profile/index'
+import { Route as AuthenticatedRawdataStorageIndexRouteImport } from './routes/_authenticated/rawdata-storage/index'
 import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
 import { Route as AuthenticatedReferralRebatesIndexRouteImport } from './routes/_authenticated/referral-rebates/index'
 import { Route as AuthenticatedReferralsIndexRouteImport } from './routes/_authenticated/referrals/index'
@@ -296,6 +297,12 @@ const AuthenticatedProfileIndexRoute =
     path: '/profile/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedRawdataStorageIndexRoute =
+  AuthenticatedRawdataStorageIndexRouteImport.update({
+    id: '/rawdata-storage/',
+    path: '/rawdata-storage/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedRedemptionCodesIndexRoute =
   AuthenticatedRedemptionCodesIndexRouteImport.update({
     id: '/redemption-codes/',
@@ -540,6 +547,7 @@ export interface FileRoutesByFullPath {
   '/models/': typeof AuthenticatedModelsIndexRoute
   '/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/profile/': typeof AuthenticatedProfileIndexRoute
+  '/rawdata-storage/': typeof AuthenticatedRawdataStorageIndexRoute
   '/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
   '/referral-rebates/': typeof AuthenticatedReferralRebatesIndexRoute
   '/referrals/': typeof AuthenticatedReferralsIndexRoute
@@ -613,6 +621,7 @@ export interface FileRoutesByTo {
   '/models': typeof AuthenticatedModelsIndexRoute
   '/playground': typeof AuthenticatedPlaygroundIndexRoute
   '/profile': typeof AuthenticatedProfileIndexRoute
+  '/rawdata-storage': typeof AuthenticatedRawdataStorageIndexRoute
   '/redemption-codes': typeof AuthenticatedRedemptionCodesIndexRoute
   '/referral-rebates': typeof AuthenticatedReferralRebatesIndexRoute
   '/referrals': typeof AuthenticatedReferralsIndexRoute
@@ -690,6 +699,7 @@ export interface FileRoutesById {
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
   '/_authenticated/playground/': typeof AuthenticatedPlaygroundIndexRoute
   '/_authenticated/profile/': typeof AuthenticatedProfileIndexRoute
+  '/_authenticated/rawdata-storage/': typeof AuthenticatedRawdataStorageIndexRoute
   '/_authenticated/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
   '/_authenticated/referral-rebates/': typeof AuthenticatedReferralRebatesIndexRoute
   '/_authenticated/referrals/': typeof AuthenticatedReferralsIndexRoute
@@ -766,6 +776,7 @@ export interface FileRouteTypes {
     | '/models/'
     | '/playground/'
     | '/profile/'
+    | '/rawdata-storage/'
     | '/redemption-codes/'
     | '/referral-rebates/'
     | '/referrals/'
@@ -839,6 +850,7 @@ export interface FileRouteTypes {
     | '/models'
     | '/playground'
     | '/profile'
+    | '/rawdata-storage'
     | '/redemption-codes'
     | '/referral-rebates'
     | '/referrals'
@@ -915,6 +927,7 @@ export interface FileRouteTypes {
     | '/_authenticated/models/'
     | '/_authenticated/playground/'
     | '/_authenticated/profile/'
+    | '/_authenticated/rawdata-storage/'
     | '/_authenticated/redemption-codes/'
     | '/_authenticated/referral-rebates/'
     | '/_authenticated/referrals/'
@@ -1248,6 +1261,13 @@ declare module '@tanstack/react-router' {
       path: '/profile'
       fullPath: '/profile/'
       preLoaderRoute: typeof AuthenticatedProfileIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/rawdata-storage/': {
+      id: '/_authenticated/rawdata-storage/'
+      path: '/rawdata-storage'
+      fullPath: '/rawdata-storage/'
+      preLoaderRoute: typeof AuthenticatedRawdataStorageIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/redemption-codes/': {
@@ -1600,6 +1620,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
   AuthenticatedPlaygroundIndexRoute: typeof AuthenticatedPlaygroundIndexRoute
   AuthenticatedProfileIndexRoute: typeof AuthenticatedProfileIndexRoute
+  AuthenticatedRawdataStorageIndexRoute: typeof AuthenticatedRawdataStorageIndexRoute
   AuthenticatedRedemptionCodesIndexRoute: typeof AuthenticatedRedemptionCodesIndexRoute
   AuthenticatedReferralRebatesIndexRoute: typeof AuthenticatedReferralRebatesIndexRoute
   AuthenticatedReferralsIndexRoute: typeof AuthenticatedReferralsIndexRoute
@@ -1638,6 +1659,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
   AuthenticatedPlaygroundIndexRoute: AuthenticatedPlaygroundIndexRoute,
   AuthenticatedProfileIndexRoute: AuthenticatedProfileIndexRoute,
+  AuthenticatedRawdataStorageIndexRoute: AuthenticatedRawdataStorageIndexRoute,
   AuthenticatedRedemptionCodesIndexRoute:
     AuthenticatedRedemptionCodesIndexRoute,
   AuthenticatedReferralRebatesIndexRoute:

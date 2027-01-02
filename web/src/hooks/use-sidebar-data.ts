@@ -26,6 +26,7 @@ import {
   ClipboardList,
   Compass,
   CreditCard,
+  Database,
   FileText,
   Gift,
   FlaskConical,
@@ -229,6 +230,11 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Chat Records'),
             url: '/chat-records',
             icon: MessageSquareText,
+          },
+          {
+            title: t('Rawdata Storage'),
+            url: '/rawdata-storage',
+            icon: Database,
           },
           {
             title: t('Redemption Codes'),

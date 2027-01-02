@@ -141,6 +141,9 @@ func main() {
 	// Auto-delete IQ check HTML records older than 2 days
 	controller.StartIQCheckCleanupTask()
 
+	// Load persisted upstream rawdata JSONL / S3 archive configuration.
+	service.InitUpstreamRawDataFromDB()
+
 	// Report this process as a system instance so the System Info page can show
 	// all currently alive nodes in multi-instance deployments.
 	service.StartSystemInstanceReporter()
@@ -258,6 +261,7 @@ func main() {
 	if common.BatchUpdateEnabled {
 		model.FlushBatchUpdater()
 	}
+	service.ShutdownUpstreamRawData()
 	perfmetrics.FlushAll()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {

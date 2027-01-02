@@ -534,6 +534,17 @@ func SetApiRouter(router *gin.Engine) {
 			chatRecordsRoute.POST("/export/start", middleware.DisableCache(), controller.StartChatRecordsExport)
 			chatRecordsRoute.POST("/delete", controller.DeleteChatRecords)
 		}
+
+		// Upstream rawdata JSONL rolling archive & S3 storage (admin-only)
+		upstreamRawDataRoute := apiRouter.Group("/upstream_rawdata")
+		upstreamRawDataRoute.Use(middleware.AdminAuth(), middleware.DisableCache())
+		{
+			upstreamRawDataRoute.GET("/status", controller.GetUpstreamRawDataStatus)
+			upstreamRawDataRoute.PUT("/config", controller.UpdateUpstreamRawDataConfig)
+			upstreamRawDataRoute.POST("/s3/test", controller.TestUpstreamRawDataS3)
+			upstreamRawDataRoute.POST("/flush", controller.FlushUpstreamRawData)
+			upstreamRawDataRoute.POST("/uploads/:id/retry", controller.RetryUpstreamRawDataUpload)
+		}
 	}
 
 	// Chunked E2EE chat export streaming endpoints sit outside gzip middleware (ciphertext is

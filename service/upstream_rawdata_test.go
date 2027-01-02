@@ -3,6 +3,9 @@ package service
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -694,4 +699,214 @@ func TestUpstreamRawDataFiltersProbesAndContextChannelTests(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+}
+
+func TestUpstreamRawDataJSONLRollingAndMockS3MultipartUpload(t *testing.T) {
+	// Mock S3 server (local httptest only — never contacts real AWS S3).
+	var (
+		mockMu           sync.Mutex
+		headCount        int
+		putCount         int
+		initMultipart    int
+		uploadPartCount  int
+		completeCount    int
+		uploadedObjects  = make(map[string][]byte)
+		multipartBuffers = make(map[string]map[int][]byte)
+		uploadIDSeq      atomic.Int64
+	)
+
+	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Contains(t, r.Header.Get("Authorization"), "AWS4-HMAC-SHA256")
+		assert.NotEmpty(t, r.Header.Get("X-Amz-Content-Sha256"))
+
+		mockMu.Lock()
+		defer mockMu.Unlock()
+
+		switch r.Method {
+		case http.MethodHead:
+			headCount++
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPost:
+			if r.URL.Query().Has("uploads") {
+				initMultipart++
+				uid := fmt.Sprintf("mock-upload-%d", uploadIDSeq.Add(1))
+				multipartBuffers[uid] = make(map[int][]byte)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = fmt.Fprintf(w, `<InitiateMultipartUploadResult><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, uid)
+				return
+			}
+			if uid := r.URL.Query().Get("uploadId"); uid != "" {
+				completeCount++
+				var req s3CompleteMultipartUpload
+				bodyBytes, _ := io.ReadAll(r.Body)
+				require.NoError(t, xml.Unmarshal(bodyBytes, &req))
+				var assembled bytes.Buffer
+				for _, part := range req.Parts {
+					assembled.Write(multipartBuffers[uid][part.PartNumber])
+				}
+				uploadedObjects[r.URL.Path] = assembled.Bytes()
+				w.Header().Set("ETag", `"mock-multipart-etag"`)
+				_, _ = w.Write([]byte(`<CompleteMultipartUploadResult><ETag>"mock-multipart-etag"</ETag></CompleteMultipartUploadResult>`))
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+		case http.MethodPut:
+			bodyBytes, _ := io.ReadAll(r.Body)
+			if uid := r.URL.Query().Get("uploadId"); uid != "" {
+				uploadPartCount++
+				var partNum int
+				_, _ = fmt.Sscanf(r.URL.Query().Get("partNumber"), "%d", &partNum)
+				multipartBuffers[uid][partNum] = bodyBytes
+				w.Header().Set("ETag", fmt.Sprintf(`"part-etag-%d"`, partNum))
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			putCount++
+			uploadedObjects[r.URL.Path] = bodyBytes
+			w.Header().Set("ETag", `"mock-put-etag"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer mockS3.Close()
+
+	// 1. Verify S3 key & URI structure matches bucket/<date>/<model>/<model>-<date>-<HHMMSS>.jsonl
+	key := BuildUpstreamRawDataS3ObjectKey("", "2026-06-25", "gpt-6-astra", "gpt-6-astra-2026-06-25-091530.jsonl")
+	assert.Equal(t, "2026-06-25/gpt-6-astra/gpt-6-astra-2026-06-25-091530.jsonl", key)
+	assert.Equal(t, "s3://incoming-test-bucket/2026-06-25/gpt-6-astra/gpt-6-astra-2026-06-25-091530.jsonl", BuildUpstreamRawDataS3URI("incoming-test-bucket", key))
+
+	s3Cfg := UpstreamRawDataS3Config{
+		Enabled:         true,
+		DryRun:          false,
+		Provider:        "Amazon Web Services / Amazon S3",
+		Bucket:          "incoming-test-bucket",
+		Region:          "ap-southeast-1",
+		Endpoint:        mockS3.URL,
+		AccessKeyID:     "AKIATESTKEY000000001",
+		SecretAccessKey: "mock-secret-access-key-never-real",
+	}
+
+	// 2. Read-only HeadBucket test must NEVER send PUT or POST requests.
+	client := newRawDataS3Client()
+	client.multipartThreshold = 200 // small threshold so multipart path is exercised locally
+	client.partSize = 150
+	headRes, err := client.HeadBucket(context.Background(), s3Cfg)
+	require.NoError(t, err)
+	require.NotNil(t, headRes)
+	assert.True(t, headRes.Reachable)
+	assert.True(t, headRes.ReadOnlyChecked)
+	mockMu.Lock()
+	assert.Equal(t, 1, headCount)
+	assert.Equal(t, 0, putCount)
+	assert.Equal(t, 0, initMultipart)
+	mockMu.Unlock()
+
+	// 3. Dry-Run JSONL manager must roll locally and send ZERO HTTP requests.
+	dryDir := t.TempDir()
+	dryS3Cfg := s3Cfg
+	dryS3Cfg.DryRun = true
+	dryMgr := newUpstreamRawDataJSONLManager(dryDir, UpstreamRawDataJSONLConfig{
+		MaxFileSizeBytes:       400,
+		Timezone:               "Asia/Shanghai",
+		DeleteLocalAfterUpload: true,
+	}, dryS3Cfg, client)
+	fixedNow := time.Date(2027, 1, 2, 9, 15, 30, 0, time.FixedZone("CST", 8*3600))
+	dryMgr.nowFunc = func() time.Time { return fixedNow }
+
+	sampleRec := upstreamRawDataRecord{
+		CapturedAt:     fixedNow.Format(time.RFC3339Nano),
+		RequestID:      "req-jsonl-1",
+		Transport:      "http",
+		RequestedModel: "gpt-6-astra",
+		UpstreamModel:  "gpt-6-astra",
+		MatchedModel:   "gpt-6-astra",
+		IsStream:       true,
+		Request:        upstreamRawDataRequest{Body: map[string]any{"model": "gpt-6-astra", "input": strings.Repeat("a", 180)}},
+		Response:       upstreamRawDataResponse{StatusCode: 200, Body: "data: ok\n\n"},
+	}
+	require.NoError(t, dryMgr.appendRecord("gpt-6-astra", sampleRec))
+	require.NoError(t, dryMgr.appendRecord("gpt-6-astra", sampleRec))
+	flushRes := dryMgr.flushAll(true)
+	assert.True(t, flushRes.DryRun)
+	dryMgr.close()
+
+	drySummary, _, dryHistory := dryMgr.snapshot()
+	assert.GreaterOrEqual(t, drySummary.DryRunFiles, int64(1))
+	require.NotEmpty(t, dryHistory)
+	assert.Equal(t, "dry_run", dryHistory[0].Status)
+	assert.True(t, dryHistory[0].LocalExists)
+	assert.Contains(t, dryHistory[0].S3URI, "s3://incoming-test-bucket/2027-01-02/gpt-6-astra/gpt-6-astra-2027-01-02-")
+
+	mockMu.Lock()
+	assert.Equal(t, 0, putCount, "dry-run must never PUT to S3")
+	assert.Equal(t, 0, initMultipart, "dry-run must never initiate multipart upload")
+	mockMu.Unlock()
+
+	// 4. Live rolling with mock S3: size rollover + date rollover + multipart upload + local deletion.
+	liveDir := t.TempDir()
+	liveMgr := newUpstreamRawDataJSONLManager(liveDir, UpstreamRawDataJSONLConfig{
+		MaxFileSizeBytes:       450,
+		Timezone:               "Asia/Shanghai",
+		DeleteLocalAfterUpload: true,
+	}, s3Cfg, client)
+	curTime := fixedNow
+	liveMgr.nowFunc = func() time.Time { return curTime }
+
+	require.NoError(t, liveMgr.appendRecord("gpt-6-astra", sampleRec))
+	// Second record exceeds 450B -> rolls shard 1 via multipart upload.
+	curTime = curTime.Add(5 * time.Second)
+	require.NoError(t, liveMgr.appendRecord("gpt-6-astra", sampleRec))
+	// Next day record -> seals 2027-01-02 active shard and writes 2027-01-03 shard.
+	curTime = curTime.Add(24 * time.Hour)
+	require.NoError(t, liveMgr.appendRecord("gpt-6-astra", sampleRec))
+	liveMgr.flushAll(false)
+	liveMgr.close()
+
+	liveSummary, _, liveHistory := liveMgr.snapshot()
+	assert.Equal(t, int64(3), liveSummary.UploadedFiles)
+	assert.Equal(t, 0, liveSummary.FailedUploads)
+	require.Len(t, liveHistory, 3)
+	for _, item := range liveHistory {
+		assert.Equal(t, "uploaded", item.Status)
+		assert.False(t, item.LocalExists, "local shard should be deleted after verified S3 upload")
+		assert.NotEmpty(t, item.ETag)
+	}
+
+	mockMu.Lock()
+	assert.Equal(t, 3, initMultipart)
+	assert.GreaterOrEqual(t, uploadPartCount, 6)
+	assert.Equal(t, 3, completeCount)
+	assert.Len(t, uploadedObjects, 3)
+	var sawDay1, sawDay2 bool
+	for objPath, payload := range uploadedObjects {
+		if strings.Contains(objPath, "/incoming-test-bucket/2027-01-02/gpt-6-astra/") {
+			sawDay1 = true
+		}
+		if strings.Contains(objPath, "/incoming-test-bucket/2027-01-03/gpt-6-astra/") {
+			sawDay2 = true
+		}
+		lines := strings.Split(strings.TrimSpace(string(payload)), "\n")
+		require.NotEmpty(t, lines)
+		for _, ln := range lines {
+			assert.True(t, ojson.ValidBytes([]byte(ln)), "every JSONL line must be valid JSON")
+		}
+	}
+	assert.True(t, sawDay1)
+	assert.True(t, sawDay2)
+	mockMu.Unlock()
+
+	// 5. Status view must NEVER expose plaintext SecretAccessKey.
+	_, restore := ConfigureUpstreamRawDataForTest(UpstreamRawDataConfig{
+		Enabled:     true,
+		StorageMode: UpstreamRawDataStorageModeJSONL,
+		Dir:         t.TempDir(),
+		S3:          s3Cfg,
+	})
+	t.Cleanup(restore)
+	status := GetUpstreamRawDataStatus()
+	rawStatus, err := common.Marshal(status)
+	require.NoError(t, err)
+	assert.True(t, status.Config.HasSecretAccessKey)
+	assert.NotContains(t, string(rawStatus), s3Cfg.SecretAccessKey)
 }
